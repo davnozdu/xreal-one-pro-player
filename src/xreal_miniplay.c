@@ -887,7 +887,60 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     return shown || g_quit ? 0 : -1;
 }
 
+static void probe_vo_formats(void) {
+    void *library = dlopen("/lib/libdisplayservice.so", RTLD_NOW | RTLD_GLOBAL);
+    if (!library) {
+        printf("probe_vo: dlopen failed: %s\n", dlerror());
+        return;
+    }
+    int (*init)(void) = dlsym(library, "AR_MPI_SYS_Init");
+    int (*set_layer_attr)(int, const void *) = dlsym(library, "AR_MPI_VO_SetVideoLayerAttr");
+    int (*get_buf_len)(int, uint32_t *) = dlsym(library, "AR_MPI_VO_GetDisplayBufLen");
+    int (*set_buf_len)(int, uint32_t) = dlsym(library, "AR_MPI_VO_SetDisplayBufLen");
+    if (!init || !set_layer_attr || init() != 0) {
+        puts("probe_vo: init failed");
+        return;
+    }
+    if (get_buf_len) {
+        uint32_t len1 = 999, len17 = 999;
+        int r1 = get_buf_len(1, &len1);
+        int r17 = get_buf_len(17, &len17);
+        printf("GetDisplayBufLen: layer1=%u(rc=0x%x) layer17=%u(rc=0x%x)\n",
+               len1, (unsigned)r1, len17, (unsigned)r17);
+    }
+    if (set_buf_len) {
+        int r1 = set_buf_len(1, 2);
+        int r2 = set_buf_len(1, 1);
+        printf("SetDisplayBufLen(1,2)=0x%x SetDisplayBufLen(1,1)=0x%x\n",
+               (unsigned)r1, (unsigned)r2);
+    }
+    static const int fmts[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 22, 23, 24, 25, 26};
+    for (size_t i = 0; i < sizeof(fmts) / sizeof(fmts[0]); i++) {
+        uint8_t attr[0x68] = {0};
+        uint32_t disp_w = OLED_WIDTH, disp_h = OLED_HEIGHT;
+        uint32_t fmt = (uint32_t)fmts[i];
+        float fps = 90.0f;
+        uint32_t stride = (fmt >= 22) ? disp_w : ((disp_w * 4u) + 127u) & ~127u;
+        uint32_t one = 1;
+        memcpy(attr + 0x08, &disp_w, 4);
+        memcpy(attr + 0x0c, &disp_h, 4);
+        memcpy(attr + 0x10, &disp_w, 4);
+        memcpy(attr + 0x14, &disp_h, 4);
+        memcpy(attr + 0x18, &fps, 4);
+        memcpy(attr + 0x1c, &fmt, 4);
+        memcpy(attr + 0x34, &stride, 4);
+        memcpy(attr + 0x64, &one, 4);
+        int rc = set_layer_attr(1, attr);
+        if (rc == 0) printf("VO layer 1 ACCEPTS fmt=%d\n", fmts[i]);
+    }
+    fflush(stdout);
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--probe-vo") == 0) {
+        probe_vo_formats();
+        return 0;
+    }
     int native_yuv = 0, hardware_decode = 0, reorder_depth = 1;
     while (argc > 1) {
         if (strcmp(argv[1], "--yuv") == 0) native_yuv = 1;

@@ -11,6 +11,7 @@
  *       Up     (KEY_UP   = 103)              : Seek +10 s
  *       Down   (KEY_DOWN = 108)              : Seek -10 s
  */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -224,6 +225,31 @@ static int show_frame(struct display *d) {
 
 static volatile sig_atomic_t g_quit = 0;
 static void on_sig(int sig) { (void)sig; g_quit = 1; }
+
+static pid_t find_pilot_pid(void) {
+    DIR *dir = opendir("/proc");
+    if (!dir) return -1;
+    pid_t found = -1;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
+        char path[64], comm[32];
+        snprintf(path, sizeof(path), "/proc/%.20s/comm", de->d_name);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) continue;
+        ssize_t n = read(fd, comm, sizeof(comm) - 1);
+        close(fd);
+        if (n > 0) {
+            comm[n] = '\0';
+            if (strcmp(comm, "pilot\n") == 0 || strcmp(comm, "pilot") == 0) {
+                found = (pid_t)strtol(de->d_name, NULL, 10);
+                break;
+            }
+        }
+    }
+    closedir(dir);
+    return found;
+}
 
 static int64_t now_us(void) {
     struct timespec ts;
@@ -506,8 +532,12 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
         if (!p->paused_at_us) {
             int64_t position = now - p->clock_us;
             if (position >= due_us) return 1;
+            int64_t rem = due_us - position;
+            useconds_t slp = rem > 4000 ? 3000 : (rem > 500 ? (useconds_t)(rem - 300) : 200);
+            usleep(slp);
+            continue;
         }
-        usleep(4000);
+        usleep(10000);
     }
     return 0;
 }
@@ -569,6 +599,14 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         pts = pts == AV_NOPTS_VALUE ? last_pts + interval :
             av_rescale_q(pts, v->stream->time_base, AV_TIME_BASE_Q) - v->origin_us;
         if (pts < seek_to) continue;
+        if (!p->have_frame) {
+            /* Anchor playback clock after initial hardware decoder pre-buffering. */
+            int64_t anchor = now_us();
+            p->clock_us = anchor - pts;
+            p->progress_until = anchor + 3 * (int64_t)AV_TIME_BASE;
+            if (max_secs > 0) p->end_us = anchor + max_secs * (int64_t)AV_TIME_BASE;
+            if (xreal_audio_update(&p->audio, p->clock_us, 1, -1) != 0) return -1;
+        }
         result = wait_for_position(p, pts);
         if (result < 0) return -1;
         if (result == 0) {
@@ -577,8 +615,8 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         }
         last_pts = pts;
         int64_t now = now_us();
-        if (now - p->clock_us - pts > interval &&
-            now - last_rendered_at < 40000) {
+        if (now - p->clock_us - pts > 2 * interval &&
+            now - last_rendered_at < 2 * interval) {
             dropped++;
             continue;
         }
@@ -641,6 +679,13 @@ int main(int argc, char **argv) {
         .title = basename ? basename + 1 : argv[1],
     };
     int status = 1;
+    pid_t pilot_pid = find_pilot_pid();
+    if (pilot_pid > 0 && kill(pilot_pid, SIGSTOP) == 0) {
+        printf("Paused Pilot (pid %d) during playback\n", (int)pilot_pid);
+        fflush(stdout);
+    } else {
+        pilot_pid = -1;
+    }
 
     if (!demo && xreal_audio_start(&playback.audio, argv[1]) < 0) {
         puts("Cannot initialize the XREAL audio stream");
@@ -688,5 +733,9 @@ cleanup:
     close_display(&display);
     xreal_audio_stop(&playback.audio);
     close_video(&video);
+    if (pilot_pid > 0) {
+        kill(pilot_pid, SIGCONT);
+        printf("Resumed Pilot (pid %d)\n", (int)pilot_pid);
+    }
     return status;
 }

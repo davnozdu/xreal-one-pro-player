@@ -364,17 +364,22 @@ static uint64_t read_panel_vsync(void) {
     close(fd);
     if (n <= 0) return 0;
     buf[n] = '\0';
+    static const char key[] = "vsync_irq_cnt:";
+    const size_t klen = sizeof(key) - 1;
     uint64_t val = 0;
-    const char *p = buf;
-    while ((p = strstr(p, "vsync_irq_cnt:")) != NULL) {
-        p += 14;
-        while (*p == ' ' || *p == '\t') p++;
-        uint64_t v = 0;
-        while (*p >= '0' && *p <= '9') {
-            v = v * 10 + (uint64_t)(*p - '0');
-            p++;
+    for (ssize_t i = 0; i + (ssize_t)klen <= n; i++) {
+        size_t j = 0;
+        while (j < klen && buf[i + (ssize_t)j] == key[j]) j++;
+        if (j == klen) {
+            const char *p = buf + i + klen;
+            while (*p == ' ' || *p == '\t') p++;
+            uint64_t v = 0;
+            while (*p >= '0' && *p <= '9') {
+                v = v * 10 + (uint64_t)(*p - '0');
+                p++;
+            }
+            if (v > 0) val = v;
         }
-        if (v > 0) val = v;
     }
     return val;
 }

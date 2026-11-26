@@ -212,12 +212,9 @@ int xreal_vdec_next(struct xreal_vdec *d, AVFormatContext *format, AVFrame *fram
     d->pending--;
     if (d->pts_logged < 12) {
         if (d->pts_logged == 0) printf("VDEC first PTS:");
-        printf(" %lld", (long long)d->image.pts);
         d->pts_logged++;
-        if (d->pts_logged == 12) {
-            puts("");
-            fflush(stdout);
-        }
+        printf(" %lld%s", (long long)d->image.pts, d->pts_logged == 12 ? "\n" : "");
+        if (d->pts_logged == 12) fflush(stdout);
     }
     const struct frame_metadata *m = d->image.metadata;
     if (m->width != (uint32_t)d->width || m->height != (uint32_t)d->height ||

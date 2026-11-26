@@ -445,6 +445,8 @@ int xreal_vdec_next(struct xreal_vdec *d, AVFormatContext *format, AVFrame *fram
     frame->width = d->width;
     frame->height = d->height;
     frame->format = AV_PIX_FMT_YUV420P;
+    frame->colorspace = d->stream->codecpar->color_space;
+    frame->color_range = d->stream->codecpar->color_range;
     frame->best_effort_timestamp = s->pts;
     frame->data[0] = s->y;
     frame->data[1] = s->u;

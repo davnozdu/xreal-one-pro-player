@@ -341,7 +341,8 @@ int xreal_scale_yuv420(struct xreal_scale **scaler, const AVFrame *f, uint8_t *p
         if (!*scaler) return 0;
     }
     int full_range = f->color_range == AVCOL_RANGE_JPEG || f->format == AV_PIX_FMT_YUVJ420P;
-    int hd_matrix = f->colorspace == AVCOL_SPC_BT709;
+    int hd_matrix = (f->colorspace == AVCOL_SPC_BT709) ||
+                    (f->colorspace == AVCOL_SPC_UNSPECIFIED && (f->width >= 1280 || f->height >= 720));
     struct yuv_matrix m;
     if (full_range) m = hd_matrix ? (struct yuv_matrix){0, 32, 50, -6, -15, 59}
                                   : (struct yuv_matrix){0, 32, 45, -11, -23, 57};

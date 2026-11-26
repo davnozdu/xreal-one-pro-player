@@ -316,10 +316,15 @@ static void flush_display_frame(struct display *d) {
 
 
 static volatile sig_atomic_t g_quit = 0;
+static volatile pid_t g_pilot_pid = -1;
 static int64_t g_lead_us;
 static int g_stretch = 0;
 static int64_t g_guard_us = 8200;
 static void on_sig(int sig) { (void)sig; g_quit = 1; }
+static void on_fatal(int sig) {
+    if (g_pilot_pid > 0) kill(g_pilot_pid, SIGCONT);
+    _exit(128 + sig);
+}
 
 static int set_cpu_max_freq(const char *freq_khz, char *saved, size_t saved_sz) {
     const char *path = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq";
@@ -872,6 +877,9 @@ int main(int argc, char **argv) {
 
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
+    signal(SIGSEGV, on_fatal);
+    signal(SIGABRT, on_fatal);
+    signal(SIGBUS, on_fatal);
     signal(SIGPIPE, SIG_IGN);
 
     int demo = strcmp(argv[1], "--demo") == 0;
@@ -890,6 +898,7 @@ int main(int argc, char **argv) {
     int boosted = (set_cpu_max_freq("1584000\n", saved_freq, sizeof(saved_freq)) == 0);
     pid_t pilot_pid = find_pilot_pid();
     if (pilot_pid > 0 && kill(pilot_pid, SIGSTOP) == 0) {
+        g_pilot_pid = pilot_pid;
         printf("Paused Pilot (pid %d) during playback\n", (int)pilot_pid);
         fflush(stdout);
     } else {
@@ -946,6 +955,7 @@ cleanup:
     xreal_audio_stop(&playback.audio);
     close_video(&video);
     if (pilot_pid > 0) {
+        g_pilot_pid = -1;
         kill(pilot_pid, SIGCONT);
         printf("Resumed Pilot (pid %d)\n", (int)pilot_pid);
     }

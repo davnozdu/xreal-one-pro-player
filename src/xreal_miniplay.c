@@ -231,7 +231,10 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h)
             uint32_t disp_w = OLED_WIDTH, disp_h = OLED_HEIGHT;
             uint32_t img_w = (uint32_t)d->width, img_h = (uint32_t)d->height;
             uint32_t fmt = OLED_FORMAT;
-            float fps = 90.0f;
+            /* The layer rate must match the panel/content rate: driving a 90 Hz
+             * layer with 60 fps frames repeats frames unevenly (11/22 ms) and
+             * shows up as judder. */
+            float fps = 60.0f;
             uint32_t stride = ((img_w * 4u) + 127u) & ~127u;
             uint32_t one = 1;
             memcpy(attr + 0x08, &disp_w, 4);

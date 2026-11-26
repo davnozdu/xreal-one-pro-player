@@ -13,7 +13,7 @@ STUBS = [
         'memset', 'memcpy', 'strcmp', 'strlen', 'strrchr', 'strtol', 'open', 'read', 'write',
         'close', 'usleep',
         'mkdtemp', 'snprintf', 'unlink', 'rmdir', 'pipe', 'poll', 'fork', 'waitpid',
-        'fcntl', 'kill', '_exit',
+        'fcntl', 'kill', '_exit', 'alarm',
         'ioctl', 'signal', 'clock_gettime', '__errno_location',
     ]),
     ('libdl.so.2', 'GLIBC_2.17', ['dlopen', 'dlsym', 'dlerror']),

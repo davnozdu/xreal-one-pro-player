@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 #include <libavcodec/bsf.h>
 
@@ -84,10 +85,9 @@ static int finish_decoder(struct xreal_vdec *d) {
     return d->send(d->handle, &packet);
 }
 
-static void drain_decoder(struct xreal_vdec *d) {
+static void drain_ready(struct xreal_vdec *d) {
     release_image(d);
-    if (d->pending <= 0 || (!d->eof && finish_decoder(d) != 0)) return;
-    while (d->pending > 0) {
+    for (int i = 0; i < 16 && d->pending > 0; i++) {
         struct decoder_frame frame = {0};
         if (d->receive(d->handle, &frame, 0) != 0 || !frame.metadata) break;
         d->release_frame(d->handle, &frame);
@@ -98,10 +98,17 @@ static void drain_decoder(struct xreal_vdec *d) {
 void xreal_vdec_close(struct xreal_vdec *d) {
     if (!d) return;
     if (d->active) {
-        drain_decoder(d);
+        drain_ready(d);
+        /* Guard against firmware XrlinuxCodecStop blocking indefinitely on exit. */
+        alarm(3);
         d->stop(d->handle);
+        alarm(0);
     }
-    if (d->handle) d->release(d->handle);
+    if (d->handle) {
+        alarm(3);
+        d->release(d->handle);
+        alarm(0);
+    }
     av_bsf_free(&d->filter);
     av_packet_free(&d->packet);
     free(d);
@@ -255,7 +262,7 @@ int xreal_vdec_next(struct xreal_vdec *d, AVFormatContext *format, AVFrame *fram
 }
 
 int xreal_vdec_reset(struct xreal_vdec *d) {
-    drain_decoder(d);
+    drain_ready(d);
     if (d->stop(d->handle) != 0) return -1;
     d->active = 0;
     av_bsf_flush(d->filter);

@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include <libavcodec/bsf.h>
@@ -38,19 +39,23 @@ _Static_assert(sizeof(struct decoder_packet) == 56, "decoder packet ABI");
 _Static_assert(sizeof(struct decoder_frame) == 56, "decoder frame ABI");
 _Static_assert(offsetof(struct frame_metadata, stride_y) == 0x70, "decoder metadata ABI");
 
-enum { VDEC_REORDER_CAP = 3 };
+enum { VDEC_REORDER_DEPTH = 4, VDEC_SLOTS = 5 };
+
+struct vdec_slot {
+    int64_t pts;
+    uint8_t *y, *u, *v;
+    int in_use;
+};
 
 struct xreal_vdec {
     void *handle;
     AVStream *stream;
     AVBSFContext *filter;
     AVPacket *packet;
-    struct decoder_frame image;
-    struct decoder_frame queue[VDEC_REORDER_CAP];
-    int q_count, reorder_depth;
-    uint8_t *cached_map;
-    uint32_t cached_size;
-    int active, fps, width, height, bitrate, pending, max_pending, eof, have_frame, pts_logged;
+    struct vdec_slot slots[VDEC_SLOTS];
+    int queue[VDEC_SLOTS];
+    int q_count, current_slot;
+    int active, fps, width, height, bitrate, pending, max_pending, eof, pts_logged;
     int (*start)(void *, int, int, int, int, int, int, int, int);
     int (*stop)(void *);
     int (*release)(void *);
@@ -68,22 +73,16 @@ static int start_decoder(struct xreal_vdec *d) {
     int queued_frames = high_res ? 4 : 10;
     int references = high_res ? 2 : 4;
     d->max_pending = high_res ? 3 : 6;
-    d->reorder_depth = VDEC_REORDER_CAP;
     if (d->start(d->handle, h264, profile, d->width, d->height,
                  d->bitrate, d->fps, queued_frames, references) != 0) return -1;
     d->active = 1;
     return 0;
 }
 
-static void release_image(struct xreal_vdec *d) {
-    if (d->cached_map) {
-        if (d->munmap_cache) d->munmap_cache(d->cached_map, d->cached_size);
-        d->cached_map = NULL;
-        d->cached_size = 0;
-    }
-    if (d->have_frame) {
-        d->release_frame(d->handle, &d->image);
-        d->have_frame = 0;
+static void release_current_slot(struct xreal_vdec *d) {
+    if (d->current_slot >= 0) {
+        d->slots[d->current_slot].in_use = 0;
+        d->current_slot = -1;
     }
 }
 
@@ -95,10 +94,8 @@ static int finish_decoder(struct xreal_vdec *d) {
 }
 
 static void drain_ready(struct xreal_vdec *d) {
-    release_image(d);
-    for (int i = 0; i < d->q_count; i++) {
-        d->release_frame(d->handle, &d->queue[i]);
-    }
+    release_current_slot(d);
+    for (int i = 0; i < VDEC_SLOTS; i++) d->slots[i].in_use = 0;
     d->q_count = 0;
     for (int i = 0; i < 16 && d->pending > 0; i++) {
         struct decoder_frame frame = {0};
@@ -122,6 +119,7 @@ void xreal_vdec_close(struct xreal_vdec *d) {
         d->release(d->handle);
         alarm(0);
     }
+    for (int i = 0; i < VDEC_SLOTS; i++) free(d->slots[i].y);
     av_bsf_free(&d->filter);
     av_packet_free(&d->packet);
     free(d);
@@ -138,6 +136,16 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream) {
     d->stream = stream;
     d->width = params->width;
     d->height = params->height;
+    d->current_slot = -1;
+    size_t y_bytes = (size_t)d->width * (size_t)d->height;
+    size_t uv_bytes = (size_t)((d->width + 1) / 2) * (size_t)((d->height + 1) / 2);
+    for (int i = 0; i < VDEC_SLOTS; i++) {
+        uint8_t *buf = malloc(y_bytes + 2 * uv_bytes);
+        if (!buf) goto fail;
+        d->slots[i].y = buf;
+        d->slots[i].u = buf + y_bytes;
+        d->slots[i].v = buf + y_bytes + uv_bytes;
+    }
     d->bitrate = 5000000;
     if (params->bit_rate > 0 && params->bit_rate < 40000000) d->bitrate = (int)params->bit_rate;
     double fps = av_q2d(stream->avg_frame_rate);
@@ -207,91 +215,140 @@ static int send_packet(struct xreal_vdec *d, AVFormatContext *format) {
     return 1;
 }
 
-int xreal_vdec_next(struct xreal_vdec *d, AVFormatContext *format, AVFrame *frame) {
-    release_image(d);
-    while (d->q_count < d->reorder_depth) {
-        while (!d->eof && d->pending < d->max_pending) {
-            if (send_packet(d, format) < 0) return -1;
-        }
-        if (d->eof && d->pending <= 0) break;
-        struct decoder_frame next = {0};
-        if (d->receive(d->handle, &next, 0) != 0 || !next.metadata) {
-            if (d->eof) break;
-            return -1;
-        }
-        d->pending--;
-        d->queue[d->q_count++] = next;
+static void copy_plane(uint8_t *dst, const uint8_t *src, int dst_stride, int src_stride, int rows) {
+    if (src_stride == dst_stride) {
+        memcpy(dst, src, (size_t)dst_stride * (size_t)rows);
+        return;
     }
-    if (d->q_count == 0) return 0;
+    for (int r = 0; r < rows; r++) {
+        memcpy(dst + (size_t)r * (size_t)dst_stride, src + (size_t)r * (size_t)src_stride, (size_t)dst_stride);
+    }
+}
 
-    int best = 0;
-    for (int i = 1; i < d->q_count; i++) {
-        if (d->queue[i].pts < d->queue[best].pts) best = i;
+static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
+    while (!d->eof && d->pending < d->max_pending) {
+        if (send_packet(d, format) < 0) return -1;
     }
-    d->image = d->queue[best];
-    for (int i = best + 1; i < d->q_count; i++) {
-        d->queue[i - 1] = d->queue[i];
+    if (d->eof && d->pending <= 0) return 0;
+    struct decoder_frame hw = {0};
+    if (d->receive(d->handle, &hw, 0) != 0 || !hw.metadata) {
+        return d->eof ? 0 : -1;
     }
-    d->q_count--;
-    d->have_frame = 1;
-    if (d->pts_logged < 12) {
-        if (d->pts_logged == 0) printf("VDEC reordered PTS:");
-        d->pts_logged++;
-        printf(" %lld%s", (long long)d->image.pts, d->pts_logged == 12 ? "\n" : "");
-        if (d->pts_logged == 12) fflush(stdout);
-    }
-    const struct frame_metadata *m = d->image.metadata;
+    d->pending--;
+
+    const struct frame_metadata *m = hw.metadata;
     if (m->width != (uint32_t)d->width || m->height != (uint32_t)d->height ||
         !m->planes[0] || !m->planes[1] || !m->planes[2] ||
         m->stride_y < m->width || m->stride_uv < (m->width + 1) / 2) {
         printf("Hardware decoder frame layout: %ux%u format=%u flags=%u stride=%u/%u planes=%d%d%d bytes=%lu\n",
                m->width, m->height, m->format, m->flags, m->stride_y, m->stride_uv,
-               !!m->planes[0], !!m->planes[1], !!m->planes[2], (unsigned long)d->image.size);
+               !!m->planes[0], !!m->planes[1], !!m->planes[2], (unsigned long)hw.size);
         fflush(stdout);
+        d->release_frame(d->handle, &hw);
         return -1;
     }
-    frame->width = m->width;
-    frame->height = m->height;
-    frame->format = AV_PIX_FMT_YUV420P;
-    frame->best_effort_timestamp = d->image.pts;
-    int mapped = 0;
+
+    int slot_idx = -1;
+    for (int i = 0; i < VDEC_SLOTS; i++) {
+        if (!d->slots[i].in_use) {
+            slot_idx = i;
+            break;
+        }
+    }
+    if (slot_idx < 0) {
+        d->release_frame(d->handle, &hw);
+        return -1;
+    }
+
+    const uint8_t *src0 = m->planes[0];
+    const uint8_t *src1 = m->planes[1];
+    const uint8_t *src2 = m->planes[2];
+    uint8_t *cached = NULL;
+    uint32_t cached_sz = 0;
     if (d->mmap_cache && d->munmap_cache && d->invalid_cache &&
-        d->image.physical_address >= 0x33000000ULL &&
-        d->image.size >= (uint64_t)m->stride_y * m->height * 3 / 2 &&
-        d->image.size <= 16U * 1024U * 1024U &&
-        d->image.contiguous &&
-        m->planes[0] >= d->image.contiguous &&
-        m->planes[1] >= d->image.contiguous &&
-        m->planes[2] >= d->image.contiguous) {
-        ptrdiff_t off0 = m->planes[0] - d->image.contiguous;
-        ptrdiff_t off1 = m->planes[1] - d->image.contiguous;
-        ptrdiff_t off2 = m->planes[2] - d->image.contiguous;
+        hw.physical_address >= 0x33000000ULL &&
+        hw.size >= (uint64_t)m->stride_y * m->height * 3 / 2 &&
+        hw.size <= 16U * 1024U * 1024U &&
+        hw.contiguous &&
+        m->planes[0] >= hw.contiguous &&
+        m->planes[1] >= hw.contiguous &&
+        m->planes[2] >= hw.contiguous) {
+        ptrdiff_t off0 = m->planes[0] - hw.contiguous;
+        ptrdiff_t off1 = m->planes[1] - hw.contiguous;
+        ptrdiff_t off2 = m->planes[2] - hw.contiguous;
         if (off0 >= 0 && off1 >= 0 && off2 >= 0 &&
-            (uint64_t)off0 < d->image.size &&
-            (uint64_t)off1 < d->image.size &&
-            (uint64_t)off2 < d->image.size) {
-            uint32_t sz = (uint32_t)d->image.size;
-            void *v = d->mmap_cache(d->image.physical_address, sz);
+            (uint64_t)off0 < hw.size &&
+            (uint64_t)off1 < hw.size &&
+            (uint64_t)off2 < hw.size) {
+            uint32_t sz = (uint32_t)hw.size;
+            void *v = d->mmap_cache(hw.physical_address, sz);
             if (v && v != (void *)-1) {
-                int irc = d->invalid_cache(d->image.physical_address, v, sz);
+                int irc = d->invalid_cache(hw.physical_address, v, sz);
                 if (irc == 0 || (uint32_t)irc == 0x80028003u) {
-                    d->cached_map = (uint8_t *)v;
-                    d->cached_size = sz;
-                    frame->data[0] = d->cached_map + off0;
-                    frame->data[1] = d->cached_map + off1;
-                    frame->data[2] = d->cached_map + off2;
-                    mapped = 1;
+                    cached = (uint8_t *)v;
+                    cached_sz = sz;
+                    src0 = cached + off0;
+                    src1 = cached + off1;
+                    src2 = cached + off2;
                 } else {
                     d->munmap_cache(v, sz);
                 }
             }
         }
     }
-    if (!mapped) {
-        for (int plane = 0; plane < 3; plane++) frame->data[plane] = m->planes[plane];
+
+    struct vdec_slot *s = &d->slots[slot_idx];
+    int uv_w = (d->width + 1) / 2;
+    int uv_h = (d->height + 1) / 2;
+    copy_plane(s->y, src0, d->width, (int)m->stride_y, d->height);
+    copy_plane(s->u, src1, uv_w, (int)m->stride_uv, uv_h);
+    copy_plane(s->v, src2, uv_w, (int)m->stride_uv, uv_h);
+    s->pts = hw.pts;
+    s->in_use = 1;
+
+    if (cached) d->munmap_cache(cached, cached_sz);
+    d->release_frame(d->handle, &hw);
+    d->queue[d->q_count++] = slot_idx;
+    return 1;
+}
+
+int xreal_vdec_next(struct xreal_vdec *d, AVFormatContext *format, AVFrame *frame) {
+    release_current_slot(d);
+    while (d->q_count < VDEC_REORDER_DEPTH) {
+        int rc = acquire_to_slot(d, format);
+        if (rc < 0) return -1;
+        if (rc == 0) break;
     }
-    frame->linesize[0] = m->stride_y;
-    frame->linesize[1] = frame->linesize[2] = m->stride_uv;
+    if (d->q_count == 0) return 0;
+
+    int best = 0;
+    for (int i = 1; i < d->q_count; i++) {
+        if (d->slots[d->queue[i]].pts < d->slots[d->queue[best]].pts) best = i;
+    }
+    int slot_idx = d->queue[best];
+    for (int i = best + 1; i < d->q_count; i++) {
+        d->queue[i - 1] = d->queue[i];
+    }
+    d->q_count--;
+    d->current_slot = slot_idx;
+
+    struct vdec_slot *s = &d->slots[slot_idx];
+    if (d->pts_logged < 12) {
+        if (d->pts_logged == 0) printf("VDEC reordered PTS:");
+        d->pts_logged++;
+        printf(" %lld%s", (long long)s->pts, d->pts_logged == 12 ? "\n" : "");
+        if (d->pts_logged == 12) fflush(stdout);
+    }
+
+    frame->width = d->width;
+    frame->height = d->height;
+    frame->format = AV_PIX_FMT_YUV420P;
+    frame->best_effort_timestamp = s->pts;
+    frame->data[0] = s->y;
+    frame->data[1] = s->u;
+    frame->data[2] = s->v;
+    frame->linesize[0] = d->width;
+    frame->linesize[1] = frame->linesize[2] = (d->width + 1) / 2;
     return 1;
 }
 

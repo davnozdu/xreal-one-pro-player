@@ -1,0 +1,43 @@
+name: build-arm64
+
+on:
+  push:
+    branches: ['main']
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Clang + LLD
+        run: |
+          mkdir -p "$HOME/llvm-bin"
+          for v in "" -18 -17 -19; do
+            if command -v "clang$v" >/dev/null && command -v "ld.lld$v" >/dev/null; then
+              ln -sf "$(command -v clang$v)" "$HOME/llvm-bin/clang"
+              ln -sf "$(command -v ld.lld$v)" "$HOME/llvm-bin/ld.lld"
+              break
+            fi
+          done
+          if [ ! -e "$HOME/llvm-bin/ld.lld" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
+            ln -sf "$(command -v clang)" "$HOME/llvm-bin/clang"
+            ln -sf "$(command -v ld.lld)" "$HOME/llvm-bin/ld.lld"
+          fi
+          echo "$HOME/llvm-bin" >> "$GITHUB_PATH"
+
+      - name: Build xreal_miniplay (ARM64)
+        run: |
+          python3 build.py --clang clang --output dist/xreal_miniplay
+          file dist/xreal_miniplay
+          sha256sum dist/xreal_miniplay > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xreal-miniplay-arm64
+          path: |
+            dist/xreal_miniplay
+            dist/SHA256SUMS.txt

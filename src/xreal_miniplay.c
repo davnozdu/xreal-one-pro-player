@@ -37,7 +37,6 @@
 #include "xreal_vdec.h"
 #include "font8x8_basic.h"
 
-static void vsync_init(void *library);
 
 
 /* Linux input_event (64-bit aarch64) */
@@ -305,46 +304,6 @@ static void flush_display_frame(struct display *d) {
     }
 }
 
-/* Presentation is tied to the panel: the scanout ticks at 121.9 Hz, so a frame
- * submitted at an arbitrary moment lands in a random phase of the refresh and
- * the picture judders on vertical pans. Wait for the next tick before sending. */
-static volatile unsigned g_vsync_ticks;
-static int (*g_vsync_start)(void);
-static int (*g_vsync_stop)(void);
-
-static void on_display_vsync(void) { g_vsync_ticks++; }
-
-/* Frame presentation is scheduled in ticks, not in wall time: frame PTS maps to
- * a tick index from the playback start, so every frame is shown in its slot and
- * intervals never collapse to one tick or stretch to three. */
-static double g_vsync_rate;
-static unsigned g_tick_base;
-static int64_t g_pts_base;
-static int g_schedule_ready;
-static int64_t g_next_present_us;
-
-static void schedule_reset(int64_t pts_us) {
-    g_tick_base = g_vsync_ticks;
-    g_pts_base = pts_us;
-    g_schedule_ready = g_vsync_rate > 1.0;
-}
-
-
-static void vsync_init(void *library) {
-    int (*set_cb)(void (*)(void)) = dlsym(library, "NRVsyncSetCallback");
-    g_vsync_start = dlsym(library, "NRVsyncStart");
-    g_vsync_stop = dlsym(library, "NRVsyncStop");
-    if (!set_cb || !g_vsync_start || set_cb(on_display_vsync) != 0 || g_vsync_start() != 0) {
-        g_vsync_start = 0;
-        return;
-    }
-    unsigned before = g_vsync_ticks;
-    usleep(300000);
-    unsigned after = g_vsync_ticks;
-    if (after > before) g_vsync_rate = (after - before) / 0.3;
-    printf("Display vsync engaged (%.1f Hz)\n", g_vsync_rate);
-    fflush(stdout);
-}
 
 static volatile sig_atomic_t g_quit = 0;
 static void on_sig(int sig) { (void)sig; g_quit = 1; }
@@ -582,8 +541,6 @@ static int decode_video(struct video *v) {
 
 static int prepare_video(struct video *v, struct display *d, const char *title,
                          int64_t position, int64_t duration) {
-    if (!g_schedule_ready) schedule_reset(position);
-    g_next_present_us = position;
     AVFrame *f = v->frame;
     int64_t began = now_us();
     if (d->planar) {

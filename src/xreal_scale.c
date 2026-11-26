@@ -23,11 +23,6 @@ struct scale_job {
     int dst_stride;
     int width, height;
     struct yuv_matrix matrix;
-    /* Planar mode fields (when planar_mode != 0) */
-    int planar_mode;
-    const struct xreal_scale *uv_scale;
-    uint8_t *dst_u, *dst_v;
-    int dst_uv_stride;
 };
 
 struct xreal_scale {
@@ -77,72 +72,11 @@ static inline void blend_rows_neon(uint8_t *dst, const uint8_t *a, const uint8_t
     }
 }
 
-static void render_plane_band(const struct xreal_scale *s, const uint8_t *src, int src_stride,
-                              int src_w, int src_h, uint8_t *dst_base, int dst_stride,
-                              int dst_w, int dst_h, int row_begin, int row_end) {
-    if (src_w == dst_w && src_h == dst_h) {
-        for (int row = row_begin; row < row_end; row++) {
-            memcpy(dst_base + (size_t)row * (size_t)dst_stride,
-                   src + (size_t)row * (size_t)src_stride, (size_t)dst_w);
-        }
-        return;
-    }
-    const int groups = dst_w / 16;
-    int previous = -1;
-    uint8_t *prev_out = NULL;
-    uint8_t *pending_blend = NULL;
-    for (int row = row_begin; row < row_end; row++) {
-        int y = row * src_h / dst_h;
-        uint8_t *out = dst_base + (size_t)row * (size_t)dst_stride;
-        if (y == previous && prev_out) {
-            if (!pending_blend && row + 1 < row_end) {
-                pending_blend = out;
-            } else {
-                memcpy(out, prev_out, (size_t)dst_w);
-            }
-            continue;
-        }
-        const uint8_t *line = src + (size_t)y * (size_t)src_stride;
-        uint8_t *dst = out;
-        for (int g = 0; g < groups; g++) {
-            const struct pixel_group *map = &s->groups[g];
-            uint8x16_t v = vld1q_u8(line + map->luma_base);
-            vst1q_u8(dst, vrhaddq_u8(vqtbl1q_u8(v, map->luma_idx0),
-                                     vqtbl1q_u8(v, map->luma_idx1)));
-            dst += 16;
-        }
-        if (pending_blend && prev_out) {
-            blend_rows_neon(pending_blend, prev_out, out, (size_t)dst_w);
-            pending_blend = NULL;
-        }
-        previous = y;
-        prev_out = out;
-    }
-    if (pending_blend && prev_out) {
-        memcpy(pending_blend, prev_out, (size_t)dst_w);
-    }
-}
-
 static void render_band(const struct xreal_scale *s, int row_begin, int row_end) {
     const struct scale_job *j = &s->job;
     const AVFrame *f = j->frame;
     const int width = j->width;
     const int height = j->height;
-    if (j->planar_mode) {
-        render_plane_band(s, f->data[0], f->linesize[0], f->width, f->height,
-                          j->pixels, j->dst_stride, width, height, row_begin, row_end);
-        int uv_begin = row_begin >> 1;
-        int uv_end = row_end >> 1;
-        int src_cw = (f->width + 1) >> 1;
-        int src_ch = (f->height + 1) >> 1;
-        int dst_cw = width >> 1;
-        int dst_ch = height >> 1;
-        render_plane_band(j->uv_scale, f->data[1], f->linesize[1], src_cw, src_ch,
-                          j->dst_u, j->dst_uv_stride, dst_cw, dst_ch, uv_begin, uv_end);
-        render_plane_band(j->uv_scale, f->data[2], f->linesize[2], src_cw, src_ch,
-                          j->dst_v, j->dst_uv_stride, dst_cw, dst_ch, uv_begin, uv_end);
-        return;
-    }
     const int groups = width / 16;
     const struct yuv_matrix m = j->matrix;
 
@@ -245,8 +179,8 @@ static void *worker_main(void *opaque) {
         int h = s->job.height;
         pthread_mutex_unlock(&s->lock);
 
-        int begin = (id * h / SCALE_THREADS) & ~1;
-        int end = (id + 1 == SCALE_THREADS) ? h : (((id + 1) * h / SCALE_THREADS) & ~1);
+        int begin = id * h / SCALE_THREADS;
+        int end = (id + 1) * h / SCALE_THREADS;
         render_band(s, begin, end);
 
         pthread_mutex_lock(&s->lock);
@@ -432,53 +366,6 @@ int xreal_scale_yuv420(struct xreal_scale **scaler, const AVFrame *f, uint8_t *p
     pthread_mutex_unlock(&s->lock);
 
     render_band(s, 0, height / SCALE_THREADS);
-
-    pthread_mutex_lock(&s->lock);
-    while (s->pending > 0) {
-        pthread_cond_wait(&s->done_cond, &s->lock);
-    }
-    pthread_mutex_unlock(&s->lock);
-    return 1;
-}
-
-int xreal_scale_yuv420_planar(struct xreal_scale **y_scaler, struct xreal_scale **uv_scaler,
-                              const AVFrame *f, uint8_t *dst_y, int dst_y_stride,
-                              uint8_t *dst_u, uint8_t *dst_v, int dst_uv_stride,
-                              int width, int height) {
-    if ((f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P) ||
-        f->width < 32 || f->width > width || f->height > height || (width % 32) || (height % 2)) {
-        return 0;
-    }
-    int src_cw = (f->width + 1) >> 1;
-    int dst_cw = width >> 1;
-    if (!*y_scaler || (*y_scaler)->width != f->width || (*y_scaler)->output_width != width) {
-        xreal_scale_free(*y_scaler);
-        *y_scaler = make_scale(f->width, width);
-        if (!*y_scaler) return 0;
-    }
-    if (!*uv_scaler || (*uv_scaler)->width != src_cw || (*uv_scaler)->output_width != dst_cw) {
-        xreal_scale_free(*uv_scaler);
-        *uv_scaler = make_scale(src_cw, dst_cw);
-        if (!*uv_scaler) return 0;
-    }
-    struct xreal_scale *s = *y_scaler;
-    s->job = (struct scale_job){
-        .frame = f, .pixels = dst_y, .dst_stride = dst_y_stride,
-        .width = width, .height = height,
-        .planar_mode = 1, .uv_scale = *uv_scaler,
-        .dst_u = dst_u, .dst_v = dst_v, .dst_uv_stride = dst_uv_stride,
-    };
-    if (!s->pool_ready) {
-        render_band(s, 0, height);
-        return 1;
-    }
-    pthread_mutex_lock(&s->lock);
-    s->pending = SCALE_THREADS - 1;
-    s->generation++;
-    pthread_cond_broadcast(&s->start_cond);
-    pthread_mutex_unlock(&s->lock);
-
-    render_band(s, 0, (height / SCALE_THREADS) & ~1);
 
     pthread_mutex_lock(&s->lock);
     while (s->pending > 0) {

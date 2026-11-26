@@ -46,7 +46,7 @@ struct xreal_vdec {
     struct decoder_frame image;
     uint8_t *cached_map;
     uint32_t cached_size;
-    int active, fps, width, height, bitrate, pending, eof, have_frame;
+    int active, fps, width, height, bitrate, pending, max_pending, eof, have_frame, pts_logged;
     int (*start)(void *, int, int, int, int, int, int, int, int);
     int (*stop)(void *);
     int (*release)(void *);
@@ -59,7 +59,11 @@ struct xreal_vdec {
 };
 
 static int start_decoder(struct xreal_vdec *d) {
-    const int h264 = 1, profile = 3, queued_frames = 12, references = 4;
+    const int h264 = 1, profile = 3;
+    int high_res = (d->width * d->height) > (1280 * 720);
+    int queued_frames = high_res ? 4 : 10;
+    int references = high_res ? 2 : 4;
+    d->max_pending = high_res ? 3 : 6;
     if (d->start(d->handle, h264, profile, d->width, d->height,
                  d->bitrate, d->fps, queued_frames, references) != 0) return -1;
     d->active = 1;
@@ -197,7 +201,7 @@ static int send_packet(struct xreal_vdec *d, AVFormatContext *format) {
 int xreal_vdec_next(struct xreal_vdec *d, AVFormatContext *format, AVFrame *frame) {
     release_image(d);
     if (d->eof && d->pending <= 0) return 0;
-    while (!d->eof && d->pending < 6) {
+    while (!d->eof && d->pending < d->max_pending) {
         if (send_packet(d, format) < 0) return -1;
     }
     d->image = (struct decoder_frame){0};
@@ -206,6 +210,15 @@ int xreal_vdec_next(struct xreal_vdec *d, AVFormatContext *format, AVFrame *fram
     }
     d->have_frame = 1;
     d->pending--;
+    if (d->pts_logged < 12) {
+        if (d->pts_logged == 0) printf("VDEC first PTS:");
+        printf(" %lld", (long long)d->image.pts);
+        d->pts_logged++;
+        if (d->pts_logged == 12) {
+            putchar('\n');
+            fflush(stdout);
+        }
+    }
     const struct frame_metadata *m = d->image.metadata;
     if (m->width != (uint32_t)d->width || m->height != (uint32_t)d->height ||
         !m->planes[0] || !m->planes[1] || !m->planes[2] ||

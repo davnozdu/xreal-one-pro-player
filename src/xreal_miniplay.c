@@ -211,9 +211,6 @@ static int show_frame(struct display *d) {
         return result;
     }
     struct display_frame *frame = &d->frames[d->current];
-    if (d->cached_pixels[d->current] && d->flush_cache_pa) {
-        d->flush_cache_pa(frame->phys_addr, OLED_BYTES);
-    }
     int left = d->send(0, frame);
     int right = d->send(1, frame);
     if (left || right) {
@@ -221,6 +218,14 @@ static int show_frame(struct display *d) {
         return -1;
     }
     return 0;
+}
+
+static void flush_display_frame(struct display *d) {
+    if (d->planar) return;
+    struct display_frame *frame = &d->frames[d->current];
+    if (d->cached_pixels[d->current] && d->flush_cache_pa) {
+        d->flush_cache_pa(frame->phys_addr, OLED_BYTES);
+    }
 }
 
 static volatile sig_atomic_t g_quit = 0;
@@ -457,8 +462,8 @@ static int decode_video(struct video *v) {
     }
 }
 
-static int render_video(struct video *v, struct display *d, const char *title,
-                        int64_t position, int64_t duration) {
+static int prepare_video(struct video *v, struct display *d, const char *title,
+                         int64_t position, int64_t duration) {
     AVFrame *f = v->frame;
     int64_t began = now_us();
     if (d->planar) {
@@ -475,7 +480,7 @@ static int render_video(struct video *v, struct display *d, const char *title,
             return -1;
         }
         if (title) draw_progress(d, title, position, duration);
-        return show_frame(d);
+        return 0;
     }
     d->current ^= 1;
     uint8_t *dst = (uint8_t *)display_pixels(d);
@@ -491,11 +496,9 @@ static int render_video(struct video *v, struct display *d, const char *title,
         if (rows != OLED_HEIGHT) return -1;
     }
     if (title) draw_progress(d, title, position, duration);
-    int64_t submitted = now_us();
-    v->prepare_us += submitted - began;
-    int rc = show_frame(d);
-    v->submit_us += now_us() - submitted;
-    return rc;
+    flush_display_frame(d);
+    v->prepare_us += now_us() - began;
+    return 0;
 }
 
 struct playback {
@@ -519,6 +522,7 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
                 if (xreal_audio_update(&p->audio, p->clock_us, 0, -1) != 0) return -1;
                 if (p->have_frame) {
                     draw_progress(p->display, p->title, now - p->clock_us, p->duration);
+                    flush_display_frame(p->display);
                     if (show_frame(p->display) != 0) return -1;
                 }
             }
@@ -558,6 +562,8 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     int64_t last_pts = -interval;
     int64_t last_rendered_at = 0;
     int64_t seek_to = 0;
+    int64_t dt_min = INT64_MAX, dt_max = 0, dt_sum = 0;
+    int dt_count = 0, dt_spikes = 0;
     int shown = 0, dropped = 0;
     int result = 0;
 
@@ -606,31 +612,44 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
                 av_rescale_q(pts, v->stream->time_base, AV_TIME_BASE_Q) - v->origin_us;
         }
         if (pts < seek_to) continue;
+        last_pts = pts;
+        int64_t now = now_us();
+        if (p->have_frame &&
+            now - p->clock_us - pts > 2 * interval &&
+            now - last_rendered_at < 2 * interval) {
+            dropped++;
+            continue;
+        }
+        const char *title = (!p->have_frame || now < p->progress_until) ? p->title : NULL;
+        if (prepare_video(v, d, title, pts, duration) != 0) return -1;
         if (!p->have_frame) {
-            /* Anchor playback clock after initial hardware decoder pre-buffering. */
+            /* Anchor playback clock after initial decode + prepare. */
             int64_t anchor = now_us();
             p->clock_us = anchor - pts;
             p->progress_until = anchor + 3 * (int64_t)AV_TIME_BASE;
             if (max_secs > 0) p->end_us = anchor + max_secs * (int64_t)AV_TIME_BASE;
             if (xreal_audio_update(&p->audio, p->clock_us, 1, -1) != 0) return -1;
+        } else {
+            result = wait_for_position(p, pts);
+            if (result < 0) return -1;
+            if (result == 0) {
+                if (p->buttons->seek_delta && !g_quit) continue;
+                break;
+            }
         }
-        result = wait_for_position(p, pts);
-        if (result < 0) return -1;
-        if (result == 0) {
-            if (p->buttons->seek_delta && !g_quit) continue;
-            break;
+        int64_t submit_begin = now_us();
+        if (show_frame(d) != 0) return -1;
+        int64_t submitted_at = now_us();
+        v->submit_us += submitted_at - submit_begin;
+        if (last_rendered_at > 0) {
+            int64_t dt = submitted_at - last_rendered_at;
+            if (dt < dt_min) dt_min = dt;
+            if (dt > dt_max) dt_max = dt;
+            dt_sum += dt;
+            dt_count++;
+            if (dt > interval + interval / 2) dt_spikes++;
         }
-        last_pts = pts;
-        int64_t now = now_us();
-        if (now - p->clock_us - pts > 2 * interval &&
-            now - last_rendered_at < 2 * interval) {
-            dropped++;
-            continue;
-        }
-        const char *title = now < p->progress_until ? p->title : NULL;
-        if (render_video(v, d, title, pts, duration) != 0) return -1;
-        /* Allow catch-up after a slow framebuffer write. */
-        last_rendered_at = now_us();
+        last_rendered_at = submitted_at;
         p->have_frame = 1;
         shown++;
     }
@@ -652,6 +671,9 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         printf("Mean milliseconds: acquire %.1f, prepare %.1f, submit %.1f\n",
                v->decode_us / (1000.0 * v->decoded), v->prepare_us / (1000.0 * shown),
                v->submit_us / (1000.0 * shown));
+    if (dt_count > 0)
+        printf("Present interval (ms): min %.1f, avg %.1f, max %.1f, spikes(>1.5x) %d/%d\n",
+               dt_min / 1000.0, dt_sum / (1000.0 * dt_count), dt_max / 1000.0, dt_spikes, dt_count);
     printf("Shown %d frames, dropped %d late frames.\n", shown, dropped);
     fflush(stdout);
     return shown || g_quit ? 0 : -1;

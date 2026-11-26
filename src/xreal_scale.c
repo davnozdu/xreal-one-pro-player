@@ -65,6 +65,32 @@ static void render_band(const struct xreal_scale *s, int row_begin, int row_end)
     const int groups = width / 16;
     const struct yuv_matrix m = j->matrix;
 
+    if (f->width == width && f->height == height) {
+        /* Fast 1:1 native path (e.g. 1920x1080 -> 1920x1080): zero row-copy, no vqtbl. */
+        for (int row = row_begin; row < row_end; row++) {
+            const uint8_t *luma = f->data[0] + row * f->linesize[0];
+            const uint8_t *cb = f->data[1] + (row >> 1) * f->linesize[1];
+            const uint8_t *cr = f->data[2] + (row >> 1) * f->linesize[2];
+            uint8_t *dst = j->pixels + (size_t)row * (size_t)width * 4;
+            for (int g = 0; g < groups; g++) {
+                uint8x16_t yy = vld1q_u8(luma);
+                uint8x8_t u8 = vld1_u8(cb);
+                uint8x8_t v8 = vld1_u8(cr);
+                uint8x8x2_t uu = vzip_u8(u8, u8);
+                uint8x8x2_t vv = vzip_u8(v8, v8);
+                uint8x8x4_t lo = to_bgra(vget_low_u8(yy), uu.val[0], vv.val[0], m);
+                uint8x8x4_t hi = to_bgra(vget_high_u8(yy), uu.val[1], vv.val[1], m);
+                vst4_u8(dst, lo);
+                vst4_u8(dst + 32, hi);
+                luma += 16;
+                cb += 8;
+                cr += 8;
+                dst += 64;
+            }
+        }
+        return;
+    }
+
     uint8_t yrow[1920], urow[960], vrow[960];
     int previous = -1;
     uint8_t *prev_out = NULL;

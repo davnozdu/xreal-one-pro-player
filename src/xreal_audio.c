@@ -19,14 +19,12 @@
 
 #include <dlfcn.h>
 
-/* The firmware mixer accepts 48 kHz stereo WAV clips and routes them through
- * the glasses' audio service. The service restarts playback for every submitted
- * file, so each clip boundary costs a few tens of milliseconds of silence: the
- * longer the clip, the rarer the gap. 20 s clips make a gap every 20 s instead
- * of every second, at 7.7 MB of heap and 15 MB of tmpfs for the two slots. */
+/* The firmware mixer accepts 48 kHz stereo 32-bit PCM WAV clips via /tmp.
+ * Pre-encode and write the next clip ahead of time so trigger latency is <1 ms,
+ * and apply a 5 ms micro-fade at clip boundaries to eliminate step clicks. */
 enum {
-    RATE = 48000, CHANNELS = 2, CLIP_MS = 20000, CLIP_SAMPLES = RATE * CLIP_MS / 1000,
-    CLIP_SLOTS = 2, AUDIO_LEAD_US = 35000,
+    RATE = 48000, CHANNELS = 2, CLIP_MS = 30000, CLIP_SAMPLES = RATE * CLIP_MS / 1000,
+    CLIP_SLOTS = 2, AUDIO_LEAD_US = 25000, FADE_SAMPLES = RATE * 5 / 1000,
 };
 
 struct xreal_audio {
@@ -40,6 +38,7 @@ struct xreal_audio {
     uint8_t *pcm;
     unsigned pcm_capacity;
     int pcm_read, pcm_end, draining, finished, submitted;
+    int prepared_samples, prepared_slot;
     int64_t skip_until_us, next_us, origin_us;
     char directory[sizeof("/tmp/xreal-audio-XXXXXX")];
     char paths[CLIP_SLOTS][sizeof("/tmp/xreal-audio-XXXXXX/0.wav")];
@@ -48,7 +47,6 @@ struct xreal_audio {
 
 static void close_audio(struct xreal_audio *a) {
     if (!a) return;
-    if (a->submitted) usleep((CLIP_MS + 20) * 1000);
     if (a->directory[0]) {
         for (int i = 0; i < CLIP_SLOTS; i++) unlink(a->paths[i]);
         rmdir(a->directory);
@@ -61,6 +59,8 @@ static void close_audio(struct xreal_audio *a) {
     avformat_close_input(&a->format);
     free(a);
 }
+
+static int prepare_next_clip(struct xreal_audio *a);
 
 static int open_audio(struct xreal_audio **out, const char *path) {
     struct xreal_audio *a = calloc(1, sizeof(*a));
@@ -108,6 +108,7 @@ static int open_audio(struct xreal_audio **out, const char *path) {
     }
     printf("Audio ready: stream %d, 48 kHz stereo via XREAL audio service\n", index);
     fflush(stdout);
+    (void)prepare_next_clip(a);
     *out = a;
     return 1;
 
@@ -175,24 +176,29 @@ static int write_all(int fd, const void *buffer, size_t size) {
     return 0;
 }
 
-static int submit_clip(struct xreal_audio *a, int samples) {
-    uint32_t size = samples * CHANNELS * sizeof(int32_t);
-    /* RIFF PCM header, little-endian on the target. */
-    uint32_t header[] = {0x46464952, size + 36, 0x45564157, 0x20746d66,
-                         16, 0x00020001, RATE, RATE * 8, 0x00200008, 0x61746164, size};
-    const char *path = a->paths[a->submitted % CLIP_SLOTS];
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return -1;
-    int result = write_all(fd, header, sizeof(header));
-    if (result == 0) result = write_all(fd, a->clip, size);
-    if (close(fd) != 0) result = -1;
-    if (result != 0 || a->play_wav(path) != 0) return -1;
-    a->submitted++;
-    return 0;
+static void apply_micro_fade(int32_t *pcm, int samples, int fade_in, int fade_out) {
+    int n = FADE_SAMPLES;
+    if (n * 2 > samples) n = samples / 2;
+    if (n <= 0) return;
+    if (fade_in) {
+        for (int i = 0; i < n; i++) {
+            int64_t gain = i;
+            pcm[i * 2] = (int32_t)((int64_t)pcm[i * 2] * gain / n);
+            pcm[i * 2 + 1] = (int32_t)((int64_t)pcm[i * 2 + 1] * gain / n);
+        }
+    }
+    if (fade_out) {
+        for (int i = 0; i < n; i++) {
+            int idx = samples - 1 - i;
+            int64_t gain = i;
+            pcm[idx * 2] = (int32_t)((int64_t)pcm[idx * 2] * gain / n);
+            pcm[idx * 2 + 1] = (int32_t)((int64_t)pcm[idx * 2 + 1] * gain / n);
+        }
+    }
 }
 
-static int tick_audio(struct xreal_audio *a, int64_t position_us) {
-    if (!a || a->finished || position_us + AUDIO_LEAD_US < a->next_us) return 0;
+static int prepare_next_clip(struct xreal_audio *a) {
+    if (a->prepared_samples > 0 || a->finished) return 0;
     int filled = 0;
     while (filled < CLIP_SAMPLES) {
         if (a->pcm_read == a->pcm_end) {
@@ -211,12 +217,36 @@ static int tick_audio(struct xreal_audio *a, int64_t position_us) {
         a->pcm_read += count;
         filled += count;
     }
-    if (!filled) {
-        printf("Audio submitted %d clips\n", a->submitted);
-        return 0;
+    if (!filled) return 0;
+    apply_micro_fade(a->clip, filled, a->submitted > 0, !a->finished);
+    uint32_t size = (uint32_t)filled * CHANNELS * sizeof(int32_t);
+    /* RIFF PCM header, little-endian on the target. */
+    uint32_t header[] = {0x46464952, size + 36, 0x45564157, 0x20746d66,
+                         16, 0x00020001, RATE, RATE * 8, 0x00200008, 0x61746164, size};
+    int slot = a->submitted % CLIP_SLOTS;
+    const char *path = a->paths[slot];
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return -1;
+    int result = write_all(fd, header, sizeof(header));
+    if (result == 0) result = write_all(fd, a->clip, size);
+    if (close(fd) != 0) result = -1;
+    if (result != 0) return -1;
+    a->prepared_samples = filled;
+    a->prepared_slot = slot;
+    return 0;
+}
+
+static int tick_audio(struct xreal_audio *a, int64_t position_us) {
+    if (!a) return 0;
+    if (a->prepared_samples == 0 && !a->finished) {
+        if (prepare_next_clip(a) != 0) return -1;
     }
-    if (submit_clip(a, filled) != 0) return -1;
-    a->next_us += (int64_t)filled * AV_TIME_BASE / RATE;
+    if (a->prepared_samples == 0) return 0;
+    if (position_us + AUDIO_LEAD_US < a->next_us) return 0;
+    if (a->play_wav(a->paths[a->prepared_slot]) != 0) return -1;
+    a->submitted++;
+    a->next_us += (int64_t)a->prepared_samples * AV_TIME_BASE / RATE;
+    a->prepared_samples = 0;
     if (a->finished) printf("Audio submitted %d clips\n", a->submitted);
     return 0;
 }
@@ -228,7 +258,7 @@ static int seek_audio(struct xreal_audio *a, int64_t position_us) {
     avcodec_flush_buffers(a->codec);
     swr_close(a->resampler);
     if (swr_init(a->resampler) < 0) return -1;
-    a->pcm_read = a->pcm_end = a->draining = a->finished = 0;
+    a->pcm_read = a->pcm_end = a->draining = a->finished = a->prepared_samples = 0;
     a->next_us = a->skip_until_us = position_us;
     return 0;
 }

@@ -644,9 +644,6 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     int dt_count = 0, dt_spikes = 0;
     int shown = 0, dropped = 0;
     int result = 0;
-    uint8_t prev_sample[1024] = {0};
-    int have_sample = 0, mad_count = 0;
-    double mad_sum = 0.0, mad_max = 0.0;
 
     while (!g_quit && (!p->end_us || now_us() < p->end_us)) {
         if (p->buttons->seek_delta) {
@@ -681,32 +678,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         int64_t decode_start = now_us();
         result = decode_video(v);
         v->decode_us += now_us() - decode_start;
-        if (result > 0) {
-            v->decoded++;
-            if (v->decoded >= 30 && v->decoded <= 150 && v->frame->data[0] && v->frame->height >= 64) {
-                uint8_t cur_sample[1024];
-                int k = 0;
-                for (int r = 0; r < 32; r++) {
-                    const uint8_t *row = v->frame->data[0] + (r * v->frame->height / 32) * v->frame->linesize[0];
-                    for (int c = 0; c < 32; c++) {
-                        cur_sample[k++] = row[c * v->frame->width / 32];
-                    }
-                }
-                if (have_sample) {
-                    int diff = 0;
-                    for (int i = 0; i < 1024; i++) {
-                        int dval = (int)cur_sample[i] - (int)prev_sample[i];
-                        diff += dval < 0 ? -dval : dval;
-                    }
-                    double mad = diff / 1024.0;
-                    mad_sum += mad;
-                    if (mad > mad_max) mad_max = mad;
-                    mad_count++;
-                }
-                memcpy(prev_sample, cur_sample, sizeof(prev_sample));
-                have_sample = 1;
-            }
-        }
+        if (result > 0) v->decoded++;
         if (result <= 0) break;
         int64_t pts = v->frame->best_effort_timestamp;
         if (v->hardware_decoder) {
@@ -787,9 +759,6 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     if (dt_count > 0)
         printf("Present interval (ms): min %.1f, avg %.1f, max %.1f, spikes(>1.5x) %d/%d\n",
                dt_min / 1000.0, dt_sum / (1000.0 * dt_count), dt_max / 1000.0, dt_spikes, dt_count);
-    if (mad_count > 0)
-        printf("Frame MAD (30..150): avg %.2f, max %.2f (%d pairs)\n",
-               mad_sum / mad_count, mad_max, mad_count);
     printf("Shown %d frames, dropped %d late frames.\n", shown, dropped);
     printf("Per frame: decode %.2f ms, prepare %.2f ms, submit %.2f ms (interval %.2f ms)\n",
            v->decoded ? v->decode_us / 1000.0 / v->decoded : 0.0,
@@ -800,10 +769,11 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
 }
 
 int main(int argc, char **argv) {
-    int native_yuv = 0, hardware_decode = 0, reorder_depth = 4;
+    int native_yuv = 0, hardware_decode = 0, reorder_depth = 1;
     while (argc > 1) {
         if (strcmp(argv[1], "--yuv") == 0) native_yuv = 1;
         else if (strcmp(argv[1], "--hwdecode") == 0) hardware_decode = 1;
+        else if (strcmp(argv[1], "--reorder") == 0) reorder_depth = 4;
         else if (strcmp(argv[1], "--no-reorder") == 0) reorder_depth = 1;
         else break;
         argc--;

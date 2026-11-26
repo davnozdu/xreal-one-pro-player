@@ -38,12 +38,16 @@ _Static_assert(sizeof(struct decoder_packet) == 56, "decoder packet ABI");
 _Static_assert(sizeof(struct decoder_frame) == 56, "decoder frame ABI");
 _Static_assert(offsetof(struct frame_metadata, stride_y) == 0x70, "decoder metadata ABI");
 
+enum { VDEC_REORDER_CAP = 3 };
+
 struct xreal_vdec {
     void *handle;
     AVStream *stream;
     AVBSFContext *filter;
     AVPacket *packet;
     struct decoder_frame image;
+    struct decoder_frame queue[VDEC_REORDER_CAP];
+    int q_count, reorder_depth;
     uint8_t *cached_map;
     uint32_t cached_size;
     int active, fps, width, height, bitrate, pending, max_pending, eof, have_frame, pts_logged;
@@ -64,6 +68,7 @@ static int start_decoder(struct xreal_vdec *d) {
     int queued_frames = high_res ? 4 : 10;
     int references = high_res ? 2 : 4;
     d->max_pending = high_res ? 3 : 6;
+    d->reorder_depth = VDEC_REORDER_CAP;
     if (d->start(d->handle, h264, profile, d->width, d->height,
                  d->bitrate, d->fps, queued_frames, references) != 0) return -1;
     d->active = 1;
@@ -91,6 +96,10 @@ static int finish_decoder(struct xreal_vdec *d) {
 
 static void drain_ready(struct xreal_vdec *d) {
     release_image(d);
+    for (int i = 0; i < d->q_count; i++) {
+        d->release_frame(d->handle, &d->queue[i]);
+    }
+    d->q_count = 0;
     for (int i = 0; i < 16 && d->pending > 0; i++) {
         struct decoder_frame frame = {0};
         if (d->receive(d->handle, &frame, 0) != 0 || !frame.metadata) break;
@@ -200,18 +209,33 @@ static int send_packet(struct xreal_vdec *d, AVFormatContext *format) {
 
 int xreal_vdec_next(struct xreal_vdec *d, AVFormatContext *format, AVFrame *frame) {
     release_image(d);
-    if (d->eof && d->pending <= 0) return 0;
-    while (!d->eof && d->pending < d->max_pending) {
-        if (send_packet(d, format) < 0) return -1;
+    while (d->q_count < d->reorder_depth) {
+        while (!d->eof && d->pending < d->max_pending) {
+            if (send_packet(d, format) < 0) return -1;
+        }
+        if (d->eof && d->pending <= 0) break;
+        struct decoder_frame next = {0};
+        if (d->receive(d->handle, &next, 0) != 0 || !next.metadata) {
+            if (d->eof) break;
+            return -1;
+        }
+        d->pending--;
+        d->queue[d->q_count++] = next;
     }
-    d->image = (struct decoder_frame){0};
-    if (d->receive(d->handle, &d->image, 0) != 0 || !d->image.metadata) {
-        return d->eof ? 0 : -1;
+    if (d->q_count == 0) return 0;
+
+    int best = 0;
+    for (int i = 1; i < d->q_count; i++) {
+        if (d->queue[i].pts < d->queue[best].pts) best = i;
     }
+    d->image = d->queue[best];
+    for (int i = best + 1; i < d->q_count; i++) {
+        d->queue[i - 1] = d->queue[i];
+    }
+    d->q_count--;
     d->have_frame = 1;
-    d->pending--;
     if (d->pts_logged < 12) {
-        if (d->pts_logged == 0) printf("VDEC first PTS:");
+        if (d->pts_logged == 0) printf("VDEC reordered PTS:");
         d->pts_logged++;
         printf(" %lld%s", (long long)d->image.pts, d->pts_logged == 12 ? "\n" : "");
         if (d->pts_logged == 12) fflush(stdout);

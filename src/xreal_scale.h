@@ -6,7 +6,7 @@
 struct xreal_scale;
 
 int xreal_scale_yuv420(struct xreal_scale **scaler, const AVFrame *frame,
-                       uint8_t *pixels, int width, int height);
+                       uint8_t *pixels, int dst_stride, int width, int height);
 int xreal_scale_plane(struct xreal_scale **scaler, const uint8_t *source, int stride,
                       int source_width, int source_height, uint8_t *destination,
                       int width, int height);

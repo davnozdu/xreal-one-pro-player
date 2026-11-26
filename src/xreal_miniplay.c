@@ -303,6 +303,7 @@ static void flush_display_frame(struct display *d) {
 
 static volatile sig_atomic_t g_quit = 0;
 static int64_t g_lead_us;
+static int g_stretch = 0;
 static void on_sig(int sig) { (void)sig; g_quit = 1; }
 
 static int set_cpu_max_freq(const char *freq_khz, char *saved, size_t saved_sz) {
@@ -555,6 +556,34 @@ static int decode_video(struct video *v) {
     }
 }
 
+static void compute_fit_rect(int src_w, int src_h, int dst_w, int dst_h, int stretch,
+                             int *out_x, int *out_y, int *out_w, int *out_h) {
+    if (stretch || src_w <= 0 || src_h <= 0 ||
+        (int64_t)src_w * dst_h == (int64_t)src_h * dst_w) {
+        *out_x = 0;
+        *out_y = 0;
+        *out_w = dst_w;
+        *out_h = dst_h;
+        return;
+    }
+    int fit_w, fit_h;
+    if ((int64_t)src_w * dst_h > (int64_t)src_h * dst_w) {
+        fit_w = dst_w;
+        fit_h = (int)((int64_t)dst_w * src_h / src_w) & ~1;
+        if (fit_h < 2) fit_h = 2;
+        if (fit_h > dst_h) fit_h = dst_h;
+    } else {
+        fit_h = dst_h;
+        fit_w = ((int)((int64_t)dst_h * src_w / src_h) + 8) & ~15;
+        if (fit_w < 16) fit_w = 16;
+        if (fit_w > dst_w) fit_w = dst_w;
+    }
+    *out_w = fit_w;
+    *out_h = fit_h;
+    *out_x = ((dst_w - fit_w) / 2) & ~1;
+    *out_y = ((dst_h - fit_h) / 2) & ~1;
+}
+
 static int prepare_video(struct video *v, struct display *d, const char *title,
                          int64_t position, int64_t duration) {
     AVFrame *f = v->frame;
@@ -576,17 +605,29 @@ static int prepare_video(struct video *v, struct display *d, const char *title,
         return 0;
     }
     d->current = (d->current + 1) % d->num_buffers;
-    uint8_t *dst = (uint8_t *)display_pixels(d);
-    if (!xreal_scale_yuv420(&v->fast_scaler, f, dst, d->width, d->height)) {
+    uint32_t *fb = display_pixels(d);
+    int fit_x, fit_y, fit_w, fit_h;
+    compute_fit_rect(f->width, f->height, d->width, d->height, g_stretch,
+                     &fit_x, &fit_y, &fit_w, &fit_h);
+    if (fit_y > 0) {
+        fill_rect(fb, d->width, 0, 0, d->width, fit_y, 0xFF000000u);
+        fill_rect(fb, d->width, 0, fit_y + fit_h, d->width, d->height - fit_y - fit_h, 0xFF000000u);
+    }
+    if (fit_x > 0) {
+        fill_rect(fb, d->width, 0, fit_y, fit_x, fit_h, 0xFF000000u);
+        fill_rect(fb, d->width, fit_x + fit_w, fit_y, d->width - fit_x - fit_w, fit_h, 0xFF000000u);
+    }
+    uint8_t *sub_dst = (uint8_t *)(fb + (size_t)fit_y * (size_t)d->width + (size_t)fit_x);
+    if (!xreal_scale_yuv420(&v->fast_scaler, f, sub_dst, d->width * 4, fit_w, fit_h)) {
         v->scaler = sws_getCachedContext(v->scaler, f->width, f->height, f->format,
-                                        d->width, d->height, AV_PIX_FMT_BGRA,
+                                        fit_w, fit_h, AV_PIX_FMT_BGRA,
                                         SWS_FAST_BILINEAR, NULL, NULL, NULL);
         if (!v->scaler) return -1;
-        uint8_t *pixels[] = {dst, NULL, NULL, NULL};
+        uint8_t *pixels[] = {sub_dst, NULL, NULL, NULL};
         int strides[] = {d->width * 4, 0, 0, 0};
         int rows = sws_scale(v->scaler, (const uint8_t *const *)f->data, f->linesize,
                              0, f->height, pixels, strides);
-        if (rows != d->height) return -1;
+        if (rows != fit_h) return -1;
     }
     if (title) draw_progress(d, title, position, duration);
     flush_display_frame(d);
@@ -800,6 +841,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[1], "--hwdecode") == 0) hardware_decode = 1;
         else if (strcmp(argv[1], "--reorder") == 0) reorder_depth = 4;
         else if (strcmp(argv[1], "--no-reorder") == 0) reorder_depth = 1;
+        else if (strcmp(argv[1], "--stretch") == 0) g_stretch = 1;
         else break;
         argc--;
         argv++;

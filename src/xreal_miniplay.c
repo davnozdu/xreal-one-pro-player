@@ -172,9 +172,7 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h)
         return -1;
     }
 
-    /* Test: force software scaling into a 1080p OSD layer instead of the VO scaler. */
-    int can_vo_scale = 0;
-    (void)set_layer_attr; (void)set_layer_pos; (void)enable_layer; (void)set_chn_attr; (void)enable_chn;
+    int can_vo_scale = (set_layer_attr && set_layer_pos && enable_layer && set_chn_attr && enable_chn);
     if (can_vo_scale && req_w > 0 && req_h > 0 && req_w <= 1280 && req_h <= 720) {
         d->width = 1280;
         d->height = 720;
@@ -319,8 +317,31 @@ static int (*g_vsync_stop)(void);
 
 static void on_display_vsync(void) { g_vsync_ticks++; }
 
+/* Frame presentation is scheduled in ticks, not in wall time: frame PTS maps to
+ * a tick index from the playback start, so every frame is shown in its slot and
+ * intervals never collapse to one tick or stretch to three. */
+static double g_vsync_rate;
+static unsigned g_tick_base;
+static int64_t g_pts_base;
+static int g_schedule_ready;
+static int64_t g_next_present_us;
+
+static void schedule_reset(int64_t pts_us) {
+    g_tick_base = g_vsync_ticks;
+    g_pts_base = pts_us;
+    g_schedule_ready = g_vsync_rate > 1.0;
+}
+
 static void wait_display_vsync(void) {
     if (!g_vsync_start) return;
+    if (g_schedule_ready) {
+        int64_t offset = g_next_present_us - g_pts_base;
+        if (offset < 0) offset = 0;
+        unsigned target = g_tick_base + (unsigned)((offset * g_vsync_rate) / 1e6 + 0.5);
+        unsigned limit = g_vsync_ticks + 6;
+        while ((int)(g_vsync_ticks - target) < 0 && (int)(g_vsync_ticks - limit) < 0) usleep(200);
+        return;
+    }
     unsigned start = g_vsync_ticks;
     for (int i = 0; i < 500 && g_vsync_ticks == start; i++) usleep(100);
 }
@@ -333,7 +354,11 @@ static void vsync_init(void *library) {
         g_vsync_start = 0;
         return;
     }
-    printf("Display vsync engaged\n");
+    unsigned before = g_vsync_ticks;
+    usleep(300000);
+    unsigned after = g_vsync_ticks;
+    if (after > before) g_vsync_rate = (after - before) / 0.3;
+    printf("Display vsync engaged (%.1f Hz)\n", g_vsync_rate);
     fflush(stdout);
 }
 
@@ -573,6 +598,8 @@ static int decode_video(struct video *v) {
 
 static int prepare_video(struct video *v, struct display *d, const char *title,
                          int64_t position, int64_t duration) {
+    if (!g_schedule_ready) schedule_reset(position);
+    g_next_present_us = position;
     AVFrame *f = v->frame;
     int64_t began = now_us();
     if (d->planar) {

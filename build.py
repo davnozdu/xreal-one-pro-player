@@ -88,13 +88,15 @@ def main():
             make_stub(args.clang, stubs, soname, ver, syms)
         crt = td_path / 'crt_start.c'
         crt.write_text(CRT_START)
-        # Copy only FFmpeg headers into an isolated include dir so host x86 headers never leak
+        # Copy/symlink only FFmpeg headers into an isolated include dir so host x86 headers never leak
         ff_inc = td_path / 'ff_inc'
         ff_inc.mkdir()
+        search_dirs = [Path(args.ffmpeg_inc), Path('/usr/include/x86_64-linux-gnu'), Path('/usr/include/aarch64-linux-gnu'), Path('/usr/include')]
         for sub in ('libavcodec', 'libavformat', 'libavutil', 'libswscale'):
-            src = Path(args.ffmpeg_inc) / sub
-            if src.is_dir():
-                (ff_inc / sub).symlink_to(src)
+            src = next((d / sub for d in search_dirs if (d / sub).is_dir()), None)
+            if src is None:
+                raise FileNotFoundError(f'Missing FFmpeg header directory: {sub}')
+            (ff_inc / sub).symlink_to(src)
         subprocess.run([
             args.clang, '--target=aarch64-linux-gnu', '-O2', '-nostdlib',
             '-fuse-ld=lld', '-Wall', '-Wextra', '-Werror',

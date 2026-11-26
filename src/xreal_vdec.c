@@ -43,6 +43,8 @@ struct xreal_vdec {
     AVBSFContext *filter;
     AVPacket *packet;
     struct decoder_frame image;
+    uint8_t *cached_map;
+    uint32_t cached_size;
     int active, fps, width, height, bitrate, pending, eof, have_frame;
     int (*start)(void *, int, int, int, int, int, int, int, int);
     int (*stop)(void *);
@@ -50,6 +52,9 @@ struct xreal_vdec {
     int (*send)(void *, const struct decoder_packet *);
     int (*receive)(void *, struct decoder_frame *, int);
     int (*release_frame)(void *, struct decoder_frame *);
+    void *(*mmap_cache)(uint64_t, uint32_t);
+    int (*munmap_cache)(void *, uint32_t);
+    int (*invalid_cache)(uint64_t, void *, uint32_t);
 };
 
 static int start_decoder(struct xreal_vdec *d) {
@@ -61,6 +66,11 @@ static int start_decoder(struct xreal_vdec *d) {
 }
 
 static void release_image(struct xreal_vdec *d) {
+    if (d->cached_map) {
+        if (d->munmap_cache) d->munmap_cache(d->cached_map, d->cached_size);
+        d->cached_map = NULL;
+        d->cached_size = 0;
+    }
     if (d->have_frame) {
         d->release_frame(d->handle, &d->image);
         d->have_frame = 0;
@@ -132,8 +142,15 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream) {
     d->release_frame = dlsym(library, "XrlinuxCodecReleaseFrameBuffer");
     if (!create || !d->start || !d->stop || !d->release ||
         !d->send || !d->receive || !d->release_frame) goto fail;
+    void *hal = dlopen("/usr/lib/libhal_sys.so", RTLD_LAZY | RTLD_GLOBAL);
+    if (hal) {
+        d->mmap_cache = dlsym(hal, "ar_hal_sys_mmap_cache");
+        d->munmap_cache = dlsym(hal, "ar_hal_sys_munmap");
+        d->invalid_cache = dlsym(hal, "ar_hal_sys_mmz_invalid_cache");
+    }
     if (create(&d->handle) != 0 || !d->handle || start_decoder(d) != 0) goto fail;
-    printf("Hardware H.264 decoder ready: %dx%d at %d fps\n", d->width, d->height, d->fps);
+    printf("Hardware H.264 decoder ready: %dx%d at %d fps (cached=%d)\n",
+           d->width, d->height, d->fps, !!(d->mmap_cache && d->munmap_cache && d->invalid_cache));
     fflush(stdout);
     return d;
 
@@ -196,7 +213,42 @@ int xreal_vdec_next(struct xreal_vdec *d, AVFormatContext *format, AVFrame *fram
     frame->height = m->height;
     frame->format = AV_PIX_FMT_YUV420P;
     frame->best_effort_timestamp = d->image.pts;
-    for (int plane = 0; plane < 3; plane++) frame->data[plane] = m->planes[plane];
+    int mapped = 0;
+    if (d->mmap_cache && d->munmap_cache && d->invalid_cache &&
+        d->image.physical_address >= 0x33000000ULL &&
+        d->image.size >= (uint64_t)m->stride_y * m->height * 3 / 2 &&
+        d->image.size <= 16U * 1024U * 1024U &&
+        d->image.contiguous &&
+        m->planes[0] >= d->image.contiguous &&
+        m->planes[1] >= d->image.contiguous &&
+        m->planes[2] >= d->image.contiguous) {
+        ptrdiff_t off0 = m->planes[0] - d->image.contiguous;
+        ptrdiff_t off1 = m->planes[1] - d->image.contiguous;
+        ptrdiff_t off2 = m->planes[2] - d->image.contiguous;
+        if (off0 >= 0 && off1 >= 0 && off2 >= 0 &&
+            (uint64_t)off0 < d->image.size &&
+            (uint64_t)off1 < d->image.size &&
+            (uint64_t)off2 < d->image.size) {
+            uint32_t sz = (uint32_t)d->image.size;
+            void *v = d->mmap_cache(d->image.physical_address, sz);
+            if (v && v != (void *)-1) {
+                int irc = d->invalid_cache(d->image.physical_address, v, sz);
+                if (irc == 0 || (uint32_t)irc == 0x80028003u) {
+                    d->cached_map = (uint8_t *)v;
+                    d->cached_size = sz;
+                    frame->data[0] = d->cached_map + off0;
+                    frame->data[1] = d->cached_map + off1;
+                    frame->data[2] = d->cached_map + off2;
+                    mapped = 1;
+                } else {
+                    d->munmap_cache(v, sz);
+                }
+            }
+        }
+    }
+    if (!mapped) {
+        for (int plane = 0; plane < 3; plane++) frame->data[plane] = m->planes[plane];
+    }
     frame->linesize[0] = m->stride_y;
     frame->linesize[1] = frame->linesize[2] = m->stride_uv;
     return 1;

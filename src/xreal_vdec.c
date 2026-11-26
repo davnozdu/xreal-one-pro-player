@@ -57,7 +57,7 @@ struct xreal_vdec {
     struct vdec_slot slots[VDEC_SLOTS];
     int queue[VDEC_SLOTS];
     int ready_q[VDEC_READY_CAP];
-    int q_count, ready_head, ready_tail, ready_count, current_slot;
+    int q_count, reorder_depth, ready_head, ready_tail, ready_count, current_slot;
     int active, fps, width, height, bitrate, pending, max_pending, eof, pts_logged;
     pthread_mutex_t lock;
     pthread_cond_t cond;
@@ -156,7 +156,7 @@ void xreal_vdec_close(struct xreal_vdec *d) {
     free(d);
 }
 
-struct xreal_vdec *xreal_vdec_open(AVStream *stream) {
+struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
     const AVCodecParameters *params = stream->codecpar;
     if (params->codec_id != AV_CODEC_ID_H264 || params->width <= 0 || params->height <= 0 ||
         params->width > 1920 || params->height > 1080) return NULL;
@@ -167,6 +167,7 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream) {
     d->stream = stream;
     d->width = params->width;
     d->height = params->height;
+    d->reorder_depth = (reorder_depth >= 1 && reorder_depth <= VDEC_REORDER_DEPTH) ? reorder_depth : VDEC_REORDER_DEPTH;
     d->current_slot = -1;
     size_t y_bytes = (size_t)d->width * (size_t)d->height;
     size_t uv_bytes = (size_t)((d->width + 1) / 2) * (size_t)((d->height + 1) / 2);
@@ -367,7 +368,7 @@ static void *vdec_worker(void *opaque) {
         pthread_mutex_unlock(&d->lock);
         if (stopping) break;
 
-        while (d->q_count < VDEC_REORDER_DEPTH) {
+        while (d->q_count < d->reorder_depth) {
             int rc = acquire_to_slot(d, d->format);
             if (rc < 0) {
                 pthread_mutex_lock(&d->lock);

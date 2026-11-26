@@ -172,7 +172,9 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h)
         return -1;
     }
 
-    int can_vo_scale = (set_layer_attr && set_layer_pos && enable_layer && set_chn_attr && enable_chn);
+    /* Test: force software scaling into a 1080p OSD layer instead of the VO scaler. */
+    int can_vo_scale = 0;
+    (void)set_layer_attr; (void)set_layer_pos; (void)enable_layer; (void)set_chn_attr; (void)enable_chn;
     if (can_vo_scale && req_w > 0 && req_h > 0 && req_w <= 1280 && req_h <= 720) {
         d->width = 1280;
         d->height = 720;

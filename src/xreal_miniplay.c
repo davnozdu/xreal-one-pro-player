@@ -169,11 +169,14 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h)
         return -1;
     }
 
-    (void)req_w;
-    (void)req_h;
     int can_vo_scale = (set_layer_attr && set_layer_pos && enable_layer && set_chn_attr && enable_chn);
-    d->width = OLED_WIDTH;
-    d->height = OLED_HEIGHT;
+    if (can_vo_scale && req_w > 0 && req_h > 0 && req_w <= 1280 && req_h <= 720) {
+        d->width = 1280;
+        d->height = 720;
+    } else {
+        d->width = OLED_WIDTH;
+        d->height = OLED_HEIGHT;
+    }
     d->frame_bytes = (uint32_t)d->width * (uint32_t)d->height * 4u;
 
     /* Triple-buffer when 720p OSD fits comfortably (3 * 3.5 MiB = 10.5 MiB);
@@ -228,24 +231,23 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h)
         if (can_vo_scale) {
             uint8_t attr[0x68] = {0};
             uint32_t disp_w = OLED_WIDTH, disp_h = OLED_HEIGHT;
-            uint32_t img_w = (uint32_t)d->width, img_h = (uint32_t)d->height;
             uint32_t fmt = OLED_FORMAT;
             /* The layer rate must match the panel/content rate: driving a 90 Hz
              * layer with 60 fps frames repeats frames unevenly (11/22 ms) and
              * shows up as judder. Measured scanout on this panel is 121.9 Hz. */
             float fps = 120.0f;
-            uint32_t stride = ((img_w * 4u) + 127u) & ~127u;
+            uint32_t stride = ((disp_w * 4u) + 127u) & ~127u;
             uint32_t one = 1;
             memcpy(attr + 0x08, &disp_w, 4);
             memcpy(attr + 0x0c, &disp_h, 4);
-            memcpy(attr + 0x10, &img_w, 4);
-            memcpy(attr + 0x14, &img_h, 4);
+            memcpy(attr + 0x10, &disp_w, 4);
+            memcpy(attr + 0x14, &disp_h, 4);
             memcpy(attr + 0x18, &fps, 4);
             memcpy(attr + 0x1c, &fmt, 4);
             memcpy(attr + 0x34, &stride, 4);
             memcpy(attr + 0x64, &one, 4);
             int32_t pos[2] = {0, 0};
-            uint32_t chn[5] = {0, 0, 0, img_w, img_h};
+            uint32_t chn[5] = {0, 0, 0, disp_w, disp_h};
             int layer = display_layers[eye];
             int r_attr = set_layer_attr(layer, attr);
             int r_pos = r_attr == 0 ? set_layer_pos(layer, pos) : -1;

@@ -60,7 +60,9 @@ enum { PLANAR_BYTES = OLED_PIXELS * 3 / 2 };
  * always substitutes a 960x540 surface, so allocate full-size VB blocks. */
 struct display_frame {
     uint32_t width, height, format, stride, size, block, pool;
-    uint8_t driver_data[0x120 - 0x1c];
+    uint8_t driver_data0[0xf0 - 0x1c];
+    uint64_t phys_addr;
+    uint8_t driver_data1[0x120 - 0xf8];
     uint32_t *pixels;
     uint8_t tail[0x2a8 - 0x128];
 };
@@ -71,12 +73,14 @@ struct display_pool_config {
     char memory_zone[24];
 };
 
+_Static_assert(offsetof(struct display_frame, phys_addr) == 0xf0, "display phys ABI");
 _Static_assert(offsetof(struct display_frame, pixels) == 0x120, "display buffer ABI");
 _Static_assert(sizeof(struct display_frame) == 0x2a8, "display frame ABI");
 _Static_assert(sizeof(struct display_pool_config) == 40, "display pool ABI");
 
 struct display {
     struct display_frame frames[2];
+    uint32_t *cached_pixels[2];
     uint8_t *planar;
     int (*draw_yuv)(const void *, uint32_t);
     int (*configure_yuv)(const uint32_t *);
@@ -87,7 +91,14 @@ struct display {
     int (*disable_channel)(int, int);
     int (*disable_layer)(int);
     int (*send)(int, struct display_frame *);
+    void *(*mmap_cache)(uint64_t, uint32_t);
+    int (*munmap_cache)(void *, uint32_t);
+    int (*flush_cache_pa)(uint64_t, uint32_t);
 };
+
+static inline uint32_t *display_pixels(struct display *d) {
+    return d->cached_pixels[d->current] ? d->cached_pixels[d->current] : d->frames[d->current].pixels;
+}
 
 static const int display_layers[] = {1, 17};
 
@@ -95,6 +106,12 @@ static void close_display(struct display *d) {
     for (int i = 0; i < d->enabled; i++) {
         d->disable_channel(display_layers[i], 0);
         d->disable_layer(display_layers[i]);
+    }
+    for (int i = 0; i < 2; i++) {
+        if (d->cached_pixels[i] && d->munmap_cache) {
+            d->munmap_cache(d->cached_pixels[i], OLED_BYTES);
+            d->cached_pixels[i] = NULL;
+        }
     }
     for (int i = 0; i < d->allocated; i++) d->free_frame(&d->frames[i]);
     if (d->pool >= 0) d->destroy_pool(d->pool);
@@ -143,6 +160,13 @@ static int open_display(struct display *d, int native_yuv) {
         puts("Cannot create the 1920x1080 display buffer pool");
         return -1;
     }
+    void *hal = dlopen("/usr/lib/libhal_sys.so", RTLD_LAZY | RTLD_GLOBAL);
+    if (hal) {
+        d->mmap_cache = dlsym(hal, "ar_hal_sys_mmap_cache");
+        d->munmap_cache = dlsym(hal, "ar_hal_sys_munmap");
+        d->flush_cache_pa = dlsym(hal, "ar_hal_sys_mmz_flush_cache_pa");
+    }
+    int cached_ok = 0;
     for (int i = 0; i < 2; i++) {
         struct display_frame *frame = &d->frames[i];
         *frame = (struct display_frame){
@@ -158,6 +182,14 @@ static int open_display(struct display *d, int native_yuv) {
             puts("Cannot map the display frame");
             return -1;
         }
+        if (d->mmap_cache && d->munmap_cache && d->flush_cache_pa &&
+            frame->phys_addr >= 0x33000000ULL && frame->phys_addr < 0x40000000ULL) {
+            void *cv = d->mmap_cache(frame->phys_addr, OLED_BYTES);
+            if (cv && cv != (void *)-1) {
+                d->cached_pixels[i] = (uint32_t *)cv;
+                cached_ok++;
+            }
+        }
     }
     for (int eye = 0; eye < 2; eye++) {
         d->enabled++;
@@ -166,7 +198,7 @@ static int open_display(struct display *d, int native_yuv) {
             return -1;
         }
     }
-    puts("OLED overlay ready: 1920x1080 on both eyes");
+    printf("OLED overlay ready: 1920x1080 on both eyes (cached_mmz=%d/2)\n", cached_ok);
     fflush(stdout);
     return 0;
 }
@@ -178,6 +210,9 @@ static int show_frame(struct display *d) {
         return result;
     }
     struct display_frame *frame = &d->frames[d->current];
+    if (d->cached_pixels[d->current] && d->flush_cache_pa) {
+        d->flush_cache_pa(frame->phys_addr, OLED_BYTES);
+    }
     int left = d->send(0, frame);
     int right = d->send(1, frame);
     if (left || right) {
@@ -212,7 +247,7 @@ static void fill_panel(struct display *d, int x, int y, int width, int height, u
         return;
     }
     uint32_t color = 0xff000000 | (uint32_t)shade * 0x010101;
-    fill_rect(d->frames[d->current].pixels, x, y, width, height, color);
+    fill_rect(display_pixels(d), x, y, width, height, color);
 }
 
 static void draw_text(struct display *d, int x, int y, const char *text, int max_chars) {
@@ -417,7 +452,7 @@ static int render_video(struct video *v, struct display *d, const char *title,
         return show_frame(d);
     }
     d->current ^= 1;
-    uint8_t *dst = (uint8_t *)d->frames[d->current].pixels;
+    uint8_t *dst = (uint8_t *)display_pixels(d);
     if (!xreal_scale_yuv420(&v->fast_scaler, f, dst, OLED_WIDTH, OLED_HEIGHT)) {
         v->scaler = sws_getCachedContext(v->scaler, f->width, f->height, f->format,
                                         OLED_WIDTH, OLED_HEIGHT, AV_PIX_FMT_BGRA,
@@ -633,7 +668,7 @@ int main(int argc, char **argv) {
             poll_buttons(&btn);
             if (!btn.paused && !g_quit) {
                 display.current ^= 1;
-                uint32_t *fb = display.frames[display.current].pixels;
+                uint32_t *fb = display_pixels(&display);
                 render_argb_demo(fb, OLED_WIDTH, OLED_WIDTH, OLED_HEIGHT, frames++);
                 if (show_frame(&display) != 0) goto cleanup;
             }

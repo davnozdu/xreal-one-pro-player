@@ -622,18 +622,8 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
                 av_rescale_q(pts, v->stream->time_base, AV_TIME_BASE_Q) - v->origin_us;
         }
         if (pts < seek_to) continue;
-        last_pts = pts;
-        int64_t now = now_us();
-        if (p->have_frame &&
-            now - p->clock_us - pts > 2 * interval &&
-            now - last_rendered_at < 2 * interval) {
-            dropped++;
-            continue;
-        }
-        const char *title = (!p->have_frame || now < p->progress_until) ? p->title : NULL;
-        if (prepare_video(v, d, title, pts, duration) != 0) return -1;
         if (!p->have_frame) {
-            /* Anchor playback clock after initial decode + prepare. */
+            /* Anchor playback clock after initial hardware decoder pre-buffering. */
             int64_t anchor = now_us();
             p->clock_us = anchor - pts;
             p->progress_until = anchor + 3 * (int64_t)AV_TIME_BASE;
@@ -647,6 +637,16 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
                 break;
             }
         }
+        last_pts = pts;
+        int64_t now = now_us();
+        if (p->have_frame &&
+            now - p->clock_us - pts > 2 * interval &&
+            now - last_rendered_at < 2 * interval) {
+            dropped++;
+            continue;
+        }
+        const char *title = (!p->have_frame || now < p->progress_until) ? p->title : NULL;
+        if (prepare_video(v, d, title, pts, duration) != 0) return -1;
         int64_t submit_begin = now_us();
         if (show_frame(d) != 0) return -1;
         int64_t submitted_at = now_us();

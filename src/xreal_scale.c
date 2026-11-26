@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { SCALE_THREADS = 4 };
+enum { SCALE_THREADS = 3 };
 
 struct pixel_group {
     uint8x16_t luma_indices, chroma_indices;

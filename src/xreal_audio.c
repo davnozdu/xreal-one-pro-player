@@ -23,7 +23,7 @@
  * the glasses' audio service. Keep submissions on 60 ms mixer boundaries. */
 enum {
     RATE = 48000, CHANNELS = 2, CLIP_MS = 480, CLIP_SAMPLES = RATE * CLIP_MS / 1000,
-    CLIP_SLOTS = 8, AUDIO_LEAD_US = 20000,
+    CLIP_SLOTS = 8, AUDIO_LEAD_US = 150000,
 };
 
 struct xreal_audio {

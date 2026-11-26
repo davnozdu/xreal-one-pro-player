@@ -324,7 +324,11 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
             void *v = d->mmap_cache(hw.physical_address, sz);
             if (v && v != (void *)-1) {
                 int irc = d->invalid_cache(hw.physical_address, v, sz);
-                if (irc == 0 || (uint32_t)irc == 0x80028003u) {
+                if (d->pts_logged == 0 && d->q_count == 0) {
+                    printf("VDEC invalid_cache rc=0x%x\n", (unsigned)irc);
+                    fflush(stdout);
+                }
+                if (irc == 0) {
                     cached = (uint8_t *)v;
                     cached_sz = sz;
                     src0 = cached + off0;

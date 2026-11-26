@@ -306,6 +306,7 @@ static void flush_display_frame(struct display *d) {
 
 
 static volatile sig_atomic_t g_quit = 0;
+static int64_t g_lead_us;
 static void on_sig(int sig) { (void)sig; g_quit = 1; }
 
 static pid_t find_pilot_pid(void) {
@@ -709,7 +710,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
              * only the submit remains, so a slow scale cannot push the flip late. */
             const char *title = now < p->progress_until ? p->title : NULL;
             if (prepare_video(v, d, title, pts, duration) != 0) return -1;
-            result = wait_for_position(p, pts);
+            result = wait_for_position(p, pts - g_lead_us);
             if (result < 0) return -1;
             if (result == 0) {
                 if (p->buttons->seek_delta && !g_quit) continue;
@@ -787,6 +788,7 @@ int main(int argc, char **argv) {
 
     int demo = strcmp(argv[1], "--demo") == 0;
     int max_secs = argc >= 3 ? (int)strtol(argv[2], NULL, 10) : 0;
+    g_lead_us = argc >= 4 ? strtol(argv[3], NULL, 10) * 1000 : 0;
     struct video video = {0};
     struct display display = {.pool = -1};
     struct btn_state btn = {.fd = -1};

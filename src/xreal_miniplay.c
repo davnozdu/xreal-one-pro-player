@@ -37,7 +37,6 @@
 #include "xreal_vdec.h"
 #include "font8x8_basic.h"
 
-static void wait_display_vsync(void);
 static void vsync_init(void *library);
 
 
@@ -151,7 +150,6 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h)
         fflush(stdout);
         return 0;
     }
-    vsync_init(library);
     int (*init)(void) = dlsym(library, "AR_MPI_SYS_Init");
     int (*create_pool)(struct display_pool_config *) = dlsym(library, "AR_MPI_VB_CreatePool");
     int (*allocate)(struct display_frame *) = dlsym(library, "get_osd_vb_frame");
@@ -283,7 +281,6 @@ static int show_frame(struct display *d) {
         if (result != 0) printf("YUV frame submission failed: %d\n", result);
         return result;
     }
-    wait_display_vsync();
     struct display_frame *frame = &d->frames[d->current];
     int left = d->send(0, frame);
     int right = d->send(1, frame);
@@ -332,19 +329,6 @@ static void schedule_reset(int64_t pts_us) {
     g_schedule_ready = g_vsync_rate > 1.0;
 }
 
-static void wait_display_vsync(void) {
-    if (!g_vsync_start) return;
-    if (g_schedule_ready) {
-        int64_t offset = g_next_present_us - g_pts_base;
-        if (offset < 0) offset = 0;
-        unsigned target = g_tick_base + (unsigned)((offset * g_vsync_rate) / 1e6 + 0.5);
-        unsigned limit = g_vsync_ticks + 6;
-        while ((int)(g_vsync_ticks - target) < 0 && (int)(g_vsync_ticks - limit) < 0) usleep(200);
-        return;
-    }
-    unsigned start = g_vsync_ticks;
-    for (int i = 0; i < 500 && g_vsync_ticks == start; i++) usleep(100);
-}
 
 static void vsync_init(void *library) {
     int (*set_cb)(void (*)(void)) = dlsym(library, "NRVsyncSetCallback");
@@ -757,6 +741,17 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             if (max_secs > 0) p->end_us = anchor + max_secs * (int64_t)AV_TIME_BASE;
             if (xreal_audio_update(&p->audio, p->clock_us, 1, -1) != 0) return -1;
         } else {
+            int64_t now = now_us();
+            if (now - p->clock_us - pts > 2 * interval &&
+                now - last_rendered_at < 2 * interval) {
+                dropped++;
+                last_pts = pts;
+                continue;
+            }
+            /* Scale and compose into the spare buffer first: at the frame deadline
+             * only the submit remains, so a slow scale cannot push the flip late. */
+            const char *title = now < p->progress_until ? p->title : NULL;
+            if (prepare_video(v, d, title, pts, duration) != 0) return -1;
             result = wait_for_position(p, pts);
             if (result < 0) return -1;
             if (result == 0) {
@@ -765,15 +760,10 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             }
         }
         last_pts = pts;
-        int64_t now = now_us();
-        if (p->have_frame &&
-            now - p->clock_us - pts > 2 * interval &&
-            now - last_rendered_at < 2 * interval) {
-            dropped++;
-            continue;
+        if (!p->have_frame) {
+            const char *title = p->title;
+            if (prepare_video(v, d, title, pts, duration) != 0) return -1;
         }
-        const char *title = (!p->have_frame || now < p->progress_until) ? p->title : NULL;
-        if (prepare_video(v, d, title, pts, duration) != 0) return -1;
         int64_t submit_begin = now_us();
         if (show_frame(d) != 0) return -1;
         int64_t submitted_at = now_us();
@@ -812,6 +802,10 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         printf("Present interval (ms): min %.1f, avg %.1f, max %.1f, spikes(>1.5x) %d/%d\n",
                dt_min / 1000.0, dt_sum / (1000.0 * dt_count), dt_max / 1000.0, dt_spikes, dt_count);
     printf("Shown %d frames, dropped %d late frames.\n", shown, dropped);
+    printf("Per frame: decode %.2f ms, prepare %.2f ms, submit %.2f ms (interval %.2f ms)\n",
+           v->decoded ? v->decode_us / 1000.0 / v->decoded : 0.0,
+           shown ? v->prepare_us / 1000.0 / shown : 0.0,
+           shown ? v->submit_us / 1000.0 / shown : 0.0, interval / 1000.0);
     fflush(stdout);
     return shown || g_quit ? 0 : -1;
 }

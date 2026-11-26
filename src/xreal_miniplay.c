@@ -644,7 +644,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     int64_t start = now_us();
     p->clock_us = start;
     p->duration = duration;
-    p->progress_until = start + 3 * (int64_t)AV_TIME_BASE;
+    p->progress_until = 0;
     if (xreal_audio_update(&p->audio, p->clock_us, 1, -1) != 0) return -1;
     p->end_us = max_secs > 0 ? start + max_secs * (int64_t)AV_TIME_BASE : 0;
 
@@ -710,7 +710,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             /* Anchor playback clock after initial hardware decoder pre-buffering. */
             int64_t anchor = now_us();
             p->clock_us = anchor - pts;
-            p->progress_until = anchor + 3 * (int64_t)AV_TIME_BASE;
+            p->progress_until = 0;
             if (max_secs > 0) p->end_us = anchor + max_secs * (int64_t)AV_TIME_BASE;
             if (xreal_audio_update(&p->audio, p->clock_us, 1, -1) != 0) return -1;
         } else {
@@ -724,11 +724,11 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             if (d->num_buffers == 2 && last_rendered_at > 0) {
                 /* Wait one panel scanout (~8.2 ms at 121.9 Hz) before overwriting
                  * the alternate buffer so we never tear/artifact the active scanout. */
-                int64_t safe_at = last_rendered_at + 8400;
+                int64_t safe_at = last_rendered_at + 8200;
                 int64_t cur = now_us();
                 if (safe_at > cur) {
                     int64_t w = safe_at - cur;
-                    if (w > 8400) w = 8400;
+                    if (w > 8200) w = 8200;
                     usleep((useconds_t)w);
                 }
             }
@@ -745,8 +745,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         }
         last_pts = pts;
         if (!p->have_frame) {
-            const char *title = p->title;
-            if (prepare_video(v, d, title, pts, duration) != 0) return -1;
+            if (prepare_video(v, d, NULL, pts, duration) != 0) return -1;
         }
         int64_t submit_begin = now_us();
         if (show_frame(d) != 0) return -1;

@@ -57,6 +57,19 @@ static uint8x8x4_t to_bgra(uint8x8_t y, uint8x8_t u, uint8x8_t v, struct yuv_mat
                           vqrshrun_n_s16(red, 5), vdup_n_u8(255)}};
 }
 
+static inline void blend_rows_neon(uint8_t *dst, const uint8_t *a, const uint8_t *b, size_t bytes) {
+    size_t i = 0;
+    for (; i + 64 <= bytes; i += 64) {
+        vst1q_u8(dst + i,      vrhaddq_u8(vld1q_u8(a + i),      vld1q_u8(b + i)));
+        vst1q_u8(dst + i + 16, vrhaddq_u8(vld1q_u8(a + i + 16), vld1q_u8(b + i + 16)));
+        vst1q_u8(dst + i + 32, vrhaddq_u8(vld1q_u8(a + i + 32), vld1q_u8(b + i + 32)));
+        vst1q_u8(dst + i + 48, vrhaddq_u8(vld1q_u8(a + i + 48), vld1q_u8(b + i + 48)));
+    }
+    for (; i + 16 <= bytes; i += 16) {
+        vst1q_u8(dst + i, vrhaddq_u8(vld1q_u8(a + i), vld1q_u8(b + i)));
+    }
+}
+
 static void render_band(const struct xreal_scale *s, int row_begin, int row_end) {
     const struct scale_job *j = &s->job;
     const AVFrame *f = j->frame;
@@ -93,21 +106,25 @@ static void render_band(const struct xreal_scale *s, int row_begin, int row_end)
 
     int previous = -1;
     uint8_t *prev_out = NULL;
+    uint8_t *pending_blend = NULL;
+    const size_t row_bytes = (size_t)width * 4;
 
     for (int row = row_begin; row < row_end; row++) {
         int y = row * f->height / height;
-        uint8_t *out = j->pixels + (size_t)row * (size_t)width * 4;
+        uint8_t *out = j->pixels + (size_t)row * row_bytes;
         if (y == previous && prev_out) {
-            /* Duplicate source scanline (e.g. 360 of 1080 rows for 720p->1080p):
-             * copy the already-converted BGRA row instead of redoing NEON CSC. */
-            memcpy(out, prev_out, (size_t)width * 4);
+            /* Interpolated output row: defer and fill with 50/50 NEON bilinear blend
+             * once the next distinct source row is converted (smooths upscaled edges). */
+            if (!pending_blend && row + 1 < row_end) {
+                pending_blend = out;
+            } else {
+                memcpy(out, prev_out, row_bytes);
+            }
             continue;
         }
         const uint8_t *luma = f->data[0] + y * f->linesize[0];
         const uint8_t *cb = f->data[1] + (y >> 1) * f->linesize[1];
         const uint8_t *cr = f->data[2] + (y >> 1) * f->linesize[2];
-        previous = y;
-        prev_out = out;
 
         uint8_t *dst = out;
         for (int g = 0; g < groups; g++) {
@@ -121,6 +138,15 @@ static void render_band(const struct xreal_scale *s, int row_begin, int row_end)
             vst4_u8(dst + 32, hi);
             dst += 64;
         }
+        if (pending_blend && prev_out) {
+            blend_rows_neon(pending_blend, prev_out, out, row_bytes);
+            pending_blend = NULL;
+        }
+        previous = y;
+        prev_out = out;
+    }
+    if (pending_blend && prev_out) {
+        memcpy(pending_blend, prev_out, row_bytes);
     }
 }
 

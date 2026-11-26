@@ -169,14 +169,11 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h)
         return -1;
     }
 
+    (void)req_w;
+    (void)req_h;
     int can_vo_scale = (set_layer_attr && set_layer_pos && enable_layer && set_chn_attr && enable_chn);
-    if (can_vo_scale && req_w > 0 && req_h > 0 && req_w <= 1280 && req_h <= 720) {
-        d->width = 1280;
-        d->height = 720;
-    } else {
-        d->width = OLED_WIDTH;
-        d->height = OLED_HEIGHT;
-    }
+    d->width = OLED_WIDTH;
+    d->height = OLED_HEIGHT;
     d->frame_bytes = (uint32_t)d->width * (uint32_t)d->height * 4u;
 
     /* Triple-buffer when 720p OSD fits comfortably (3 * 3.5 MiB = 10.5 MiB);
@@ -307,6 +304,25 @@ static void flush_display_frame(struct display *d) {
 static volatile sig_atomic_t g_quit = 0;
 static int64_t g_lead_us;
 static void on_sig(int sig) { (void)sig; g_quit = 1; }
+
+static int set_cpu_max_freq(const char *freq_khz, char *saved, size_t saved_sz) {
+    const char *path = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq";
+    if (saved && saved_sz > 0) {
+        saved[0] = '\0';
+        int rfd = open(path, O_RDONLY);
+        if (rfd >= 0) {
+            ssize_t n = read(rfd, saved, saved_sz - 1);
+            close(rfd);
+            if (n > 0) saved[n] = '\0';
+        }
+    }
+    int wfd = open(path, O_WRONLY);
+    if (wfd < 0) return -1;
+    ssize_t len = (ssize_t)strlen(freq_khz);
+    ssize_t wr = write(wfd, freq_khz, (size_t)len);
+    close(wfd);
+    return wr == len ? 0 : -1;
+}
 
 static pid_t find_pilot_pid(void) {
     DIR *dir = opendir("/proc");
@@ -705,6 +721,17 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
                 last_pts = pts;
                 continue;
             }
+            if (d->num_buffers == 2 && last_rendered_at > 0) {
+                /* Wait one panel scanout (~8.2 ms at 121.9 Hz) before overwriting
+                 * the alternate buffer so we never tear/artifact the active scanout. */
+                int64_t safe_at = last_rendered_at + 8400;
+                int64_t cur = now_us();
+                if (safe_at > cur) {
+                    int64_t w = safe_at - cur;
+                    if (w > 8400) w = 8400;
+                    usleep((useconds_t)w);
+                }
+            }
             /* Scale and compose into the spare buffer first: at the frame deadline
              * only the submit remains, so a slow scale cannot push the flip late. */
             const char *title = now < p->progress_until ? p->title : NULL;
@@ -799,6 +826,8 @@ int main(int argc, char **argv) {
         .title = basename ? basename + 1 : argv[1],
     };
     int status = 1;
+    char saved_freq[32] = {0};
+    int boosted = (set_cpu_max_freq("1584000\n", saved_freq, sizeof(saved_freq)) == 0);
     pid_t pilot_pid = find_pilot_pid();
     if (pilot_pid > 0 && kill(pilot_pid, SIGSTOP) == 0) {
         printf("Paused Pilot (pid %d) during playback\n", (int)pilot_pid);
@@ -859,6 +888,9 @@ cleanup:
     if (pilot_pid > 0) {
         kill(pilot_pid, SIGCONT);
         printf("Resumed Pilot (pid %d)\n", (int)pilot_pid);
+    }
+    if (boosted && saved_freq[0]) {
+        set_cpu_max_freq(saved_freq, NULL, 0);
     }
     return status;
 }

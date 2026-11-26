@@ -1,6 +1,7 @@
 #include "xreal_vdec.h"
 
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,7 +40,7 @@ _Static_assert(sizeof(struct decoder_packet) == 56, "decoder packet ABI");
 _Static_assert(sizeof(struct decoder_frame) == 56, "decoder frame ABI");
 _Static_assert(offsetof(struct frame_metadata, stride_y) == 0x70, "decoder metadata ABI");
 
-enum { VDEC_REORDER_DEPTH = 4, VDEC_SLOTS = 5 };
+enum { VDEC_REORDER_DEPTH = 4, VDEC_READY_CAP = 3, VDEC_SLOTS = 8 };
 
 struct vdec_slot {
     int64_t pts;
@@ -49,13 +50,19 @@ struct vdec_slot {
 
 struct xreal_vdec {
     void *handle;
+    AVFormatContext *format;
     AVStream *stream;
     AVBSFContext *filter;
     AVPacket *packet;
     struct vdec_slot slots[VDEC_SLOTS];
     int queue[VDEC_SLOTS];
-    int q_count, current_slot;
+    int ready_q[VDEC_READY_CAP];
+    int q_count, ready_head, ready_tail, ready_count, current_slot;
     int active, fps, width, height, bitrate, pending, max_pending, eof, pts_logged;
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    pthread_t thread;
+    int sync_init, thread_running, stop_thread, thread_eof, thread_err;
     int (*start)(void *, int, int, int, int, int, int, int, int);
     int (*stop)(void *);
     int (*release)(void *);
@@ -93,10 +100,29 @@ static int finish_decoder(struct xreal_vdec *d) {
     return d->send(d->handle, &packet);
 }
 
+static void stop_worker(struct xreal_vdec *d) {
+    if (!d || !d->thread_running) return;
+    pthread_mutex_lock(&d->lock);
+    d->stop_thread = 1;
+    pthread_cond_broadcast(&d->cond);
+    pthread_mutex_unlock(&d->lock);
+    pthread_join(d->thread, NULL);
+    d->thread_running = 0;
+    d->stop_thread = 0;
+    d->thread_eof = 0;
+    d->thread_err = 0;
+    d->ready_head = d->ready_tail = d->ready_count = 0;
+}
+
+void xreal_vdec_prepare_seek(struct xreal_vdec *d) {
+    stop_worker(d);
+}
+
 static void drain_ready(struct xreal_vdec *d) {
     release_current_slot(d);
     for (int i = 0; i < VDEC_SLOTS; i++) d->slots[i].in_use = 0;
     d->q_count = 0;
+    d->ready_head = d->ready_tail = d->ready_count = 0;
     for (int i = 0; i < 16 && d->pending > 0; i++) {
         struct decoder_frame frame = {0};
         if (d->receive(d->handle, &frame, 0) != 0 || !frame.metadata) break;
@@ -107,6 +133,7 @@ static void drain_ready(struct xreal_vdec *d) {
 
 void xreal_vdec_close(struct xreal_vdec *d) {
     if (!d) return;
+    stop_worker(d);
     if (d->active) {
         drain_ready(d);
         /* Guard against firmware XrlinuxCodecStop blocking indefinitely on exit. */
@@ -118,6 +145,10 @@ void xreal_vdec_close(struct xreal_vdec *d) {
         alarm(3);
         d->release(d->handle);
         alarm(0);
+    }
+    if (d->sync_init) {
+        pthread_cond_destroy(&d->cond);
+        pthread_mutex_destroy(&d->lock);
     }
     for (int i = 0; i < VDEC_SLOTS; i++) free(d->slots[i].y);
     av_bsf_free(&d->filter);
@@ -176,6 +207,12 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream) {
         d->munmap_cache = dlsym(hal, "ar_hal_sys_munmap");
         d->invalid_cache = dlsym(hal, "ar_hal_sys_mmz_invalid_cache");
     }
+    if (pthread_mutex_init(&d->lock, NULL) != 0) goto fail;
+    if (pthread_cond_init(&d->cond, NULL) != 0) {
+        pthread_mutex_destroy(&d->lock);
+        goto fail;
+    }
+    d->sync_init = 1;
     if (create(&d->handle) != 0 || !d->handle || start_decoder(d) != 0) goto fail;
     printf("Hardware H.264 decoder ready: %dx%d at %d fps (cached=%d)\n",
            d->width, d->height, d->fps, !!(d->mmap_cache && d->munmap_cache && d->invalid_cache));
@@ -249,12 +286,15 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
     }
 
     int slot_idx = -1;
+    pthread_mutex_lock(&d->lock);
     for (int i = 0; i < VDEC_SLOTS; i++) {
         if (!d->slots[i].in_use) {
+            d->slots[i].in_use = 1;
             slot_idx = i;
             break;
         }
     }
+    pthread_mutex_unlock(&d->lock);
     if (slot_idx < 0) {
         d->release_frame(d->handle, &hw);
         return -1;
@@ -312,25 +352,82 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
     return 1;
 }
 
-int xreal_vdec_next(struct xreal_vdec *d, AVFormatContext *format, AVFrame *frame) {
-    release_current_slot(d);
-    while (d->q_count < VDEC_REORDER_DEPTH) {
-        int rc = acquire_to_slot(d, format);
-        if (rc < 0) return -1;
-        if (rc == 0) break;
-    }
-    if (d->q_count == 0) return 0;
+static void *vdec_worker(void *opaque) {
+    struct xreal_vdec *d = (struct xreal_vdec *)opaque;
+    for (;;) {
+        pthread_mutex_lock(&d->lock);
+        while (!d->stop_thread && d->ready_count >= VDEC_READY_CAP) {
+            pthread_cond_wait(&d->cond, &d->lock);
+        }
+        int stopping = d->stop_thread;
+        pthread_mutex_unlock(&d->lock);
+        if (stopping) break;
 
-    int best = 0;
-    for (int i = 1; i < d->q_count; i++) {
-        if (d->slots[d->queue[i]].pts < d->slots[d->queue[best]].pts) best = i;
+        while (d->q_count < VDEC_REORDER_DEPTH) {
+            int rc = acquire_to_slot(d, d->format);
+            if (rc < 0) {
+                pthread_mutex_lock(&d->lock);
+                d->thread_err = 1;
+                pthread_cond_broadcast(&d->cond);
+                pthread_mutex_unlock(&d->lock);
+                return NULL;
+            }
+            if (rc == 0) break;
+        }
+        if (d->q_count == 0) {
+            pthread_mutex_lock(&d->lock);
+            d->thread_eof = 1;
+            pthread_cond_broadcast(&d->cond);
+            pthread_mutex_unlock(&d->lock);
+            return NULL;
+        }
+
+        int best = 0;
+        for (int i = 1; i < d->q_count; i++) {
+            if (d->slots[d->queue[i]].pts < d->slots[d->queue[best]].pts) best = i;
+        }
+        int slot_idx = d->queue[best];
+        for (int i = best + 1; i < d->q_count; i++) {
+            d->queue[i - 1] = d->queue[i];
+        }
+        d->q_count--;
+
+        pthread_mutex_lock(&d->lock);
+        d->ready_q[d->ready_tail] = slot_idx;
+        d->ready_tail = (d->ready_tail + 1) % VDEC_READY_CAP;
+        d->ready_count++;
+        pthread_cond_broadcast(&d->cond);
+        pthread_mutex_unlock(&d->lock);
     }
-    int slot_idx = d->queue[best];
-    for (int i = best + 1; i < d->q_count; i++) {
-        d->queue[i - 1] = d->queue[i];
+    return NULL;
+}
+
+int xreal_vdec_next(struct xreal_vdec *d, AVFormatContext *format, AVFrame *frame) {
+    if (!d->thread_running) {
+        d->format = format;
+        d->stop_thread = d->thread_eof = d->thread_err = 0;
+        d->ready_head = d->ready_tail = d->ready_count = 0;
+        if (pthread_create(&d->thread, NULL, vdec_worker, d) != 0) return -1;
+        d->thread_running = 1;
     }
-    d->q_count--;
+
+    pthread_mutex_lock(&d->lock);
+    release_current_slot(d);
+    pthread_cond_broadcast(&d->cond);
+    while (d->ready_count == 0 && !d->thread_eof && !d->thread_err) {
+        pthread_cond_wait(&d->cond, &d->lock);
+    }
+    if (d->ready_count == 0) {
+        int err = d->thread_err;
+        pthread_mutex_unlock(&d->lock);
+        return err ? -1 : 0;
+    }
+    int slot_idx = d->ready_q[d->ready_head];
+    d->ready_head = (d->ready_head + 1) % VDEC_READY_CAP;
+    d->ready_count--;
     d->current_slot = slot_idx;
+    pthread_cond_broadcast(&d->cond);
+    pthread_mutex_unlock(&d->lock);
 
     struct vdec_slot *s = &d->slots[slot_idx];
     if (d->pts_logged < 12) {
@@ -353,6 +450,7 @@ int xreal_vdec_next(struct xreal_vdec *d, AVFormatContext *format, AVFrame *fram
 }
 
 int xreal_vdec_reset(struct xreal_vdec *d) {
+    stop_worker(d);
     drain_ready(d);
     if (d->stop(d->handle) != 0) return -1;
     d->active = 0;

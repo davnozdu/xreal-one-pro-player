@@ -79,14 +79,16 @@ _Static_assert(offsetof(struct display_frame, pixels) == 0x120, "display buffer 
 _Static_assert(sizeof(struct display_frame) == 0x2a8, "display frame ABI");
 _Static_assert(sizeof(struct display_pool_config) == 40, "display pool ABI");
 
+enum { OSD_MAX_BUFFERS = 3 };
+
 struct display {
-    struct display_frame frames[2];
-    uint32_t *cached_pixels[2];
+    struct display_frame frames[OSD_MAX_BUFFERS];
+    uint32_t *cached_pixels[OSD_MAX_BUFFERS];
     uint8_t *planar;
     int (*draw_yuv)(const void *, uint32_t);
     int (*configure_yuv)(const uint32_t *);
     int yuv_configured;
-    int pool, allocated, enabled, current;
+    int pool, num_buffers, allocated, enabled, current;
     int (*destroy_pool)(int);
     int (*free_frame)(struct display_frame *);
     int (*disable_channel)(int, int);
@@ -108,7 +110,7 @@ static void close_display(struct display *d) {
         d->disable_channel(display_layers[i], 0);
         d->disable_layer(display_layers[i]);
     }
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < OSD_MAX_BUFFERS; i++) {
         if (d->cached_pixels[i] && d->munmap_cache) {
             d->munmap_cache(d->cached_pixels[i], OLED_BYTES);
             d->cached_pixels[i] = NULL;
@@ -155,8 +157,14 @@ static int open_display(struct display *d, int native_yuv) {
         puts("Full-screen display API unavailable");
         return -1;
     }
-    struct display_pool_config config = {.block_size = OLED_BYTES, .block_count = 2};
+    d->num_buffers = OSD_MAX_BUFFERS;
+    struct display_pool_config config = {.block_size = OLED_BYTES, .block_count = OSD_MAX_BUFFERS};
     d->pool = create_pool(&config);
+    if (d->pool < 0) {
+        d->num_buffers = 2;
+        config.block_count = 2;
+        d->pool = create_pool(&config);
+    }
     if (d->pool < 0) {
         puts("Cannot create the 1920x1080 display buffer pool");
         return -1;
@@ -168,7 +176,7 @@ static int open_display(struct display *d, int native_yuv) {
         d->flush_cache_pa = dlsym(hal, "ar_hal_sys_mmz_flush_cache_pa");
     }
     int cached_ok = 0;
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < d->num_buffers; i++) {
         struct display_frame *frame = &d->frames[i];
         *frame = (struct display_frame){
             .width = OLED_WIDTH, .height = OLED_HEIGHT, .format = OLED_FORMAT,
@@ -199,7 +207,8 @@ static int open_display(struct display *d, int native_yuv) {
             return -1;
         }
     }
-    printf("OLED overlay ready: 1920x1080 on both eyes (cached_mmz=%d/2)\n", cached_ok);
+    printf("OLED overlay ready: 1920x1080 on both eyes (buffers=%d, cached_mmz=%d/%d)\n",
+           d->num_buffers, cached_ok, d->num_buffers);
     fflush(stdout);
     return 0;
 }
@@ -482,7 +491,7 @@ static int prepare_video(struct video *v, struct display *d, const char *title,
         if (title) draw_progress(d, title, position, duration);
         return 0;
     }
-    d->current ^= 1;
+    d->current = (d->current + 1) % d->num_buffers;
     uint8_t *dst = (uint8_t *)display_pixels(d);
     if (!xreal_scale_yuv420(&v->fast_scaler, f, dst, OLED_WIDTH, OLED_HEIGHT)) {
         v->scaler = sws_getCachedContext(v->scaler, f->width, f->height, f->format,
@@ -577,6 +586,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
                 target = duration > interval ? duration - interval : 0;
             }
             int64_t ts = av_rescale_q(target + v->origin_us, AV_TIME_BASE_Q, v->stream->time_base);
+            if (v->hardware_decoder) xreal_vdec_prepare_seek(v->hardware_decoder);
             if (av_seek_frame(v->format, v->stream->index, ts, AVSEEK_FLAG_BACKWARD) == 0) {
                 if (v->hardware_decoder) {
                     if (xreal_vdec_reset(v->hardware_decoder) != 0) return -1;
@@ -741,9 +751,10 @@ int main(int argc, char **argv) {
         while (!g_quit && now_us() < end) {
             poll_buttons(&btn);
             if (!btn.paused && !g_quit) {
-                display.current ^= 1;
+                display.current = (display.current + 1) % display.num_buffers;
                 uint32_t *fb = display_pixels(&display);
                 render_argb_demo(fb, OLED_WIDTH, OLED_WIDTH, OLED_HEIGHT, frames++);
+                flush_display_frame(&display);
                 if (show_frame(&display) != 0) goto cleanup;
             }
             usleep(33333);

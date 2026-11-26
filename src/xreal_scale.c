@@ -91,7 +91,6 @@ static void render_band(const struct xreal_scale *s, int row_begin, int row_end)
         return;
     }
 
-    uint8_t yrow[1920], urow[960], vrow[960];
     int previous = -1;
     uint8_t *prev_out = NULL;
 
@@ -105,22 +104,17 @@ static void render_band(const struct xreal_scale *s, int row_begin, int row_end)
             continue;
         }
         const uint8_t *luma = f->data[0] + y * f->linesize[0];
-        const uint8_t *cb = f->data[1] + (y / 2) * f->linesize[1];
-        const uint8_t *cr = f->data[2] + (y / 2) * f->linesize[2];
-        memcpy(yrow, luma, (size_t)f->width);
-        if (previous < 0 || (y / 2) != (previous / 2)) {
-            memcpy(urow, cb, (size_t)(f->width + 1) / 2);
-            memcpy(vrow, cr, (size_t)(f->width + 1) / 2);
-        }
+        const uint8_t *cb = f->data[1] + (y >> 1) * f->linesize[1];
+        const uint8_t *cr = f->data[2] + (y >> 1) * f->linesize[2];
         previous = y;
         prev_out = out;
 
         uint8_t *dst = out;
         for (int g = 0; g < groups; g++) {
             struct pixel_group map = s->groups[g];
-            uint8x16_t yy = vqtbl1q_u8(vld1q_u8(yrow + map.luma_base), map.luma_indices);
-            uint8x16_t uu = vqtbl1q_u8(vld1q_u8(urow + map.chroma_base), map.chroma_indices);
-            uint8x16_t vv = vqtbl1q_u8(vld1q_u8(vrow + map.chroma_base), map.chroma_indices);
+            uint8x16_t yy = vqtbl1q_u8(vld1q_u8(luma + map.luma_base), map.luma_indices);
+            uint8x16_t uu = vqtbl1q_u8(vld1q_u8(cb + map.chroma_base), map.chroma_indices);
+            uint8x16_t vv = vqtbl1q_u8(vld1q_u8(cr + map.chroma_base), map.chroma_indices);
             uint8x8x4_t lo = to_bgra(vget_low_u8(yy), vget_low_u8(uu), vget_low_u8(vv), m);
             uint8x8x4_t hi = to_bgra(vget_high_u8(yy), vget_high_u8(uu), vget_high_u8(vv), m);
             vst4_u8(dst, lo);

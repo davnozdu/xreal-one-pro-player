@@ -79,7 +79,7 @@ _Static_assert(offsetof(struct display_frame, pixels) == 0x120, "display buffer 
 _Static_assert(sizeof(struct display_frame) == 0x2a8, "display frame ABI");
 _Static_assert(sizeof(struct display_pool_config) == 40, "display pool ABI");
 
-enum { OSD_MAX_BUFFERS = 2 };
+enum { OSD_MAX_BUFFERS = 3 };
 
 struct display {
     struct display_frame frames[OSD_MAX_BUFFERS];
@@ -88,13 +88,13 @@ struct display {
     int (*draw_yuv)(const void *, uint32_t);
     int (*configure_yuv)(const uint32_t *);
     int yuv_configured;
-    int pool, num_buffers, allocated, enabled, pilot_layers_disabled, current;
+    int width, height;
+    uint32_t frame_bytes;
+    int pool, num_buffers, allocated, enabled, current;
     int (*destroy_pool)(int);
     int (*free_frame)(struct display_frame *);
     int (*disable_channel)(int, int);
-    int (*enable_channel)(int, int);
     int (*disable_layer)(int);
-    int (*enable_layer)(int);
     int (*send)(int, struct display_frame *);
     void *(*mmap_cache)(uint64_t, uint32_t);
     int (*munmap_cache)(void *, uint32_t);
@@ -106,23 +106,15 @@ static inline uint32_t *display_pixels(struct display *d) {
 }
 
 static const int display_layers[] = {1, 17};
-static const int pilot_video_layers[] = {0, 16};
 
 static void close_display(struct display *d) {
     for (int i = 0; i < d->enabled; i++) {
         d->disable_channel(display_layers[i], 0);
         d->disable_layer(display_layers[i]);
     }
-    if (d->pilot_layers_disabled && d->enable_layer && d->enable_channel) {
-        for (int i = 0; i < 2; i++) {
-            d->enable_layer(pilot_video_layers[i]);
-            d->enable_channel(pilot_video_layers[i], 0);
-        }
-        d->pilot_layers_disabled = 0;
-    }
     for (int i = 0; i < OSD_MAX_BUFFERS; i++) {
         if (d->cached_pixels[i] && d->munmap_cache) {
-            d->munmap_cache(d->cached_pixels[i], OLED_BYTES);
+            d->munmap_cache(d->cached_pixels[i], d->frame_bytes);
             d->cached_pixels[i] = NULL;
         }
     }
@@ -132,13 +124,15 @@ static void close_display(struct display *d) {
     free(d->planar);
 }
 
-static int open_display(struct display *d, int native_yuv) {
+static int open_display(struct display *d, int native_yuv, int req_w, int req_h) {
     void *library = dlopen("/lib/libdisplayservice.so", RTLD_NOW | RTLD_GLOBAL);
     if (!library) {
         printf("Cannot load libdisplayservice: %s\n", dlerror());
         return -1;
     }
     if (native_yuv) {
+        d->width = OLED_WIDTH;
+        d->height = OLED_HEIGHT;
         d->draw_yuv = dlsym(library, "NRDisplayDraw");
         d->configure_yuv = dlsym(library, "NRDisplayConfigService");
         d->planar = malloc(PLANAR_BYTES);
@@ -159,30 +153,42 @@ static int open_display(struct display *d, int native_yuv) {
     int (*enable)(int, int, int, int, int, int) = dlsym(library, "enable_osd_vo_layer");
     int (*set_layer_attr)(int, const void *) = dlsym(library, "AR_MPI_VO_SetVideoLayerAttr");
     int (*set_layer_pos)(int, const void *) = dlsym(library, "AR_MPI_VO_SetVideoLayerPos");
+    int (*enable_layer)(int) = dlsym(library, "AR_MPI_VO_EnableVideoLayer");
     int (*set_chn_attr)(int, int, const void *) = dlsym(library, "AR_MPI_VO_SetChnAttr");
     int (*enable_chn)(int, int) = dlsym(library, "AR_MPI_VO_EnableChn");
     d->destroy_pool = dlsym(library, "AR_MPI_VB_DestroyPool");
     d->free_frame = dlsym(library, "put_osd_vb_frame");
     d->disable_channel = dlsym(library, "AR_MPI_VO_DisableChn");
-    d->enable_channel = enable_chn;
     d->disable_layer = dlsym(library, "AR_MPI_VO_DisableVideoLayer");
-    d->enable_layer = dlsym(library, "AR_MPI_VO_EnableVideoLayer");
     d->send = dlsym(library, "send_frame_to_osd");
     if (!init || !create_pool || !allocate || !enable || !d->destroy_pool ||
         !d->free_frame || !d->disable_channel || !d->disable_layer || !d->send || init() != 0) {
         puts("Full-screen display API unavailable");
         return -1;
     }
-    d->num_buffers = OSD_MAX_BUFFERS;
-    struct display_pool_config config = {.block_size = OLED_BYTES, .block_count = OSD_MAX_BUFFERS};
+
+    int can_vo_scale = (set_layer_attr && set_layer_pos && enable_layer && set_chn_attr && enable_chn);
+    if (can_vo_scale && req_w > 0 && req_h > 0 && req_w <= 1280 && req_h <= 720) {
+        d->width = 1280;
+        d->height = 720;
+    } else {
+        d->width = OLED_WIDTH;
+        d->height = OLED_HEIGHT;
+    }
+    d->frame_bytes = (uint32_t)d->width * (uint32_t)d->height * 4u;
+
+    /* Triple-buffer when 720p OSD fits comfortably (3 * 3.5 MiB = 10.5 MiB);
+     * keep 2 buffers at 1080p to leave MMZ room for hardware VDEC. */
+    d->num_buffers = (d->width <= 1280) ? OSD_MAX_BUFFERS : 2;
+    struct display_pool_config config = {.block_size = d->frame_bytes, .block_count = (uint32_t)d->num_buffers};
     d->pool = create_pool(&config);
-    if (d->pool < 0) {
+    if (d->pool < 0 && d->num_buffers > 2) {
         d->num_buffers = 2;
         config.block_count = 2;
         d->pool = create_pool(&config);
     }
     if (d->pool < 0) {
-        puts("Cannot create the 1920x1080 display buffer pool");
+        puts("Cannot create the display buffer pool");
         return -1;
     }
     void *hal = dlopen("/usr/lib/libhal_sys.so", RTLD_LAZY | RTLD_GLOBAL);
@@ -195,11 +201,11 @@ static int open_display(struct display *d, int native_yuv) {
     for (int i = 0; i < d->num_buffers; i++) {
         struct display_frame *frame = &d->frames[i];
         *frame = (struct display_frame){
-            .width = OLED_WIDTH, .height = OLED_HEIGHT, .format = OLED_FORMAT,
-            .stride = OLED_WIDTH, .size = OLED_BYTES, .pool = (uint32_t)d->pool,
+            .width = (uint32_t)d->width, .height = (uint32_t)d->height, .format = OLED_FORMAT,
+            .stride = (uint32_t)d->width, .size = d->frame_bytes, .pool = (uint32_t)d->pool,
         };
         if (allocate(frame) != 0) {
-            puts("Cannot allocate a 1920x1080 display frame");
+            puts("Cannot allocate a display frame");
             return -1;
         }
         d->allocated++;
@@ -209,58 +215,56 @@ static int open_display(struct display *d, int native_yuv) {
         }
         if (d->mmap_cache && d->munmap_cache && d->flush_cache_pa &&
             frame->phys_addr >= 0x33000000ULL && frame->phys_addr < 0x40000000ULL) {
-            void *cv = d->mmap_cache(frame->phys_addr, OLED_BYTES);
+            void *cv = d->mmap_cache(frame->phys_addr, d->frame_bytes);
             if (cv && cv != (void *)-1) {
                 d->cached_pixels[i] = (uint32_t *)cv;
                 cached_ok++;
             }
         }
     }
-    if (d->enable_layer && d->enable_channel) {
-        int c0 = d->disable_channel(pilot_video_layers[0], 0);
-        int r0 = d->disable_layer(pilot_video_layers[0]);
-        int c1 = d->disable_channel(pilot_video_layers[1], 0);
-        int r1 = d->disable_layer(pilot_video_layers[1]);
-        d->pilot_layers_disabled = 1;
-        printf("Disabled Pilot VO layers 0/16 (chn=%d/%d layer=%d/%d)\n", c0, c1, r0, r1);
-    }
     int high_fps_osd = 0;
     for (int eye = 0; eye < 2; eye++) {
         d->enabled++;
         int ok = 0;
-        if (set_layer_attr && set_layer_pos && d->enable_layer && set_chn_attr && enable_chn) {
+        if (can_vo_scale) {
             uint8_t attr[0x68] = {0};
-            uint32_t w = OLED_WIDTH, h = OLED_HEIGHT, fmt = OLED_FORMAT;
+            uint32_t disp_w = OLED_WIDTH, disp_h = OLED_HEIGHT;
+            uint32_t img_w = (uint32_t)d->width, img_h = (uint32_t)d->height;
+            uint32_t fmt = OLED_FORMAT;
             float fps = 90.0f;
-            uint32_t stride = ((w * 4u) + 127u) & ~127u;
+            uint32_t stride = ((img_w * 4u) + 127u) & ~127u;
             uint32_t one = 1;
-            memcpy(attr + 0x08, &w, 4);
-            memcpy(attr + 0x0c, &h, 4);
-            memcpy(attr + 0x10, &w, 4);
-            memcpy(attr + 0x14, &h, 4);
+            memcpy(attr + 0x08, &disp_w, 4);
+            memcpy(attr + 0x0c, &disp_h, 4);
+            memcpy(attr + 0x10, &img_w, 4);
+            memcpy(attr + 0x14, &img_h, 4);
             memcpy(attr + 0x18, &fps, 4);
             memcpy(attr + 0x1c, &fmt, 4);
             memcpy(attr + 0x34, &stride, 4);
             memcpy(attr + 0x64, &one, 4);
             int32_t pos[2] = {0, 0};
-            uint32_t chn[5] = {0, 0, 0, w, h};
+            uint32_t chn[5] = {0, 0, 0, img_w, img_h};
             int layer = display_layers[eye];
-            if (set_layer_attr(layer, attr) == 0 &&
-                set_layer_pos(layer, pos) == 0 &&
-                d->enable_layer(layer) == 0 &&
-                set_chn_attr(layer, 0, chn) == 0 &&
-                enable_chn(layer, 0) == 0) {
+            int r_attr = set_layer_attr(layer, attr);
+            int r_pos = r_attr == 0 ? set_layer_pos(layer, pos) : -1;
+            int r_en = r_pos == 0 ? enable_layer(layer) : -1;
+            int r_chn = r_en == 0 ? set_chn_attr(layer, 0, chn) : -1;
+            int r_ech = r_chn == 0 ? enable_chn(layer, 0) : -1;
+            if (r_ech == 0) {
                 ok = 1;
                 high_fps_osd++;
+            } else {
+                printf("VO90 setup eye %d failed: attr=%d pos=%d en=%d chn=%d ech=%d\n",
+                       eye, r_attr, r_pos, r_en, r_chn, r_ech);
             }
         }
-        if (!ok && enable(eye, 0, 0, OLED_WIDTH, OLED_HEIGHT, OLED_FORMAT) != 0) {
+        if (!ok && enable(eye, 0, 0, d->width, d->height, OLED_FORMAT) != 0) {
             printf("Cannot enable OLED layer %d\n", eye);
             return -1;
         }
     }
-    printf("OLED overlay ready: 1920x1080 on both eyes (buffers=%d, cached_mmz=%d/%d, osd90=%d/2)\n",
-           d->num_buffers, cached_ok, d->num_buffers, high_fps_osd);
+    printf("OLED overlay ready: %dx%d -> %dx%d on both eyes (buffers=%d, cached_mmz=%d/%d, osd90=%d/2)\n",
+           d->width, d->height, OLED_WIDTH, OLED_HEIGHT, d->num_buffers, cached_ok, d->num_buffers, high_fps_osd);
     fflush(stdout);
     return 0;
 }
@@ -286,7 +290,7 @@ static void flush_display_frame(struct display *d) {
     struct display_frame *frame = &d->frames[d->current];
     if (d->cached_pixels[d->current] && d->flush_cache_pa) {
         static int logged = 0;
-        int rc = d->flush_cache_pa(frame->phys_addr, OLED_BYTES);
+        int rc = d->flush_cache_pa(frame->phys_addr, d->frame_bytes);
         if (!logged) {
             printf("OSD flush_cache_pa rc=0x%x\n", (unsigned)rc);
             fflush(stdout);
@@ -329,9 +333,9 @@ static int64_t now_us(void) {
     return (int64_t)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000LL;
 }
 
-static void fill_rect(uint32_t *pixels, int x, int y, int width, int height, uint32_t color) {
+static void fill_rect(uint32_t *pixels, int stride_px, int x, int y, int width, int height, uint32_t color) {
     for (int row = y; row < y + height; row++) {
-        uint32_t *line = pixels + row * OLED_WIDTH + x;
+        uint32_t *line = pixels + row * stride_px + x;
         for (int column = 0; column < width; column++) line[column] = color;
     }
 }
@@ -345,7 +349,7 @@ static void fill_panel(struct display *d, int x, int y, int width, int height, u
         return;
     }
     uint32_t color = 0xff000000 | (uint32_t)shade * 0x010101;
-    fill_rect(display_pixels(d), x, y, width, height, color);
+    fill_rect(display_pixels(d), d->width, x, y, width, height, color);
 }
 
 static void draw_text(struct display *d, int x, int y, const char *text, int max_chars) {
@@ -367,7 +371,7 @@ static void draw_text(struct display *d, int x, int y, const char *text, int max
 }
 
 static void draw_progress(struct display *d, const char *title, int64_t position, int64_t duration) {
-    enum { LEFT = 64, TOP = OLED_HEIGHT - 100, WIDTH = OLED_WIDTH - 2 * LEFT };
+    int left = 48, top = d->height - 100, width = d->width - 2 * left;
     if (position < 0) position = 0;
     int64_t seconds = position / AV_TIME_BASE;
     char timestamp[40];
@@ -379,18 +383,18 @@ static void draw_progress(struct display *d, const char *title, int64_t position
         snprintf(timestamp, sizeof(timestamp), "%02d:%02d",
                  (int)(seconds / 60), (int)(seconds % 60));
     }
-    fill_panel(d, 0, TOP, OLED_WIDTH, 100, 25);
+    fill_panel(d, 0, top, d->width, 100, 25);
     if (d->planar) {
-        memset(d->planar + OLED_PIXELS + TOP * OLED_WIDTH / 4, 128, 100 * OLED_WIDTH / 4);
-        memset(d->planar + OLED_PIXELS * 5 / 4 + TOP * OLED_WIDTH / 4, 128, 100 * OLED_WIDTH / 4);
+        memset(d->planar + OLED_PIXELS + top * OLED_WIDTH / 4, 128, 100 * OLED_WIDTH / 4);
+        memset(d->planar + OLED_PIXELS * 5 / 4 + top * OLED_WIDTH / 4, 128, 100 * OLED_WIDTH / 4);
     }
     int chars = (int)strlen(timestamp);
-    draw_text(d, LEFT, TOP + 20, title, WIDTH / 24 - chars - 1);
-    draw_text(d, OLED_WIDTH - LEFT - chars * 24, TOP + 20, timestamp, chars);
-    fill_panel(d, LEFT, TOP + 62, WIDTH, 8, 83);
+    draw_text(d, left, top + 20, title, width / 24 - chars - 1);
+    draw_text(d, d->width - left - chars * 24, top + 20, timestamp, chars);
+    fill_panel(d, left, top + 62, width, 8, 83);
     if (duration > 0) {
-        int played = position >= duration ? WIDTH : (int)av_rescale_rnd(position, WIDTH, duration, AV_ROUND_DOWN);
-        fill_panel(d, LEFT, TOP + 62, played, 8, 238);
+        int played = position >= duration ? width : (int)av_rescale_rnd(position, width, duration, AV_ROUND_DOWN);
+        fill_panel(d, left, top + 62, played, 8, 238);
     }
 }
 
@@ -551,16 +555,16 @@ static int prepare_video(struct video *v, struct display *d, const char *title,
     }
     d->current = (d->current + 1) % d->num_buffers;
     uint8_t *dst = (uint8_t *)display_pixels(d);
-    if (!xreal_scale_yuv420(&v->fast_scaler, f, dst, OLED_WIDTH, OLED_HEIGHT)) {
+    if (!xreal_scale_yuv420(&v->fast_scaler, f, dst, d->width, d->height)) {
         v->scaler = sws_getCachedContext(v->scaler, f->width, f->height, f->format,
-                                        OLED_WIDTH, OLED_HEIGHT, AV_PIX_FMT_BGRA,
+                                        d->width, d->height, AV_PIX_FMT_BGRA,
                                         SWS_FAST_BILINEAR, NULL, NULL, NULL);
         if (!v->scaler) return -1;
         uint8_t *pixels[] = {dst, NULL, NULL, NULL};
-        int strides[] = {OLED_WIDTH * 4, 0, 0, 0};
+        int strides[] = {d->width * 4, 0, 0, 0};
         int rows = sws_scale(v->scaler, (const uint8_t *const *)f->data, f->linesize,
                              0, f->height, pixels, strides);
-        if (rows != OLED_HEIGHT) return -1;
+        if (rows != d->height) return -1;
     }
     if (title) draw_progress(d, title, position, duration);
     flush_display_frame(d);
@@ -792,7 +796,9 @@ int main(int argc, char **argv) {
         printf("Cannot decode video from %s\n", argv[1]);
         goto cleanup;
     }
-    if (open_display(&display, native_yuv && !demo) != 0) goto cleanup;
+    int req_w = (!demo && video.stream) ? video.stream->codecpar->width : OLED_WIDTH;
+    int req_h = (!demo && video.stream) ? video.stream->codecpar->height : OLED_HEIGHT;
+    if (open_display(&display, native_yuv && !demo, req_w, req_h) != 0) goto cleanup;
 
     btn.fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
     if (btn.fd < 0 || ioctl(btn.fd, EVIOCGRAB_REQ, 1) != 0) {
@@ -811,7 +817,7 @@ int main(int argc, char **argv) {
             if (!btn.paused && !g_quit) {
                 display.current = (display.current + 1) % display.num_buffers;
                 uint32_t *fb = display_pixels(&display);
-                render_argb_demo(fb, OLED_WIDTH, OLED_WIDTH, OLED_HEIGHT, frames++);
+                render_argb_demo(fb, display.width, display.width, display.height, frames++);
                 flush_display_frame(&display);
                 if (show_frame(&display) != 0) goto cleanup;
             }

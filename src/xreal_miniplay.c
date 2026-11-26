@@ -169,14 +169,11 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h)
         return -1;
     }
 
+    (void)req_w;
+    (void)req_h;
     int can_vo_scale = (set_layer_attr && set_layer_pos && enable_layer && set_chn_attr && enable_chn);
-    if (can_vo_scale && req_w > 0 && req_h > 0 && req_w <= 1280 && req_h <= 720) {
-        d->width = 1280;
-        d->height = 720;
-    } else {
-        d->width = OLED_WIDTH;
-        d->height = OLED_HEIGHT;
-    }
+    d->width = OLED_WIDTH;
+    d->height = OLED_HEIGHT;
     d->frame_bytes = (uint32_t)d->width * (uint32_t)d->height * 4u;
 
     /* Triple-buffer when 720p OSD fits comfortably (3 * 3.5 MiB = 10.5 MiB);

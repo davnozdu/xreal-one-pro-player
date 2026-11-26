@@ -127,6 +127,8 @@ static void close_display(struct display *d) {
     free(d->planar);
 }
 
+static int g_nocache = 0;
+
 static int open_display(struct display *d, int native_yuv, int req_w, int req_h) {
     void *library = dlopen("/lib/libdisplayservice.so", RTLD_NOW | RTLD_GLOBAL);
     if (!library) {
@@ -316,7 +318,6 @@ static void flush_display_frame(struct display *d) {
 static volatile sig_atomic_t g_quit = 0;
 static int64_t g_lead_us;
 static int g_stretch = 0;
-static int g_nocache = 0;
 static int64_t g_guard_us = 8200;
 static void on_sig(int sig) { (void)sig; g_quit = 1; }
 

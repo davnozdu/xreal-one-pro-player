@@ -233,7 +233,13 @@ static void flush_display_frame(struct display *d) {
     if (d->planar) return;
     struct display_frame *frame = &d->frames[d->current];
     if (d->cached_pixels[d->current] && d->flush_cache_pa) {
-        d->flush_cache_pa(frame->phys_addr, OLED_BYTES);
+        static int logged = 0;
+        int rc = d->flush_cache_pa(frame->phys_addr, OLED_BYTES);
+        if (!logged) {
+            printf("OSD flush_cache_pa rc=0x%x\n", (unsigned)rc);
+            fflush(stdout);
+            logged = 1;
+        }
     }
 }
 

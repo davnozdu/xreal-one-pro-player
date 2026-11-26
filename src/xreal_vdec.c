@@ -71,7 +71,7 @@ struct xreal_vdec {
     int (*release_frame)(void *, struct decoder_frame *);
     void *(*mmap_cache)(uint64_t, uint32_t);
     int (*munmap_cache)(void *, uint32_t);
-    int (*invalid_cache)(uint64_t, void *, uint32_t);
+    int (*invalid_cache_pa)(uint64_t, uint32_t);
 };
 
 static int start_decoder(struct xreal_vdec *d) {
@@ -205,7 +205,7 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream) {
     if (hal) {
         d->mmap_cache = dlsym(hal, "ar_hal_sys_mmap_cache");
         d->munmap_cache = dlsym(hal, "ar_hal_sys_munmap");
-        d->invalid_cache = dlsym(hal, "ar_hal_sys_mmz_invalid_cache");
+        d->invalid_cache_pa = dlsym(hal, "ar_hal_sys_mmz_invalid_cache_pa");
     }
     if (pthread_mutex_init(&d->lock, NULL) != 0) goto fail;
     if (pthread_cond_init(&d->cond, NULL) != 0) {
@@ -215,7 +215,7 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream) {
     d->sync_init = 1;
     if (create(&d->handle) != 0 || !d->handle || start_decoder(d) != 0) goto fail;
     printf("Hardware H.264 decoder ready: %dx%d at %d fps (cached=%d)\n",
-           d->width, d->height, d->fps, !!(d->mmap_cache && d->munmap_cache && d->invalid_cache));
+           d->width, d->height, d->fps, !!(d->mmap_cache && d->munmap_cache && d->invalid_cache_pa));
     fflush(stdout);
     return d;
 
@@ -305,7 +305,7 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
     const uint8_t *src2 = m->planes[2];
     uint8_t *cached = NULL;
     uint32_t cached_sz = 0;
-    if (d->mmap_cache && d->munmap_cache && d->invalid_cache &&
+    if (d->mmap_cache && d->munmap_cache && d->invalid_cache_pa &&
         hw.physical_address >= 0x33000000ULL &&
         hw.size >= (uint64_t)m->stride_y * m->height * 3 / 2 &&
         hw.size <= 16U * 1024U * 1024U &&
@@ -323,9 +323,9 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
             uint32_t sz = (uint32_t)hw.size;
             void *v = d->mmap_cache(hw.physical_address, sz);
             if (v && v != (void *)-1) {
-                int irc = d->invalid_cache(hw.physical_address, v, sz);
+                int irc = d->invalid_cache_pa(hw.physical_address, sz);
                 if (d->pts_logged == 0 && d->q_count == 0) {
-                    printf("VDEC invalid_cache rc=0x%x\n", (unsigned)irc);
+                    printf("VDEC invalid_cache_pa rc=0x%x\n", (unsigned)irc);
                     fflush(stdout);
                 }
                 if (irc == 0) {

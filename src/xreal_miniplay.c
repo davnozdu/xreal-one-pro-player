@@ -88,11 +88,12 @@ struct display {
     int (*draw_yuv)(const void *, uint32_t);
     int (*configure_yuv)(const uint32_t *);
     int yuv_configured;
-    int pool, num_buffers, allocated, enabled, current;
+    int pool, num_buffers, allocated, enabled, pilot_layers_disabled, current;
     int (*destroy_pool)(int);
     int (*free_frame)(struct display_frame *);
     int (*disable_channel)(int, int);
     int (*disable_layer)(int);
+    int (*enable_layer)(int);
     int (*send)(int, struct display_frame *);
     void *(*mmap_cache)(uint64_t, uint32_t);
     int (*munmap_cache)(void *, uint32_t);
@@ -104,11 +105,16 @@ static inline uint32_t *display_pixels(struct display *d) {
 }
 
 static const int display_layers[] = {1, 17};
+static const int pilot_video_layers[] = {0, 16};
 
 static void close_display(struct display *d) {
     for (int i = 0; i < d->enabled; i++) {
         d->disable_channel(display_layers[i], 0);
         d->disable_layer(display_layers[i]);
+    }
+    if (d->pilot_layers_disabled && d->enable_layer) {
+        for (int i = 0; i < 2; i++) d->enable_layer(pilot_video_layers[i]);
+        d->pilot_layers_disabled = 0;
     }
     for (int i = 0; i < OSD_MAX_BUFFERS; i++) {
         if (d->cached_pixels[i] && d->munmap_cache) {
@@ -147,10 +153,15 @@ static int open_display(struct display *d, int native_yuv) {
     int (*create_pool)(struct display_pool_config *) = dlsym(library, "AR_MPI_VB_CreatePool");
     int (*allocate)(struct display_frame *) = dlsym(library, "get_osd_vb_frame");
     int (*enable)(int, int, int, int, int, int) = dlsym(library, "enable_osd_vo_layer");
+    int (*set_layer_attr)(int, const void *) = dlsym(library, "AR_MPI_VO_SetVideoLayerAttr");
+    int (*set_layer_pos)(int, const void *) = dlsym(library, "AR_MPI_VO_SetVideoLayerPos");
+    int (*set_chn_attr)(int, int, const void *) = dlsym(library, "AR_MPI_VO_SetChnAttr");
+    int (*enable_chn)(int, int) = dlsym(library, "AR_MPI_VO_EnableChn");
     d->destroy_pool = dlsym(library, "AR_MPI_VB_DestroyPool");
     d->free_frame = dlsym(library, "put_osd_vb_frame");
     d->disable_channel = dlsym(library, "AR_MPI_VO_DisableChn");
     d->disable_layer = dlsym(library, "AR_MPI_VO_DisableVideoLayer");
+    d->enable_layer = dlsym(library, "AR_MPI_VO_EnableVideoLayer");
     d->send = dlsym(library, "send_frame_to_osd");
     if (!init || !create_pool || !allocate || !enable || !d->destroy_pool ||
         !d->free_frame || !d->disable_channel || !d->disable_layer || !d->send || init() != 0) {
@@ -200,15 +211,49 @@ static int open_display(struct display *d, int native_yuv) {
             }
         }
     }
+    if (d->enable_layer) {
+        int r0 = d->disable_layer(pilot_video_layers[0]);
+        int r1 = d->disable_layer(pilot_video_layers[1]);
+        d->pilot_layers_disabled = 1;
+        printf("Disabled Pilot VO layers 0/16 (rc=%d/%d)\n", r0, r1);
+    }
+    int high_fps_osd = 0;
     for (int eye = 0; eye < 2; eye++) {
         d->enabled++;
-        if (enable(eye, 0, 0, OLED_WIDTH, OLED_HEIGHT, OLED_FORMAT) != 0) {
+        int ok = 0;
+        if (set_layer_attr && set_layer_pos && d->enable_layer && set_chn_attr && enable_chn) {
+            uint8_t attr[0x68] = {0};
+            uint32_t w = OLED_WIDTH, h = OLED_HEIGHT, fmt = OLED_FORMAT;
+            float fps = 90.0f;
+            uint32_t stride = ((w * 4u) + 127u) & ~127u;
+            uint32_t one = 1;
+            memcpy(attr + 0x08, &w, 4);
+            memcpy(attr + 0x0c, &h, 4);
+            memcpy(attr + 0x10, &w, 4);
+            memcpy(attr + 0x14, &h, 4);
+            memcpy(attr + 0x18, &fps, 4);
+            memcpy(attr + 0x1c, &fmt, 4);
+            memcpy(attr + 0x34, &stride, 4);
+            memcpy(attr + 0x64, &one, 4);
+            int32_t pos[2] = {0, 0};
+            uint32_t chn[5] = {0, 0, 0, w, h};
+            int layer = display_layers[eye];
+            if (set_layer_attr(layer, attr) == 0 &&
+                set_layer_pos(layer, pos) == 0 &&
+                d->enable_layer(layer) == 0 &&
+                set_chn_attr(layer, 0, chn) == 0 &&
+                enable_chn(layer, 0) == 0) {
+                ok = 1;
+                high_fps_osd++;
+            }
+        }
+        if (!ok && enable(eye, 0, 0, OLED_WIDTH, OLED_HEIGHT, OLED_FORMAT) != 0) {
             printf("Cannot enable OLED layer %d\n", eye);
             return -1;
         }
     }
-    printf("OLED overlay ready: 1920x1080 on both eyes (buffers=%d, cached_mmz=%d/%d)\n",
-           d->num_buffers, cached_ok, d->num_buffers);
+    printf("OLED overlay ready: 1920x1080 on both eyes (buffers=%d, cached_mmz=%d/%d, osd90=%d/2)\n",
+           d->num_buffers, cached_ok, d->num_buffers, high_fps_osd);
     fflush(stdout);
     return 0;
 }

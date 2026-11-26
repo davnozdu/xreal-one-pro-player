@@ -92,6 +92,7 @@ struct display {
     int (*destroy_pool)(int);
     int (*free_frame)(struct display_frame *);
     int (*disable_channel)(int, int);
+    int (*enable_channel)(int, int);
     int (*disable_layer)(int);
     int (*enable_layer)(int);
     int (*send)(int, struct display_frame *);
@@ -112,8 +113,11 @@ static void close_display(struct display *d) {
         d->disable_channel(display_layers[i], 0);
         d->disable_layer(display_layers[i]);
     }
-    if (d->pilot_layers_disabled && d->enable_layer) {
-        for (int i = 0; i < 2; i++) d->enable_layer(pilot_video_layers[i]);
+    if (d->pilot_layers_disabled && d->enable_layer && d->enable_channel) {
+        for (int i = 0; i < 2; i++) {
+            d->enable_layer(pilot_video_layers[i]);
+            d->enable_channel(pilot_video_layers[i], 0);
+        }
         d->pilot_layers_disabled = 0;
     }
     for (int i = 0; i < OSD_MAX_BUFFERS; i++) {
@@ -160,6 +164,7 @@ static int open_display(struct display *d, int native_yuv) {
     d->destroy_pool = dlsym(library, "AR_MPI_VB_DestroyPool");
     d->free_frame = dlsym(library, "put_osd_vb_frame");
     d->disable_channel = dlsym(library, "AR_MPI_VO_DisableChn");
+    d->enable_channel = enable_chn;
     d->disable_layer = dlsym(library, "AR_MPI_VO_DisableVideoLayer");
     d->enable_layer = dlsym(library, "AR_MPI_VO_EnableVideoLayer");
     d->send = dlsym(library, "send_frame_to_osd");
@@ -211,11 +216,13 @@ static int open_display(struct display *d, int native_yuv) {
             }
         }
     }
-    if (d->enable_layer) {
+    if (d->enable_layer && d->enable_channel) {
+        int c0 = d->disable_channel(pilot_video_layers[0], 0);
         int r0 = d->disable_layer(pilot_video_layers[0]);
+        int c1 = d->disable_channel(pilot_video_layers[1], 0);
         int r1 = d->disable_layer(pilot_video_layers[1]);
         d->pilot_layers_disabled = 1;
-        printf("Disabled Pilot VO layers 0/16 (rc=%d/%d)\n", r0, r1);
+        printf("Disabled Pilot VO layers 0/16 (chn=%d/%d layer=%d/%d)\n", c0, c1, r0, r1);
     }
     int high_fps_osd = 0;
     for (int eye = 0; eye < 2; eye++) {

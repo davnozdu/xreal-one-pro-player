@@ -1,14 +1,18 @@
 # xreal-one-pro-player
 
-Сверхлёгкий нативный ARM64-плеер для очков **XREAL One Pro** (Artosyn Kuiper-9411, Linux 4.9.38 aarch64), выводящий графику и видео напрямую на OLED-экраны через штатную библиотеку `/lib/libdisplayservice.so`.
+Сверхлёгкий нативный ARM64 видео- и фотоплеер для очков **XREAL One Pro** (Artosyn Kuiper-9411, Linux 4.9.38 aarch64).
 
-## Особенности
-- Бинарник **~8–12 КБ**, без внешних зависимостей (линкуется только с системными `libc.so.6` и `libdl.so.2`, подгружая `/lib/libdisplayservice.so` динамически).
-- Сборка полностью автоматизирована в GitHub Actions (ARM64 `cortex-a53`, Clang + LLD).
-- Работает поверх аппаратного OSD-слоя (`NRDisplayAllocOverlayFrame` / `enable_osd_vo_layer` / `send_frame_to_osd`, `960×540` ARGB8888).
+## Возможности
+- Воспроизводит **MP4 / MKV / MOV / AVI / JPG / PNG** (H.264, HEVC, MJPEG) напрямую через встроенные в прошивку библиотеки FFmpeg 6.x (`/usrdata/pilot/bin/libav*.so`).
+- Выводит картинку прямо на оба OLED-экрана через аппаратный OSD-слой `/lib/libdisplayservice.so` поверх активного Pilot (автоматически пробует `1920×1080` → `1280×720` → `960×540` с сохранением пропорций).
+- **Управление кнопками на дужках** (`/dev/input/event0`, эксклюзивный захват `EVIOCGRAB`, чтобы не всплывало меню Pilot):
+  - **Центральная кнопка (коротко):** Пауза / Продолжить
+  - **Кнопка вперёд (`+`):** Перемотка `+10 сек`
+  - **Кнопка назад (`-`):** Перемотка `-10 сек`
+  - **Удержание центральной кнопки (>1.2 сек) или 4-я кнопка:** Выход из плеера
 
 ## Запуск на очках (по SSH)
 ```bash
-export LD_LIBRARY_PATH="/lib:/usr/lib:/usr/usrdata/lib:/usrdata/pilot/bin"
+/usr/bin/xreal_miniplay /media_data/video.mp4
 /usr/bin/xreal_miniplay --demo 15
 ```

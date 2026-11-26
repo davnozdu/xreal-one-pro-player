@@ -1,0 +1,213 @@
+#include "xreal_vdec.h"
+
+#include <dlfcn.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include <libavcodec/bsf.h>
+
+/* libxrlinux_codec firmware ABI on the Kuiper-9411 aarch64 build. */
+struct decoder_packet {
+    int64_t pts;
+    const uint8_t *data;
+    uint32_t size, reserved;
+    uint64_t continuation;
+    uint32_t flags, padding;
+    uint64_t extra[2];
+};
+
+struct frame_metadata {
+    uint32_t flags, width, height, format;
+    uint8_t *planes[3];
+    uint8_t firmware[0x70 - 0x28];
+    uint32_t stride_y, stride_uv;
+};
+
+struct decoder_frame {
+    uint64_t index;
+    int64_t pts;
+    uint64_t size, physical_address;
+    uint8_t *contiguous;
+    void *firmware;
+    struct frame_metadata *metadata;
+};
+
+_Static_assert(sizeof(struct decoder_packet) == 56, "decoder packet ABI");
+_Static_assert(sizeof(struct decoder_frame) == 56, "decoder frame ABI");
+_Static_assert(offsetof(struct frame_metadata, stride_y) == 0x70, "decoder metadata ABI");
+
+struct xreal_vdec {
+    void *handle;
+    AVStream *stream;
+    AVBSFContext *filter;
+    AVPacket *packet;
+    struct decoder_frame image;
+    int active, fps, width, height, bitrate, pending, eof, have_frame;
+    int (*start)(void *, int, int, int, int, int, int, int, int);
+    int (*stop)(void *);
+    int (*release)(void *);
+    int (*send)(void *, const struct decoder_packet *);
+    int (*receive)(void *, struct decoder_frame *, int);
+    int (*release_frame)(void *, struct decoder_frame *);
+};
+
+static int start_decoder(struct xreal_vdec *d) {
+    const int h264 = 1, profile = 3, queued_frames = 12, references = 4;
+    if (d->start(d->handle, h264, profile, d->width, d->height,
+                 d->bitrate, d->fps, queued_frames, references) != 0) return -1;
+    d->active = 1;
+    return 0;
+}
+
+static void release_image(struct xreal_vdec *d) {
+    if (d->have_frame) {
+        d->release_frame(d->handle, &d->image);
+        d->have_frame = 0;
+    }
+}
+
+static int finish_decoder(struct xreal_vdec *d) {
+    static const uint8_t end[] = {0, 0, 0, 1, 0};
+    const struct decoder_packet packet = {.pts = -1, .data = end};
+    d->eof = 1;
+    return d->send(d->handle, &packet);
+}
+
+static void drain_decoder(struct xreal_vdec *d) {
+    release_image(d);
+    if (d->pending <= 0 || (!d->eof && finish_decoder(d) != 0)) return;
+    while (d->pending > 0) {
+        struct decoder_frame frame = {0};
+        if (d->receive(d->handle, &frame, 0) != 0 || !frame.metadata) break;
+        d->release_frame(d->handle, &frame);
+        d->pending--;
+    }
+}
+
+void xreal_vdec_close(struct xreal_vdec *d) {
+    if (!d) return;
+    if (d->active) {
+        drain_decoder(d);
+        d->stop(d->handle);
+    }
+    if (d->handle) d->release(d->handle);
+    av_bsf_free(&d->filter);
+    av_packet_free(&d->packet);
+    free(d);
+}
+
+struct xreal_vdec *xreal_vdec_open(AVStream *stream) {
+    const AVCodecParameters *params = stream->codecpar;
+    if (params->codec_id != AV_CODEC_ID_H264 || params->width <= 0 || params->height <= 0 ||
+        params->width > 1920 || params->height > 1080) return NULL;
+    const AVBitStreamFilter *bsf = av_bsf_get_by_name("h264_mp4toannexb");
+    if (!bsf) return NULL;
+    struct xreal_vdec *d = calloc(1, sizeof(*d));
+    if (!d) return NULL;
+    d->stream = stream;
+    d->width = params->width;
+    d->height = params->height;
+    d->bitrate = 5000000;
+    if (params->bit_rate > 0 && params->bit_rate < 40000000) d->bitrate = (int)params->bit_rate;
+    double fps = av_q2d(stream->avg_frame_rate);
+    d->fps = fps >= 1 && fps <= 120 ? (int)(fps + 0.5) : 30;
+    d->packet = av_packet_alloc();
+    if (!d->packet || av_bsf_alloc(bsf, &d->filter) < 0 ||
+        avcodec_parameters_copy(d->filter->par_in, params) < 0) goto fail;
+    d->filter->time_base_in = stream->time_base;
+    if (av_bsf_init(d->filter) < 0) goto fail;
+
+    void *library = dlopen("/usrdata/pilot/bin/libxrlinux_codec.so", RTLD_NOW | RTLD_GLOBAL);
+    if (!library) {
+        printf("Cannot load native decoder: %s\n", dlerror());
+        goto fail;
+    }
+    int (*create)(void **) = dlsym(library, "XrlinuxCodecCreateDecoder");
+    d->start = dlsym(library, "XrlinuxCodecStart");
+    d->stop = dlsym(library, "XrlinuxCodecStop");
+    d->release = dlsym(library, "XrlinuxCodecRelease");
+    d->send = dlsym(library, "XrlinuxCodecSendPacketBuffer");
+    d->receive = dlsym(library, "XrlinuxCodecAcquireFrameBuffer");
+    d->release_frame = dlsym(library, "XrlinuxCodecReleaseFrameBuffer");
+    if (!create || !d->start || !d->stop || !d->release ||
+        !d->send || !d->receive || !d->release_frame) goto fail;
+    if (create(&d->handle) != 0 || !d->handle || start_decoder(d) != 0) goto fail;
+    printf("Hardware H.264 decoder ready: %dx%d at %d fps\n", d->width, d->height, d->fps);
+    fflush(stdout);
+    return d;
+
+fail:
+    xreal_vdec_close(d);
+    return NULL;
+}
+
+static int send_packet(struct xreal_vdec *d, AVFormatContext *format) {
+    int result = av_bsf_receive_packet(d->filter, d->packet);
+    while (result == AVERROR(EAGAIN)) {
+        do {
+            av_packet_unref(d->packet);
+            result = av_read_frame(format, d->packet);
+        } while (result == 0 && d->packet->stream_index != d->stream->index);
+        if (result < 0 && result != AVERROR_EOF) return -1;
+        if (av_bsf_send_packet(d->filter, result == AVERROR_EOF ? NULL : d->packet) < 0) return -1;
+        result = av_bsf_receive_packet(d->filter, d->packet);
+    }
+    if (result == AVERROR_EOF) {
+        /* The firmware may reject an empty packet. Retrieve buffered pictures
+         * until AcquireFrameBuffer reports the queue is empty. */
+        finish_decoder(d);
+        return 0;
+    }
+    if (result < 0) return -1;
+    const struct decoder_packet packet = {
+        .pts = d->packet->pts, .data = d->packet->data, .size = (uint32_t)d->packet->size,
+    };
+    result = d->send(d->handle, &packet);
+    av_packet_unref(d->packet);
+    if (result != 0) return -1;
+    d->pending++;
+    return 1;
+}
+
+int xreal_vdec_next(struct xreal_vdec *d, AVFormatContext *format, AVFrame *frame) {
+    release_image(d);
+    if (d->eof && d->pending <= 0) return 0;
+    while (!d->eof && d->pending < 6) {
+        if (send_packet(d, format) < 0) return -1;
+    }
+    d->image = (struct decoder_frame){0};
+    if (d->receive(d->handle, &d->image, 0) != 0 || !d->image.metadata) {
+        return d->eof ? 0 : -1;
+    }
+    d->have_frame = 1;
+    d->pending--;
+    const struct frame_metadata *m = d->image.metadata;
+    if (m->width != (uint32_t)d->width || m->height != (uint32_t)d->height ||
+        !m->planes[0] || !m->planes[1] || !m->planes[2] ||
+        m->stride_y < m->width || m->stride_uv < (m->width + 1) / 2) {
+        printf("Hardware decoder frame layout: %ux%u format=%u flags=%u stride=%u/%u planes=%d%d%d bytes=%lu\n",
+               m->width, m->height, m->format, m->flags, m->stride_y, m->stride_uv,
+               !!m->planes[0], !!m->planes[1], !!m->planes[2], (unsigned long)d->image.size);
+        fflush(stdout);
+        return -1;
+    }
+    frame->width = m->width;
+    frame->height = m->height;
+    frame->format = AV_PIX_FMT_YUV420P;
+    frame->best_effort_timestamp = d->image.pts;
+    for (int plane = 0; plane < 3; plane++) frame->data[plane] = m->planes[plane];
+    frame->linesize[0] = m->stride_y;
+    frame->linesize[1] = frame->linesize[2] = m->stride_uv;
+    return 1;
+}
+
+int xreal_vdec_reset(struct xreal_vdec *d) {
+    drain_decoder(d);
+    if (d->stop(d->handle) != 0) return -1;
+    d->active = 0;
+    av_bsf_flush(d->filter);
+    av_packet_unref(d->packet);
+    d->pending = d->eof = 0;
+    return start_decoder(d);
+}

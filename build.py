@@ -9,23 +9,38 @@ ROOT = Path(__file__).resolve().parent
 
 STUBS = [
     ('libc.so.6', 'GLIBC_2.17', [
-        '__libc_start_main', 'printf', 'puts', 'fflush', 'stdout', 'malloc', 'free',
-        'memset', 'memcpy', 'strcmp', 'strtol', 'open', 'read', 'close', 'usleep',
+        '__libc_start_main', 'printf', 'puts', 'fflush', 'stdout', 'malloc', 'calloc', 'free',
+        'memset', 'memcpy', 'strcmp', 'strlen', 'strrchr', 'strtol', 'open', 'read', 'write',
+        'close', 'usleep',
+        'mkdtemp', 'snprintf', 'unlink', 'rmdir', 'pipe', 'poll', 'fork', 'waitpid',
+        'fcntl', 'kill', '_exit',
         'ioctl', 'signal', 'clock_gettime', '__errno_location',
     ]),
     ('libdl.so.2', 'GLIBC_2.17', ['dlopen', 'dlsym', 'dlerror']),
+    ('libpthread.so.0', 'GLIBC_2.17', [
+        'pthread_create', 'pthread_join',
+        'pthread_mutex_init', 'pthread_mutex_destroy', 'pthread_mutex_lock', 'pthread_mutex_unlock',
+        'pthread_cond_init', 'pthread_cond_destroy', 'pthread_cond_wait', 'pthread_cond_broadcast',
+    ]),
     ('libavformat.so.60', 'LIBAVFORMAT_60', [
         'avformat_open_input', 'avformat_find_stream_info', 'avformat_close_input',
-        'av_read_frame', 'av_seek_frame',
+        'av_read_frame', 'av_seek_frame', 'av_find_best_stream',
     ]),
     ('libavcodec.so.60', 'LIBAVCODEC_60', [
         'avcodec_find_decoder', 'avcodec_alloc_context3', 'avcodec_parameters_to_context',
         'avcodec_open2', 'avcodec_free_context', 'avcodec_send_packet',
         'avcodec_receive_frame', 'avcodec_flush_buffers', 'av_packet_alloc',
-        'av_packet_free', 'av_packet_unref',
+        'av_packet_free', 'av_packet_unref', 'avcodec_parameters_copy',
+        'av_bsf_get_by_name', 'av_bsf_alloc', 'av_bsf_init', 'av_bsf_send_packet',
+        'av_bsf_receive_packet', 'av_bsf_flush', 'av_bsf_free',
     ]),
-    ('libswscale.so.7', 'LIBSWSCALE_7', ['sws_getContext', 'sws_scale', 'sws_freeContext']),
-    ('libavutil.so.58', 'LIBAVUTIL_58', ['av_frame_alloc', 'av_frame_free']),
+    ('libswscale.so.7', 'LIBSWSCALE_7', ['sws_getCachedContext', 'sws_scale', 'sws_freeContext']),
+    ('libavutil.so.58', 'LIBAVUTIL_58', [
+        'av_frame_alloc', 'av_frame_free', 'av_rescale_q', 'av_rescale_rnd', 'av_fast_malloc', 'av_free',
+    ]),
+    ('libswresample.so.4', 'LIBSWRESAMPLE_4', [
+        'swr_alloc_set_opts2', 'swr_init', 'swr_close', 'swr_free', 'swr_get_out_samples', 'swr_convert',
+    ]),
 ]
 
 CRT_START = """
@@ -92,21 +107,23 @@ def main():
         ff_inc = td_path / 'ff_inc'
         ff_inc.mkdir()
         search_dirs = [Path(args.ffmpeg_inc), Path('/usr/include/x86_64-linux-gnu'), Path('/usr/include/aarch64-linux-gnu'), Path('/usr/include')]
-        for sub in ('libavcodec', 'libavformat', 'libavutil', 'libswscale'):
+        for sub in ('libavcodec', 'libavformat', 'libavutil', 'libswscale', 'libswresample'):
             src = next((d / sub for d in search_dirs if (d / sub).is_dir()), None)
             if src is None:
                 raise FileNotFoundError(f'Missing FFmpeg header directory: {sub}')
             (ff_inc / sub).symlink_to(src)
         subprocess.run([
-            args.clang, '--target=aarch64-linux-gnu', '-O2', '-nostdlib',
+            args.clang, '--target=aarch64-linux-gnu', '-std=gnu17', '-O2', '-nostdlib',
             '-fuse-ld=lld', '-Wall', '-Wextra', '-Werror',
             '-mcpu=cortex-a53', '-mfix-cortex-a53-835769', '-Wl,--fix-cortex-a53-843419',
             '-isystem', f'{args.sysroot}/include',
             '-I', str(ff_inc),
             '-Wl,--dynamic-linker,/lib/ld-linux-aarch64.so.1',
-            '-Wl,-rpath,/usrdata/pilot/bin:/lib:/usr/lib',
+            '-Wl,--disable-new-dtags,-rpath,/usrdata/pilot/bin:/lib:/usr/lib',
             '-Wl,--no-undefined',
-            str(crt), str(ROOT / 'src/xreal_miniplay.c'),
+            str(crt), str(ROOT / 'src/xreal_miniplay.c'), str(ROOT / 'src/xreal_audio.c'),
+            str(ROOT / 'src/xreal_scale.c'),
+            str(ROOT / 'src/xreal_vdec.c'),
             '-L', str(stubs),
             *[f'-l:{soname}' for soname, _, _ in STUBS],
             '-o', str(args.output),

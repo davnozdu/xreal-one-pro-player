@@ -1,0 +1,13 @@
+#ifndef XREAL_VDEC_H
+#define XREAL_VDEC_H
+
+#include <libavformat/avformat.h>
+
+struct xreal_vdec;
+
+struct xreal_vdec *xreal_vdec_open(AVStream *stream);
+int xreal_vdec_next(struct xreal_vdec *decoder, AVFormatContext *format, AVFrame *frame);
+int xreal_vdec_reset(struct xreal_vdec *decoder);
+void xreal_vdec_close(struct xreal_vdec *decoder);
+
+#endif

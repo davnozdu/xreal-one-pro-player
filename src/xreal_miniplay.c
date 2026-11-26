@@ -4,18 +4,17 @@
  * Features:
  *   - Decodes MP4 / MKV / MOV / AVI / JPG / PNG via the glasses' built-in FFmpeg 6.x
  *     (/usrdata/pilot/bin/libavformat.so.60, libavcodec.so.60, libswscale.so.7, libavutil.so.58).
- *   - Renders directly onto both OLED eyes via /lib/libdisplayservice.so hardware OSD layer
- *     while Pilot stays running (tries 1920x1080 fullscreen first, falls back to 960x540).
+ *   - Renders directly onto both OLED eyes at 1920x1080 using the hardware OSD.
  *   - Temple button controls via /dev/input/event0 (gpio-keys, exclusive EVIOCGRAB):
  *       Center (KEY_MODE = 373, short press) : Pause / Resume
  *       Center (long press >= 1.2s) or 431   : Quit cleanly
  *       Up     (KEY_UP   = 103)              : Seek +10 s
  *       Down   (KEY_DOWN = 108)              : Seek -10 s
  */
-#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,11 +26,15 @@
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
+#include <libavutil/mathematics.h>
 #include <libswscale/swscale.h>
 
-extern void *dlopen(const char *filename, int flag);
-extern void *dlsym(void *handle, const char *symbol);
-extern char *dlerror(void);
+#include <dlfcn.h>
+
+#include "xreal_audio.h"
+#include "xreal_scale.h"
+#include "xreal_vdec.h"
+#include "font8x8_basic.h"
 
 /* Linux input_event (64-bit aarch64) */
 struct input_event_64 {
@@ -49,15 +52,140 @@ struct input_event_64 {
 #define KEY_ALT_CODE  431
 #define EVIOCGRAB_REQ 0x40044590UL
 
-struct __attribute__((packed)) overlay_frame {
-    uint32_t width;     /* +0x00 */
-    uint32_t height;    /* +0x04 */
-    uint32_t format;    /* +0x08: 3 -> PIXEL_FORMAT_ARGB_8888 (11) */
-    uint64_t vir_addr;  /* +0x0c */
-    uint32_t size;      /* +0x14 */
-    void *priv;         /* +0x18 */
-    uint8_t pad[64];
+enum { OLED_WIDTH = 1920, OLED_HEIGHT = 1080, OLED_FORMAT = 11 };
+enum { OLED_PIXELS = OLED_WIDTH * OLED_HEIGHT, OLED_BYTES = OLED_PIXELS * 4 };
+enum { PLANAR_BYTES = OLED_PIXELS * 3 / 2 };
+
+/* Kuiper-9411 firmware ABI for get_osd_vb_frame. The public overlay allocator
+ * always substitutes a 960x540 surface, so allocate full-size VB blocks. */
+struct display_frame {
+    uint32_t width, height, format, stride, size, block, pool;
+    uint8_t driver_data[0x120 - 0x1c];
+    uint32_t *pixels;
+    uint8_t tail[0x2a8 - 0x128];
 };
+
+struct display_pool_config {
+    uint64_t block_size;
+    uint32_t block_count, remap_mode;
+    char memory_zone[24];
+};
+
+_Static_assert(offsetof(struct display_frame, pixels) == 0x120, "display buffer ABI");
+_Static_assert(sizeof(struct display_frame) == 0x2a8, "display frame ABI");
+_Static_assert(sizeof(struct display_pool_config) == 40, "display pool ABI");
+
+struct display {
+    struct display_frame frames[2];
+    uint8_t *planar;
+    int (*draw_yuv)(const void *, uint32_t);
+    int (*configure_yuv)(const uint32_t *);
+    int yuv_configured;
+    int pool, allocated, enabled, current;
+    int (*destroy_pool)(int);
+    int (*free_frame)(struct display_frame *);
+    int (*disable_channel)(int, int);
+    int (*disable_layer)(int);
+    int (*send)(int, struct display_frame *);
+};
+
+static const int display_layers[] = {1, 17};
+
+static void close_display(struct display *d) {
+    for (int i = 0; i < d->enabled; i++) {
+        d->disable_channel(display_layers[i], 0);
+        d->disable_layer(display_layers[i]);
+    }
+    for (int i = 0; i < d->allocated; i++) d->free_frame(&d->frames[i]);
+    if (d->pool >= 0) d->destroy_pool(d->pool);
+    if (d->yuv_configured) d->configure_yuv(NULL);
+    free(d->planar);
+}
+
+static int open_display(struct display *d, int native_yuv) {
+    void *library = dlopen("/lib/libdisplayservice.so", RTLD_NOW | RTLD_GLOBAL);
+    if (!library) {
+        printf("Cannot load libdisplayservice: %s\n", dlerror());
+        return -1;
+    }
+    if (native_yuv) {
+        d->draw_yuv = dlsym(library, "NRDisplayDraw");
+        d->configure_yuv = dlsym(library, "NRDisplayConfigService");
+        d->planar = malloc(PLANAR_BYTES);
+        /* Configuration used by the firmware's factory YUV display tool. */
+        const uint32_t config[] = {4, 1, 0};
+        if (!d->draw_yuv || !d->configure_yuv || !d->planar || d->configure_yuv(config) != 0) {
+            puts("Firmware YUV output unavailable in the current display mode");
+            return -1;
+        }
+        d->yuv_configured = 1;
+        puts("Firmware YUV output ready: 1920x1080");
+        fflush(stdout);
+        return 0;
+    }
+    int (*init)(void) = dlsym(library, "AR_MPI_SYS_Init");
+    int (*create_pool)(struct display_pool_config *) = dlsym(library, "AR_MPI_VB_CreatePool");
+    int (*allocate)(struct display_frame *) = dlsym(library, "get_osd_vb_frame");
+    int (*enable)(int, int, int, int, int, int) = dlsym(library, "enable_osd_vo_layer");
+    d->destroy_pool = dlsym(library, "AR_MPI_VB_DestroyPool");
+    d->free_frame = dlsym(library, "put_osd_vb_frame");
+    d->disable_channel = dlsym(library, "AR_MPI_VO_DisableChn");
+    d->disable_layer = dlsym(library, "AR_MPI_VO_DisableVideoLayer");
+    d->send = dlsym(library, "send_frame_to_osd");
+    if (!init || !create_pool || !allocate || !enable || !d->destroy_pool ||
+        !d->free_frame || !d->disable_channel || !d->disable_layer || !d->send || init() != 0) {
+        puts("Full-screen display API unavailable");
+        return -1;
+    }
+    struct display_pool_config config = {.block_size = OLED_BYTES, .block_count = 2};
+    d->pool = create_pool(&config);
+    if (d->pool < 0) {
+        puts("Cannot create the 1920x1080 display buffer pool");
+        return -1;
+    }
+    for (int i = 0; i < 2; i++) {
+        struct display_frame *frame = &d->frames[i];
+        *frame = (struct display_frame){
+            .width = OLED_WIDTH, .height = OLED_HEIGHT, .format = OLED_FORMAT,
+            .stride = OLED_WIDTH, .size = OLED_BYTES, .pool = (uint32_t)d->pool,
+        };
+        if (allocate(frame) != 0) {
+            puts("Cannot allocate a 1920x1080 display frame");
+            return -1;
+        }
+        d->allocated++;
+        if (!frame->pixels || frame->pixels == (void *)-1) {
+            puts("Cannot map the display frame");
+            return -1;
+        }
+    }
+    for (int eye = 0; eye < 2; eye++) {
+        d->enabled++;
+        if (enable(eye, 0, 0, OLED_WIDTH, OLED_HEIGHT, OLED_FORMAT) != 0) {
+            printf("Cannot enable OLED layer %d\n", eye);
+            return -1;
+        }
+    }
+    puts("OLED overlay ready: 1920x1080 on both eyes");
+    fflush(stdout);
+    return 0;
+}
+
+static int show_frame(struct display *d) {
+    if (d->planar) {
+        int result = d->draw_yuv(d->planar, PLANAR_BYTES);
+        if (result != 0) printf("YUV frame submission failed: %d\n", result);
+        return result;
+    }
+    struct display_frame *frame = &d->frames[d->current];
+    int left = d->send(0, frame);
+    int right = d->send(1, frame);
+    if (left || right) {
+        printf("OLED frame submission failed: left=%d right=%d\n", left, right);
+        return -1;
+    }
+    return 0;
+}
 
 static volatile sig_atomic_t g_quit = 0;
 static void on_sig(int sig) { (void)sig; g_quit = 1; }
@@ -68,12 +196,68 @@ static int64_t now_us(void) {
     return (int64_t)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000LL;
 }
 
-static void draw_pause_icon(uint32_t *px, int stride_px) {
-    /* Crisp white "||" badge in top-left corner */
-    for (int r = 20; r < 68; r++) {
-        uint32_t *row = px + r * stride_px;
-        for (int c = 20; c < 34; c++) row[c] = 0xFFFFFFFFu;
-        for (int c = 44; c < 58; c++) row[c] = 0xFFFFFFFFu;
+static void fill_rect(uint32_t *pixels, int x, int y, int width, int height, uint32_t color) {
+    for (int row = y; row < y + height; row++) {
+        uint32_t *line = pixels + row * OLED_WIDTH + x;
+        for (int column = 0; column < width; column++) line[column] = color;
+    }
+}
+
+static void fill_panel(struct display *d, int x, int y, int width, int height, uint8_t shade) {
+    if (d->planar) {
+        uint8_t luma = 16 + shade * 219 / 255;
+        for (int row = y; row < y + height; row++) {
+            memset(d->planar + row * OLED_WIDTH + x, luma, width);
+        }
+        return;
+    }
+    uint32_t color = 0xff000000 | (uint32_t)shade * 0x010101;
+    fill_rect(d->frames[d->current].pixels, x, y, width, height, color);
+}
+
+static void draw_text(struct display *d, int x, int y, const char *text, int max_chars) {
+    const unsigned char *c = (const unsigned char *)text;
+    for (int i = 0; *c && i < max_chars; i++, x += 24) {
+        unsigned ch = *c++;
+        if (ch >= 128) {
+            while ((*c & 0xc0) == 0x80) c++;
+            ch = '?';
+        }
+        for (int row = 0; row < 8; row++) {
+            for (int col = 0; col < 8; col++) {
+                if ((font8x8_basic[ch][row] >> col) & 1) {
+                    fill_panel(d, x + col * 3, y + row * 3, 3, 3, 245);
+                }
+            }
+        }
+    }
+}
+
+static void draw_progress(struct display *d, const char *title, int64_t position, int64_t duration) {
+    enum { LEFT = 64, TOP = OLED_HEIGHT - 100, WIDTH = OLED_WIDTH - 2 * LEFT };
+    if (position < 0) position = 0;
+    int64_t seconds = position / AV_TIME_BASE;
+    char timestamp[40];
+    if (duration > 0) {
+        int64_t total = duration / AV_TIME_BASE;
+        snprintf(timestamp, sizeof(timestamp), "%02d:%02d / %02d:%02d",
+                 (int)(seconds / 60), (int)(seconds % 60), (int)(total / 60), (int)(total % 60));
+    } else {
+        snprintf(timestamp, sizeof(timestamp), "%02d:%02d",
+                 (int)(seconds / 60), (int)(seconds % 60));
+    }
+    fill_panel(d, 0, TOP, OLED_WIDTH, 100, 25);
+    if (d->planar) {
+        memset(d->planar + OLED_PIXELS + TOP * OLED_WIDTH / 4, 128, 100 * OLED_WIDTH / 4);
+        memset(d->planar + OLED_PIXELS * 5 / 4 + TOP * OLED_WIDTH / 4, 128, 100 * OLED_WIDTH / 4);
+    }
+    int chars = (int)strlen(timestamp);
+    draw_text(d, LEFT, TOP + 20, title, WIDTH / 24 - chars - 1);
+    draw_text(d, OLED_WIDTH - LEFT - chars * 24, TOP + 20, timestamp, chars);
+    fill_panel(d, LEFT, TOP + 62, WIDTH, 8, 83);
+    if (duration > 0) {
+        int played = position >= duration ? WIDTH : (int)av_rescale_rnd(position, WIDTH, duration, AV_ROUND_DOWN);
+        fill_panel(d, LEFT, TOP + 62, played, 8, 238);
     }
 }
 
@@ -145,237 +329,329 @@ static void poll_buttons(struct btn_state *b) {
     }
 }
 
+struct video {
+    AVFormatContext *format;
+    AVCodecContext *codec;
+    AVPacket *packet;
+    AVFrame *frame;
+    AVStream *stream;
+    struct SwsContext *scaler;
+    struct xreal_scale *fast_scaler;
+    struct xreal_scale *chroma_scaler;
+    struct xreal_vdec *hardware_decoder;
+    int64_t decode_us, prepare_us, submit_us;
+    int decoded, draining;
+    int64_t origin_us;
+};
+
+static int open_video(struct video *v, const char *path, int prefer_hardware) {
+    if (avformat_open_input(&v->format, path, NULL, NULL) < 0 ||
+        avformat_find_stream_info(v->format, NULL) < 0) return -1;
+    const AVCodec *decoder = NULL;
+    int index = av_find_best_stream(v->format, AVMEDIA_TYPE_VIDEO, -1, -1, &decoder, 0);
+    if (index < 0) return -1;
+    v->stream = v->format->streams[index];
+    v->origin_us = v->format->start_time == AV_NOPTS_VALUE ? 0 : v->format->start_time;
+    v->frame = av_frame_alloc();
+    if (!v->frame) return -1;
+    if (prefer_hardware) {
+        v->hardware_decoder = xreal_vdec_open(v->stream);
+        return v->hardware_decoder ? 0 : -1;
+    }
+    v->codec = avcodec_alloc_context3(decoder);
+    v->packet = av_packet_alloc();
+    if (!v->codec || !v->packet || !v->frame ||
+        avcodec_parameters_to_context(v->codec, v->stream->codecpar) < 0) return -1;
+    v->codec->thread_count = 4;
+    return avcodec_open2(v->codec, decoder, NULL);
+}
+
+static void close_video(struct video *v) {
+    xreal_vdec_close(v->hardware_decoder);
+    sws_freeContext(v->scaler);
+    xreal_scale_free(v->fast_scaler);
+    xreal_scale_free(v->chroma_scaler);
+    av_frame_free(&v->frame);
+    av_packet_free(&v->packet);
+    avcodec_free_context(&v->codec);
+    avformat_close_input(&v->format);
+}
+
+static int decode_video(struct video *v) {
+    if (v->hardware_decoder) return xreal_vdec_next(v->hardware_decoder, v->format, v->frame);
+    while (1) {
+        int result = avcodec_receive_frame(v->codec, v->frame);
+        if (result == 0) return 1;
+        if (result == AVERROR_EOF) return 0;
+        if (result != AVERROR(EAGAIN)) return -1;
+        if (v->draining) return 0;
+        do {
+            av_packet_unref(v->packet);
+            result = av_read_frame(v->format, v->packet);
+        } while (result == 0 && v->packet->stream_index != v->stream->index);
+        v->draining = result < 0;
+        if (result < 0 && result != AVERROR_EOF) return -1;
+        result = avcodec_send_packet(v->codec, v->draining ? NULL : v->packet);
+        if (result < 0 && result != AVERROR_EOF) return -1;
+    }
+}
+
+static int render_video(struct video *v, struct display *d, const char *title,
+                        int64_t position, int64_t duration) {
+    AVFrame *f = v->frame;
+    int64_t began = now_us();
+    if (d->planar) {
+        if (f->format != AV_PIX_FMT_YUV420P ||
+            !xreal_scale_plane(&v->fast_scaler, f->data[0], f->linesize[0],
+                               f->width, f->height, d->planar, OLED_WIDTH, OLED_HEIGHT) ||
+            !xreal_scale_plane(&v->chroma_scaler, f->data[1], f->linesize[1],
+                               (f->width + 1) / 2, (f->height + 1) / 2,
+                               d->planar + OLED_PIXELS, OLED_WIDTH / 2, OLED_HEIGHT / 2) ||
+            !xreal_scale_plane(&v->chroma_scaler, f->data[2], f->linesize[2],
+                               (f->width + 1) / 2, (f->height + 1) / 2,
+                               d->planar + OLED_PIXELS * 5 / 4, OLED_WIDTH / 2, OLED_HEIGHT / 2)) {
+            puts("Direct YUV output requires YUV420P video up to 1920x1080");
+            return -1;
+        }
+        if (title) draw_progress(d, title, position, duration);
+        return show_frame(d);
+    }
+    d->current ^= 1;
+    uint8_t *dst = (uint8_t *)d->frames[d->current].pixels;
+    if (!xreal_scale_yuv420(&v->fast_scaler, f, dst, OLED_WIDTH, OLED_HEIGHT)) {
+        v->scaler = sws_getCachedContext(v->scaler, f->width, f->height, f->format,
+                                        OLED_WIDTH, OLED_HEIGHT, AV_PIX_FMT_BGRA,
+                                        SWS_FAST_BILINEAR, NULL, NULL, NULL);
+        if (!v->scaler) return -1;
+        uint8_t *pixels[] = {dst, NULL, NULL, NULL};
+        int strides[] = {OLED_WIDTH * 4, 0, 0, 0};
+        int rows = sws_scale(v->scaler, (const uint8_t *const *)f->data, f->linesize,
+                             0, f->height, pixels, strides);
+        if (rows != OLED_HEIGHT) return -1;
+    }
+    if (title) draw_progress(d, title, position, duration);
+    int64_t submitted = now_us();
+    v->prepare_us += submitted - began;
+    int rc = show_frame(d);
+    v->submit_us += now_us() - submitted;
+    return rc;
+}
+
+struct playback {
+    int64_t clock_us, paused_at_us, end_us;
+    struct xreal_audio_worker audio;
+    struct btn_state *buttons;
+    struct display *display;
+    const char *title;
+    int64_t duration, progress_until;
+    int have_frame;
+};
+
+/* Return early for control requests, including seeks while paused. */
+static int wait_for_position(struct playback *p, int64_t due_us) {
+    while (!g_quit) {
+        poll_buttons(p->buttons);
+        int64_t now = now_us();
+        if (p->buttons->paused) {
+            if (!p->paused_at_us) {
+                p->paused_at_us = now;
+                if (xreal_audio_update(&p->audio, p->clock_us, 0, -1) != 0) return -1;
+                if (p->have_frame) {
+                    draw_progress(p->display, p->title, now - p->clock_us, p->duration);
+                    if (show_frame(p->display) != 0) return -1;
+                }
+            }
+        } else if (p->paused_at_us) {
+            p->clock_us += now - p->paused_at_us;
+            p->paused_at_us = 0;
+            p->progress_until = now + 3 * (int64_t)AV_TIME_BASE;
+            if (xreal_audio_update(&p->audio, p->clock_us, 1, -1) != 0) return -1;
+        }
+        if (g_quit || (p->end_us && now >= p->end_us) || p->buttons->seek_delta) return 0;
+        if (!p->paused_at_us) {
+            int64_t position = now - p->clock_us;
+            if (position >= due_us) return 1;
+        }
+        usleep(4000);
+    }
+    return 0;
+}
+
+static int play_video(struct video *v, struct display *d, struct playback *p, int max_secs) {
+    int64_t duration = v->format->duration;
+    int64_t start = now_us();
+    p->clock_us = start;
+    p->duration = duration;
+    p->progress_until = start + 3 * (int64_t)AV_TIME_BASE;
+    if (xreal_audio_update(&p->audio, p->clock_us, 1, -1) != 0) return -1;
+    p->end_us = max_secs > 0 ? start + max_secs * (int64_t)AV_TIME_BASE : 0;
+
+    AVRational fps = v->stream->avg_frame_rate;
+    int64_t interval = fps.num > 0 && fps.den > 0 ?
+        av_rescale_q(1, av_inv_q(fps), AV_TIME_BASE_Q) : AV_TIME_BASE / 30;
+    if (interval < 10000 || interval > AV_TIME_BASE) interval = AV_TIME_BASE / 30;
+    int64_t last_pts = -interval;
+    int64_t last_rendered_at = 0;
+    int64_t seek_to = 0;
+    int shown = 0, dropped = 0;
+    int result = 0;
+
+    while (!g_quit && (!p->end_us || now_us() < p->end_us)) {
+        if (p->buttons->seek_delta) {
+            int64_t at = (p->paused_at_us ? p->paused_at_us : now_us()) - p->clock_us;
+            int64_t target = at + p->buttons->seek_delta * (int64_t)AV_TIME_BASE;
+            p->buttons->seek_delta = 0;
+            if (target < 0) target = 0;
+            if (duration > 0 && target >= duration) {
+                target = duration > interval ? duration - interval : 0;
+            }
+            int64_t ts = av_rescale_q(target + v->origin_us, AV_TIME_BASE_Q, v->stream->time_base);
+            if (av_seek_frame(v->format, v->stream->index, ts, AVSEEK_FLAG_BACKWARD) == 0) {
+                if (v->hardware_decoder) {
+                    if (xreal_vdec_reset(v->hardware_decoder) != 0) return -1;
+                } else {
+                    avcodec_flush_buffers(v->codec);
+                }
+                v->draining = 0;
+                last_pts = target - interval;
+                last_rendered_at = 0;
+                seek_to = target;
+                p->progress_until = now_us() + 3 * (int64_t)AV_TIME_BASE;
+                p->clock_us = (p->paused_at_us ? p->paused_at_us : now_us()) - target;
+                if (xreal_audio_update(&p->audio, p->clock_us, !p->paused_at_us, target) != 0) {
+                    puts("Cannot send seek to the XREAL audio worker");
+                    return -1;
+                }
+            }
+        }
+
+        int64_t decode_start = now_us();
+        result = decode_video(v);
+        v->decode_us += now_us() - decode_start;
+        if (result > 0) v->decoded++;
+        if (result <= 0) break;
+        int64_t pts = v->frame->best_effort_timestamp;
+        pts = pts == AV_NOPTS_VALUE ? last_pts + interval :
+            av_rescale_q(pts, v->stream->time_base, AV_TIME_BASE_Q) - v->origin_us;
+        if (pts < seek_to) continue;
+        result = wait_for_position(p, pts);
+        if (result < 0) return -1;
+        if (result == 0) {
+            if (p->buttons->seek_delta && !g_quit) continue;
+            break;
+        }
+        last_pts = pts;
+        int64_t now = now_us();
+        if (now - p->clock_us - pts > interval &&
+            now - last_rendered_at < 40000) {
+            dropped++;
+            continue;
+        }
+        const char *title = now < p->progress_until ? p->title : NULL;
+        if (render_video(v, d, title, pts, duration) != 0) return -1;
+        /* Allow catch-up after a slow framebuffer write. */
+        last_rendered_at = now_us();
+        p->have_frame = 1;
+        shown++;
+    }
+    if (result < 0) {
+        puts("Video decoder failed");
+        return -1;
+    }
+
+    if (!g_quit && shown == 1 && !dropped && p->audio.control < 0) {
+        if (!p->end_us) p->end_us = now_us() + 15 * (int64_t)AV_TIME_BASE;
+        p->buttons->seek_delta = 0;
+        (void)wait_for_position(p, INT64_MAX);
+    } else if (!g_quit && shown && !p->buttons->seek_delta) {
+        int64_t end = last_pts + interval;
+        if (p->audio.control >= 0 && duration > end) end = duration;
+        if (wait_for_position(p, end) < 0) return -1;
+    }
+    if (shown && v->decoded && !d->planar)
+        printf("Mean milliseconds: acquire %.1f, prepare %.1f, submit %.1f\n",
+               v->decode_us / (1000.0 * v->decoded), v->prepare_us / (1000.0 * shown),
+               v->submit_us / (1000.0 * shown));
+    printf("Shown %d frames, dropped %d late frames.\n", shown, dropped);
+    fflush(stdout);
+    return shown || g_quit ? 0 : -1;
+}
+
 int main(int argc, char **argv) {
+    int native_yuv = 0, hardware_decode = 0;
+    while (argc > 1) {
+        if (strcmp(argv[1], "--yuv") == 0) native_yuv = 1;
+        else if (strcmp(argv[1], "--hwdecode") == 0) hardware_decode = 1;
+        else break;
+        argc--;
+        argv++;
+    }
     if (argc < 2) {
-        printf("Usage:\n"
-               "  xreal_miniplay --demo [secs]          Animated fullscreen test\n"
-               "  xreal_miniplay <video_or_image> [sec] Play MP4/MKV/JPG/PNG on OLEDs\n"
-               "Controls (temple buttons): Center=Pause, Hold Center=Quit, Up=+10s, Down=-10s\n");
+        puts("Usage: xreal_miniplay --demo [seconds] | xreal_miniplay [--hwdecode] [--yuv] <media> [seconds]");
         return 1;
     }
 
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
+    signal(SIGPIPE, SIG_IGN);
 
-    void *h = dlopen("/lib/libdisplayservice.so", 1 | 256);
-    if (!h) {
-        printf("dlopen /lib/libdisplayservice.so failed: %s\n", dlerror());
-        return 1;
-    }
-    int (*sys_init)(void) = (int (*)(void))dlsym(h, "AR_MPI_SYS_Init");
-    int (*alloc_ov)(void *) = (int (*)(void *))dlsym(h, "NRDisplayAllocOverlayFrame");
-    int (*dealloc_ov)(void *) = (int (*)(void *))dlsym(h, "NRDisplayDeallocOverlayFrame");
-    int (*en_osd)(int, int, int, int, int, int) = (int (*)(int, int, int, int, int, int))dlsym(h, "enable_osd_vo_layer");
-    int (*dis_osd)(int) = (int (*)(int))dlsym(h, "disable_osd_vo_layer");
-    int (*send_osd)(int, void *) = (int (*)(int, void *))dlsym(h, "send_frame_to_osd");
-    if (!alloc_ov || !en_osd || !send_osd) {
-        printf("Required libdisplayservice symbols missing\n");
-        return 1;
-    }
-    if (sys_init) sys_init();
+    int demo = strcmp(argv[1], "--demo") == 0;
+    int max_secs = argc >= 3 ? (int)strtol(argv[2], NULL, 10) : 0;
+    struct video video = {0};
+    struct display display = {.pool = -1};
+    struct btn_state btn = {.fd = -1};
+    const char *basename = strrchr(argv[1], '/');
+    struct playback playback = {
+        .buttons = &btn, .display = &display, .audio.control = -1,
+        .title = basename ? basename + 1 : argv[1],
+    };
+    int status = 1;
 
-    /* Try 1920x1080 fullscreen first, then 1280x720, then 960x540 */
-    static const int cand[3][2] = {{1920, 1080}, {1280, 720}, {960, 540}};
-    struct overlay_frame ov;
-    int W = 0, H = 0, ox = 0, oy = 0, stride_px = 0;
-    for (int k = 0; k < 3; k++) {
-        memset(&ov, 0, sizeof(ov));
-        ov.width = (uint32_t)cand[k][0];
-        ov.height = (uint32_t)cand[k][1];
-        ov.format = 3; /* -> PIXEL_FORMAT_ARGB_8888 (11) */
-        if (alloc_ov(&ov) == 0 && ov.vir_addr && ov.priv) {
-            int cw = cand[k][0], ch = cand[k][1];
-            int cx = (1920 - cw) / 2, cy = (1080 - ch) / 2;
-            if (en_osd(0, cx, cy, cw, ch, 11) == 0 && en_osd(1, cx, cy, cw, ch, 11) == 0) {
-                W = cw; H = ch; ox = cx; oy = cy;
-                stride_px = (int)(ov.size / (uint32_t)(H * 4));
-                if (stride_px < W) stride_px = W;
-                break;
-            }
-            if (dis_osd) { dis_osd(0); dis_osd(1); }
-            if (dealloc_ov) dealloc_ov(&ov);
-        }
+    if (!demo && xreal_audio_start(&playback.audio, argv[1]) < 0) {
+        puts("Cannot initialize the XREAL audio stream");
+        goto cleanup;
     }
-    if (W == 0) {
-        printf("Failed to allocate/enable OSD overlay layer\n");
-        return 1;
+    if (!demo && open_video(&video, argv[1], hardware_decode) != 0) {
+        printf("Cannot decode video from %s\n", argv[1]);
+        goto cleanup;
     }
-    printf("OLED overlay ready: %dx%d at (%d,%d), stride=%d px\n", W, H, ox, oy, stride_px);
+    if (open_display(&display, native_yuv && !demo) != 0) goto cleanup;
+
+    btn.fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
+    if (btn.fd < 0 || ioctl(btn.fd, EVIOCGRAB_REQ, 1) != 0) {
+        puts("Cannot grab the temple buttons on /dev/input/event0");
+        goto cleanup;
+    }
+    puts("Temple buttons ready");
     fflush(stdout);
 
-    /* Grab temple buttons exclusively so Pilot OSD doesn't steal presses */
-    struct btn_state btn = {.fd = -1, .paused = 0, .seek_delta = 0, .mode_down_us = 0};
-    btn.fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
-    if (btn.fd >= 0) {
-        (void)ioctl(btn.fd, EVIOCGRAB_REQ, 1);
-    }
-
-    uint32_t *fb = (uint32_t *)(uintptr_t)ov.vir_addr;
-    memset(fb, 0, ov.size);
-
-    if (strcmp(argv[1], "--demo") == 0) {
-        int secs = (argc >= 3) ? (int)strtol(argv[2], NULL, 10) : 15;
-        if (secs < 1) secs = 15;
-        int i = 0;
-        int64_t end_us = now_us() + (int64_t)secs * 1000000LL;
-        while (!g_quit && now_us() < end_us) {
+    if (demo) {
+        if (max_secs < 1) max_secs = 15;
+        int64_t end = now_us() + max_secs * (int64_t)AV_TIME_BASE;
+        int frames = 0;
+        while (!g_quit && now_us() < end) {
             poll_buttons(&btn);
-            if (!btn.paused) {
-                render_argb_demo(fb, W, stride_px, H, i++);
-            } else {
-                draw_pause_icon(fb, stride_px);
+            if (!btn.paused && !g_quit) {
+                display.current ^= 1;
+                uint32_t *fb = display.frames[display.current].pixels;
+                render_argb_demo(fb, OLED_WIDTH, OLED_WIDTH, OLED_HEIGHT, frames++);
+                if (show_frame(&display) != 0) goto cleanup;
             }
-            send_osd(0, ov.priv);
-            send_osd(1, ov.priv);
             usleep(33333);
         }
+        printf("Shown %d demo frames.\n", frames);
     } else {
-        int max_secs = (argc >= 3) ? (int)strtol(argv[2], NULL, 10) : 0;
-        AVFormatContext *fmt = NULL;
-        if (avformat_open_input(&fmt, argv[1], NULL, NULL) < 0) {
-            printf("Cannot open media: %s\n", argv[1]);
-            goto cleanup;
-        }
-        if (avformat_find_stream_info(fmt, NULL) < 0) {
-            printf("Cannot find stream info\n");
-            avformat_close_input(&fmt);
-            goto cleanup;
-        }
-        int vidx = -1;
-        for (unsigned i = 0; i < fmt->nb_streams; i++) {
-            if (fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
-                vidx = (int)i;
-                break;
-            }
-        }
-        if (vidx < 0) {
-            printf("No video stream in %s\n", argv[1]);
-            avformat_close_input(&fmt);
-            goto cleanup;
-        }
-        AVStream *st = fmt->streams[vidx];
-        const AVCodec *dec = avcodec_find_decoder(st->codecpar->codec_id);
-        if (!dec) {
-            printf("No decoder for codec_id=%d\n", (int)st->codecpar->codec_id);
-            avformat_close_input(&fmt);
-            goto cleanup;
-        }
-        AVCodecContext *cc = avcodec_alloc_context3(dec);
-        avcodec_parameters_to_context(cc, st->codecpar);
-        cc->thread_count = 4;
-        if (avcodec_open2(cc, dec, NULL) < 0) {
-            printf("avcodec_open2 failed\n");
-            avcodec_free_context(&cc);
-            avformat_close_input(&fmt);
-            goto cleanup;
-        }
-
-        double fps = 30.0;
-        if (st->avg_frame_rate.num > 0 && st->avg_frame_rate.den > 0)
-            fps = (double)st->avg_frame_rate.num / (double)st->avg_frame_rate.den;
-        if (fps < 1.0 || fps > 90.0) fps = 30.0;
-        int64_t frame_us = (int64_t)(1000000.0 / fps);
-
-        /* Fit video into WxH preserving aspect ratio */
-        int dw = W, dh = H;
-        if (cc->width > 0 && cc->height > 0) {
-            if (cc->width * H > cc->height * W) {
-                dw = W;
-                dh = (cc->height * W) / cc->width;
-            } else {
-                dh = H;
-                dw = (cc->width * H) / cc->height;
-            }
-            dw &= ~1; dh &= ~1;
-        }
-        int dx = (W - dw) / 2;
-        int dy = (H - dh) / 2;
-        printf("Playing %s (%dx%d -> %dx%d @ %.2f fps)\n", argv[1], cc->width, cc->height, dw, dh, fps);
+        printf("Playing %s (%dx%d -> %dx%d)\n", argv[1], video.stream->codecpar->width,
+               video.stream->codecpar->height, OLED_WIDTH, OLED_HEIGHT);
         fflush(stdout);
-
-        struct SwsContext *sws = sws_getContext(
-            cc->width, cc->height, cc->pix_fmt,
-            dw, dh, AV_PIX_FMT_BGRA, SWS_FAST_BILINEAR, NULL, NULL, NULL);
-        AVPacket *pkt = av_packet_alloc();
-        AVFrame *frm = av_frame_alloc();
-        int64_t start_us = now_us();
-        int64_t next_us = start_us;
-        int frames_shown = 0;
-
-        while (!g_quit && av_read_frame(fmt, pkt) >= 0) {
-            if (max_secs > 0 && (now_us() - start_us) >= (int64_t)max_secs * 1000000LL) {
-                av_packet_unref(pkt);
-                break;
-            }
-            if (pkt->stream_index != vidx) {
-                av_packet_unref(pkt);
-                continue;
-            }
-            if (avcodec_send_packet(cc, pkt) == 0) {
-                while (!g_quit && avcodec_receive_frame(cc, frm) == 0) {
-                    poll_buttons(&btn);
-                    if (btn.seek_delta != 0) {
-                        double tb = (st->time_base.den > 0) ? ((double)st->time_base.num / st->time_base.den) : 0.001;
-                        int64_t cur_pts = (frm->pts != AV_NOPTS_VALUE) ? frm->pts : 0;
-                        int64_t target = cur_pts + (int64_t)((double)btn.seek_delta / tb);
-                        if (target < 0) target = 0;
-                        av_seek_frame(fmt, vidx, target, btn.seek_delta < 0 ? AVSEEK_FLAG_BACKWARD : 0);
-                        avcodec_flush_buffers(cc);
-                        btn.seek_delta = 0;
-                        next_us = now_us();
-                        break;
-                    }
-                    uint8_t *dst_data[4] = {(uint8_t *)(fb + dy * stride_px + dx), NULL, NULL, NULL};
-                    int dst_linesize[4] = {stride_px * 4, 0, 0, 0};
-                    if (sws) sws_scale(sws, (const uint8_t *const *)frm->data, frm->linesize, 0, cc->height, dst_data, dst_linesize);
-                    send_osd(0, ov.priv);
-                    send_osd(1, ov.priv);
-                    frames_shown++;
-
-                    while (!g_quit && btn.paused) {
-                        draw_pause_icon(fb, stride_px);
-                        send_osd(0, ov.priv);
-                        send_osd(1, ov.priv);
-                        usleep(50000);
-                        poll_buttons(&btn);
-                        next_us = now_us();
-                    }
-
-                    next_us += frame_us;
-                    int64_t wait = next_us - now_us();
-                    if (wait > 0 && wait < 200000) usleep((useconds_t)wait);
-                    else if (wait < -200000) next_us = now_us();
-                }
-            }
-            av_packet_unref(pkt);
-        }
-
-        /* If it was a single still image (JPG/PNG), hold it on screen until quit or timeout */
-        if (frames_shown == 1 && !g_quit) {
-            int hold_s = (max_secs > 0) ? max_secs : 15;
-            int64_t hold_end = now_us() + (int64_t)hold_s * 1000000LL;
-            while (!g_quit && now_us() < hold_end) {
-                poll_buttons(&btn);
-                send_osd(0, ov.priv);
-                send_osd(1, ov.priv);
-                usleep(50000);
-            }
-        }
-
-        printf("Shown %d frames.\n", frames_shown);
-        if (sws) sws_freeContext(sws);
-        av_frame_free(&frm);
-        av_packet_free(&pkt);
-        avcodec_free_context(&cc);
-        avformat_close_input(&fmt);
+        if (play_video(&video, &display, &playback, max_secs) != 0) goto cleanup;
     }
+    status = 0;
 
 cleanup:
-    if (btn.fd >= 0) {
-        (void)ioctl(btn.fd, EVIOCGRAB_REQ, 0);
-        close(btn.fd);
-    }
-    if (dis_osd) { dis_osd(0); dis_osd(1); }
-    if (dealloc_ov) dealloc_ov(&ov);
-    return 0;
+    if (btn.fd >= 0) close(btn.fd);
+    close_display(&display);
+    xreal_audio_stop(&playback.audio);
+    close_video(&video);
+    return status;
 }

@@ -37,6 +37,10 @@
 #include "xreal_vdec.h"
 #include "font8x8_basic.h"
 
+static void wait_display_vsync(void);
+static void vsync_init(void *library);
+
+
 /* Linux input_event (64-bit aarch64) */
 struct input_event_64 {
     int64_t tv_sec;
@@ -147,6 +151,7 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h)
         fflush(stdout);
         return 0;
     }
+    vsync_init(library);
     int (*init)(void) = dlsym(library, "AR_MPI_SYS_Init");
     int (*create_pool)(struct display_pool_config *) = dlsym(library, "AR_MPI_VB_CreatePool");
     int (*allocate)(struct display_frame *) = dlsym(library, "get_osd_vb_frame");
@@ -233,8 +238,8 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h)
             uint32_t fmt = OLED_FORMAT;
             /* The layer rate must match the panel/content rate: driving a 90 Hz
              * layer with 60 fps frames repeats frames unevenly (11/22 ms) and
-             * shows up as judder. */
-            float fps = 60.0f;
+             * shows up as judder. Measured scanout on this panel is 121.9 Hz. */
+            float fps = 120.0f;
             uint32_t stride = ((img_w * 4u) + 127u) & ~127u;
             uint32_t one = 1;
             memcpy(attr + 0x08, &disp_w, 4);
@@ -278,6 +283,7 @@ static int show_frame(struct display *d) {
         if (result != 0) printf("YUV frame submission failed: %d\n", result);
         return result;
     }
+    wait_display_vsync();
     struct display_frame *frame = &d->frames[d->current];
     int left = d->send(0, frame);
     int right = d->send(1, frame);
@@ -300,6 +306,33 @@ static void flush_display_frame(struct display *d) {
             logged = 1;
         }
     }
+}
+
+/* Presentation is tied to the panel: the scanout ticks at 121.9 Hz, so a frame
+ * submitted at an arbitrary moment lands in a random phase of the refresh and
+ * the picture judders on vertical pans. Wait for the next tick before sending. */
+static volatile unsigned g_vsync_ticks;
+static int (*g_vsync_start)(void);
+static int (*g_vsync_stop)(void);
+
+static void on_display_vsync(void) { g_vsync_ticks++; }
+
+static void wait_display_vsync(void) {
+    if (!g_vsync_start) return;
+    unsigned start = g_vsync_ticks;
+    for (int i = 0; i < 500 && g_vsync_ticks == start; i++) usleep(100);
+}
+
+static void vsync_init(void *library) {
+    int (*set_cb)(void (*)(void)) = dlsym(library, "NRVsyncSetCallback");
+    g_vsync_start = dlsym(library, "NRVsyncStart");
+    g_vsync_stop = dlsym(library, "NRVsyncStop");
+    if (!set_cb || !g_vsync_start || set_cb(on_display_vsync) != 0 || g_vsync_start() != 0) {
+        g_vsync_start = 0;
+        return;
+    }
+    printf("Display vsync engaged\n");
+    fflush(stdout);
 }
 
 static volatile sig_atomic_t g_quit = 0;

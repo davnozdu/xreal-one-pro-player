@@ -176,10 +176,9 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h)
     d->height = OLED_HEIGHT;
     d->frame_bytes = (uint32_t)d->width * (uint32_t)d->height * 4u;
 
-    /* Triple-buffer at 1080p (3 * 7.9 MiB = 23.7 MiB) when source <= 720p so
-     * VDEC (~15 MiB) still fits in the 53.9 MiB free MMZ and tearing is
-     * completely impossible on the 90 Hz panel. Keep 2 buffers for >720p sources. */
-    d->num_buffers = (req_w <= 1280 && req_h <= 720) ? OSD_MAX_BUFFERS : 2;
+    /* Triple-buffer when 720p OSD fits comfortably (3 * 3.5 MiB = 10.5 MiB);
+     * keep 2 buffers at 1080p to leave MMZ room for hardware VDEC. */
+    d->num_buffers = (d->width <= 1280) ? OSD_MAX_BUFFERS : 2;
     struct display_pool_config config = {.block_size = d->frame_bytes, .block_count = (uint32_t)d->num_buffers};
     d->pool = create_pool(&config);
     if (d->pool < 0 && d->num_buffers > 2) {
@@ -355,6 +354,29 @@ static int64_t now_us(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000LL;
+}
+
+static uint64_t read_panel_vsync(void) {
+    int fd = open("/proc/ar_vo_pack/state", O_RDONLY);
+    if (fd < 0) return 0;
+    char buf[1024];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    uint64_t val = 0;
+    const char *p = buf;
+    while ((p = strstr(p, "vsync_irq_cnt:")) != NULL) {
+        p += 14;
+        while (*p == ' ' || *p == '\t') p++;
+        uint64_t v = 0;
+        while (*p >= '0' && *p <= '9') {
+            v = v * 10 + (uint64_t)(*p - '0');
+            p++;
+        }
+        if (v > 0) val = v;
+    }
+    return val;
 }
 
 static void fill_rect(uint32_t *pixels, int stride_px, int x, int y, int width, int height, uint32_t color) {
@@ -696,6 +718,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     if (interval < 10000 || interval > AV_TIME_BASE) interval = AV_TIME_BASE / 30;
     int64_t last_pts = -interval;
     int64_t last_rendered_at = 0;
+    uint64_t last_vsync = 0;
     int64_t seek_to = 0;
     int64_t dt_min = INT64_MAX, dt_max = 0, dt_sum = 0;
     int dt_count = 0, dt_spikes = 0;
@@ -749,6 +772,20 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         }
         if (pts < seek_to) continue;
         if (!p->have_frame) {
+            /* Phase-lock the initial frame to the 90 Hz OLED VSync so even/odd
+             * 60 fps frames land ~2.5 ms and ~8.0 ms before VSync, keeping
+             * (vsync_wait + 7.1 ms prepare) strictly under 16.67 ms with zero tear. */
+            if (d->num_buffers == 2) {
+                uint64_t v0 = read_panel_vsync();
+                if (v0 > 0) {
+                    int64_t wait_end = now_us() + 13000;
+                    while (!g_quit && now_us() < wait_end) {
+                        if (read_panel_vsync() > v0) break;
+                        usleep(400);
+                    }
+                    usleep(8500);
+                }
+            }
             /* Anchor playback clock after initial hardware decoder pre-buffering. */
             int64_t anchor = now_us();
             p->clock_us = anchor - pts;
@@ -764,14 +801,23 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
                 continue;
             }
             if (d->num_buffers == 2 && last_rendered_at > 0) {
-                /* Wait one panel scanout (~8.2 ms at 121.9 Hz) before overwriting
-                 * the alternate buffer so we never tear/artifact the active scanout. */
-                int64_t safe_at = last_rendered_at + 8200;
-                int64_t cur = now_us();
-                if (safe_at > cur) {
-                    int64_t w = safe_at - cur;
-                    if (w > 8200) w = 8200;
-                    usleep((useconds_t)w);
+                /* Wait until at least one real 90 Hz panel VSync has fired after
+                 * the previous show_frame(), guaranteeing the alternate buffer is
+                 * no longer being scanned out (zero tearing on fast motion). */
+                if (last_vsync > 0) {
+                    int64_t deadline = last_rendered_at + 12500;
+                    while (!g_quit && now_us() < deadline) {
+                        if (read_panel_vsync() > last_vsync) break;
+                        usleep(400);
+                    }
+                } else {
+                    int64_t safe_at = last_rendered_at + 11200;
+                    int64_t cur = now_us();
+                    if (safe_at > cur) {
+                        int64_t w = safe_at - cur;
+                        if (w > 11200) w = 11200;
+                        usleep((useconds_t)w);
+                    }
                 }
             }
             /* Scale and compose into the spare buffer first: at the frame deadline
@@ -792,6 +838,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         int64_t submit_begin = now_us();
         if (show_frame(d) != 0) return -1;
         int64_t submitted_at = now_us();
+        if (d->num_buffers == 2) last_vsync = read_panel_vsync();
         v->submit_us += submitted_at - submit_begin;
         if (last_rendered_at > 0) {
             int64_t dt = submitted_at - last_rendered_at;

@@ -20,10 +20,13 @@
 #include <dlfcn.h>
 
 /* The firmware mixer accepts 48 kHz stereo WAV clips and routes them through
- * the glasses' audio service. Keep submissions on 60 ms mixer boundaries. */
+ * the glasses' audio service. The service restarts playback for every submitted
+ * file, so each clip boundary costs a few tens of milliseconds of silence: the
+ * longer the clip, the rarer the gap. 20 s clips make a gap every 20 s instead
+ * of every second, at 7.7 MB of heap and 15 MB of tmpfs for the two slots. */
 enum {
-    RATE = 48000, CHANNELS = 2, CLIP_MS = 960, CLIP_SAMPLES = RATE * CLIP_MS / 1000,
-    CLIP_SLOTS = 8, AUDIO_LEAD_US = 35000,
+    RATE = 48000, CHANNELS = 2, CLIP_MS = 20000, CLIP_SAMPLES = RATE * CLIP_MS / 1000,
+    CLIP_SLOTS = 2, AUDIO_LEAD_US = 35000,
 };
 
 struct xreal_audio {

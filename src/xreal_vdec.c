@@ -215,7 +215,7 @@ int xreal_vdec_next(struct xreal_vdec *d, AVFormatContext *format, AVFrame *fram
         printf(" %lld", (long long)d->image.pts);
         d->pts_logged++;
         if (d->pts_logged == 12) {
-            putchar('\n');
+            puts("");
             fflush(stdout);
         }
     }

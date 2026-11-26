@@ -596,8 +596,15 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         if (result > 0) v->decoded++;
         if (result <= 0) break;
         int64_t pts = v->frame->best_effort_timestamp;
-        pts = pts == AV_NOPTS_VALUE ? last_pts + interval :
-            av_rescale_q(pts, v->stream->time_base, AV_TIME_BASE_Q) - v->origin_us;
+        if (v->hardware_decoder) {
+            /* libxrlinux_codec returns decoded frames in display order, but echoes
+             * input packet PTS in decode (B-frame) order, which causes 50 ms forward
+             * jumps followed by dropping every B-frame. Pace monotonically by interval. */
+            pts = p->have_frame ? last_pts + interval : seek_to;
+        } else {
+            pts = pts == AV_NOPTS_VALUE ? last_pts + interval :
+                av_rescale_q(pts, v->stream->time_base, AV_TIME_BASE_Q) - v->origin_us;
+        }
         if (pts < seek_to) continue;
         if (!p->have_frame) {
             /* Anchor playback clock after initial hardware decoder pre-buffering. */

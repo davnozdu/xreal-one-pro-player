@@ -21,12 +21,16 @@
  *   +0x25 int32_t  ax, ay, az (20-bit high-res signed << 4, +/-32 g   at +/-2^23)
  */
 
-#define GYRO_SCALE_DPS (4000.0 / 8388608.0)
-#define ACC_SCALE_G    (32.0   / 8388608.0)
-#define PX_PER_DEG     38.4f
-#define FOLLOW_TAU_S   0.22f
-#define FOLLOW_MAX_DEG 14.0f
-#define ANCHOR_MAX_DEG 60.0f
+#define GYRO_SCALE_DPS   (4000.0 / 8388608.0)
+#define ACC_SCALE_G      (32.0   / 8388608.0)
+#define PX_PER_DEG       36.0f
+#define FOLLOW_TAU_S     0.45f   /* Smooth Follow catch-up time constant */
+#define FOLLOW_GAIN      0.60f   /* Gentle displacement gain in Smooth Follow */
+#define FOLLOW_MAX_DEG   14.0f
+#define ANCHOR_MAX_DEG   60.0f
+#define FOLLOW_SPRING_W  8.5     /* Critically-damped spring omega (rad/s) for Smooth Follow */
+#define ANCHOR_SPRING_W  20.0    /* Critically-damped spring omega (rad/s) for Anchor */
+#define FOLLOW_MAX_VEL   1600.0  /* Max glide speed (px/s) in Smooth Follow */
 
 struct imu_shm {
     volatile uint32_t seq;
@@ -52,6 +56,8 @@ struct xreal_imu {
     double anchor_pitch;
     double smooth_dx;
     double smooth_dy;
+    double vel_dx;
+    double vel_dy;
     int64_t last_render_us;
     int logged_first;
 };
@@ -332,6 +338,8 @@ void xreal_imu_set_mode(struct xreal_imu *imu, int mode) {
     if (mode == XREAL_DOF_OFF) {
         imu->smooth_dx = 0.0;
         imu->smooth_dy = 0.0;
+        imu->vel_dx = 0.0;
+        imu->vel_dy = 0.0;
     }
 }
 
@@ -373,6 +381,8 @@ void xreal_imu_get_offset(struct xreal_imu *imu, int *out_dx, int *out_dy) {
     if (imu->mode == XREAL_DOF_OFF || pkts == 0) {
         imu->smooth_dx = 0.0;
         imu->smooth_dy = 0.0;
+        imu->vel_dx = 0.0;
+        imu->vel_dy = 0.0;
         *out_dx = 0;
         *out_dy = 0;
         return;
@@ -380,6 +390,8 @@ void xreal_imu_get_offset(struct xreal_imu *imu, int *out_dx, int *out_dy) {
 
     double dyaw = head_yaw - imu->anchor_yaw;
     double dpitch = head_pitch - imu->anchor_pitch;
+    double gain = 1.0;
+    double omega = ANCHOR_SPRING_W;
 
     if (imu->mode == XREAL_DOF_FOLLOW) {
         double alpha = dt / (FOLLOW_TAU_S + dt);
@@ -387,6 +399,8 @@ void xreal_imu_get_offset(struct xreal_imu *imu, int *out_dx, int *out_dy) {
         imu->anchor_pitch += dpitch * alpha;
         dyaw   = dclamp(head_yaw - imu->anchor_yaw, -FOLLOW_MAX_DEG, FOLLOW_MAX_DEG);
         dpitch = dclamp(head_pitch - imu->anchor_pitch, -FOLLOW_MAX_DEG, FOLLOW_MAX_DEG);
+        gain = (double)FOLLOW_GAIN;
+        omega = FOLLOW_SPRING_W;
     } else {
         dyaw   = dclamp(dyaw, -ANCHOR_MAX_DEG, ANCHOR_MAX_DEG);
         dpitch = dclamp(dpitch, -ANCHOR_MAX_DEG, ANCHOR_MAX_DEG);
@@ -394,12 +408,27 @@ void xreal_imu_get_offset(struct xreal_imu *imu, int *out_dx, int *out_dy) {
 
     /* FLU frame: turning head left (+dyaw) shifts anchored image right (+dx);
      * nodding head down (+dpitch) shifts anchored image up (-dy). */
-    double target_dx =  dyaw * (double)PX_PER_DEG;
-    double target_dy = -dpitch * (double)PX_PER_DEG;
+    double target_dx =  dyaw * (double)PX_PER_DEG * gain;
+    double target_dy = -dpitch * (double)PX_PER_DEG * gain;
 
-    double s_alpha = dt / (0.018 + dt);
-    imu->smooth_dx += (target_dx - imu->smooth_dx) * s_alpha;
-    imu->smooth_dy += (target_dy - imu->smooth_dy) * s_alpha;
+    /* Critically-damped 2nd-order spring-damper (sub-stepped for stability):
+     * smooth S-curve acceleration & deceleration, zero overshoot, absorbs sharp jerks. */
+    int steps = 4;
+    double h = dt / (double)steps;
+    double k = omega * omega;
+    double c = 2.0 * omega;
+    for (int s = 0; s < steps; s++) {
+        double ax = k * (target_dx - imu->smooth_dx) - c * imu->vel_dx;
+        double ay = k * (target_dy - imu->smooth_dy) - c * imu->vel_dy;
+        imu->vel_dx += ax * h;
+        imu->vel_dy += ay * h;
+        if (imu->mode == XREAL_DOF_FOLLOW) {
+            imu->vel_dx = dclamp(imu->vel_dx, -FOLLOW_MAX_VEL, FOLLOW_MAX_VEL);
+            imu->vel_dy = dclamp(imu->vel_dy, -FOLLOW_MAX_VEL, FOLLOW_MAX_VEL);
+        }
+        imu->smooth_dx += imu->vel_dx * h;
+        imu->smooth_dy += imu->vel_dy * h;
+    }
 
     *out_dx = (int)(imu->smooth_dx >= 0.0 ? imu->smooth_dx + 0.5 : imu->smooth_dx - 0.5);
     *out_dy = (int)(imu->smooth_dy >= 0.0 ? imu->smooth_dy + 0.5 : imu->smooth_dy - 0.5);

@@ -887,7 +887,7 @@ static int open_video(struct video *v, const char *path, int prefer_hardware, in
     if (!v->frame) return -1;
     if (prefer_hardware) {
         v->hardware_decoder = xreal_vdec_open(v->stream, reorder_depth);
-        return v->hardware_decoder ? 0 : -1;
+        if (v->hardware_decoder) return 0;
     }
     v->codec = avcodec_alloc_context3(decoder);
     v->packet = av_packet_alloc();
@@ -1311,10 +1311,11 @@ int main(int argc, char **argv) {
     g_stretch = g_cfg.stretch;
     g_rgb565 = g_cfg.rgb565;
 
-    int native_yuv = 0, hardware_decode = 0, reorder_depth = 1, pause_pilot = 0;
+    int native_yuv = 0, hardware_decode = 1, reorder_depth = 1, pause_pilot = 0;
     while (argc > 1) {
         if (strcmp(argv[1], "--yuv") == 0) native_yuv = 1;
         else if (strcmp(argv[1], "--hwdecode") == 0) hardware_decode = 1;
+        else if (strcmp(argv[1], "--swdecode") == 0) hardware_decode = 0;
         else if (strcmp(argv[1], "--reorder") == 0) reorder_depth = 4;
         else if (strcmp(argv[1], "--no-reorder") == 0) reorder_depth = 1;
         else if (strcmp(argv[1], "--stretch") == 0) g_stretch = 1;

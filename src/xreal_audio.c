@@ -22,8 +22,8 @@
 /* The firmware mixer accepts 48 kHz stereo WAV clips and routes them through
  * the glasses' audio service. Keep submissions on 60 ms mixer boundaries. */
 enum {
-    RATE = 48000, CHANNELS = 2, CLIP_MS = 960, CLIP_SAMPLES = RATE * CLIP_MS / 1000,
-    CLIP_SLOTS = 8, AUDIO_LEAD_US = 35000,
+    RATE = 48000, CHANNELS = 2, CLIP_MS = 20000, CLIP_SAMPLES = RATE * CLIP_MS / 1000,
+    CLIP_SLOTS = 2, AUDIO_LEAD_US = 35000,
 };
 
 struct xreal_audio {

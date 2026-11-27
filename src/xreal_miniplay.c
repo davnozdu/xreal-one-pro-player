@@ -570,6 +570,8 @@ struct btn_state {
     int64_t alt_down_us;
     int mode_taps;
     int64_t mode_tap_deadline;
+    int alt_taps;
+    int64_t alt_tap_deadline;
     int menu_open;
     int menu_cursor;
     int menu_edit_vol;
@@ -605,7 +607,7 @@ static void draw_menu(struct display *d, const struct btn_state *b) {
     int x = (d->width - w) / 2, y = (d->height - h) / 2;
     fill_panel(d, x - 4, y - 4, w + 8, h + 8, 200);
     fill_panel(d, x, y, w, h, 22);
-    draw_text(d, x + 36, y + 24, "XREAL MENU (3x MODE)", 28);
+    draw_text(d, x + 36, y + 24, "XREAL MENU (2x ALT=EXIT)", 28);
     fill_panel(d, x + 24, y + 60, w - 48, 3, 120);
 
     char lines[MENU_ITEMS][36];
@@ -736,15 +738,20 @@ static void poll_buttons(struct btn_state *b) {
                 int64_t held = now - b->alt_down_us;
                 b->alt_down_us = 0;
                 if (held >= 1200000LL) {
+                    b->alt_taps = 0;
                     printf("[btn] alt long-press quit\n");
                     fflush(stdout);
                     g_quit = 1;
                 } else {
-                    b->menu_open = !b->menu_open;
-                    b->menu_edit_vol = 0;
-                    b->ui_dirty = 1;
-                    printf("[menu] %s (alt)\n", b->menu_open ? "OPEN" : "CLOSE");
-                    fflush(stdout);
+                    b->alt_taps++;
+                    b->alt_tap_deadline = now + 380000LL;
+                    if (b->alt_taps >= 2) {
+                        b->alt_taps = 0;
+                        b->alt_tap_deadline = 0;
+                        printf("[btn] alt double-click quit\n");
+                        fflush(stdout);
+                        g_quit = 1;
+                    }
                 }
             }
         }
@@ -754,6 +761,18 @@ static void poll_buttons(struct btn_state *b) {
         b->mode_taps = 0;
         b->mode_tap_deadline = 0;
         if (taps == 1) handle_single_mode_tap(b);
+    }
+    if (b->alt_taps > 0 && now >= b->alt_tap_deadline) {
+        int taps = b->alt_taps;
+        b->alt_taps = 0;
+        b->alt_tap_deadline = 0;
+        if (taps == 1) {
+            b->menu_open = !b->menu_open;
+            b->menu_edit_vol = 0;
+            b->ui_dirty = 1;
+            printf("[menu] %s (alt)\n", b->menu_open ? "OPEN" : "CLOSE");
+            fflush(stdout);
+        }
     }
     if ((b->mode_down_us > 0 && (now - b->mode_down_us) >= 1200000LL) ||
         (b->alt_down_us > 0 && (now - b->alt_down_us) >= 1200000LL)) {

@@ -13,6 +13,8 @@ struct xreal_audio_worker {
 int xreal_audio_start(struct xreal_audio_worker *worker, const char *path);
 int xreal_audio_update(const struct xreal_audio_worker *worker, int64_t clock_us,
                        int playing, int64_t seek_us);
+int xreal_audio_set_volume(const struct xreal_audio_worker *worker, int64_t clock_us,
+                           int playing, int volume);
 void xreal_audio_stop(struct xreal_audio_worker *worker);
 
 #endif

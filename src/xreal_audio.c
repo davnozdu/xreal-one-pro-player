@@ -35,6 +35,8 @@ struct xreal_audio {
     SwrContext *resampler;
     AVStream *stream;
     int (*play_wav)(const char *);
+    int (*set_vol_pct)(int);
+    int (*set_wav_vol)(int);
     uint8_t *pcm;
     unsigned pcm_capacity;
     int pcm_read, pcm_end, draining, finished, submitted;
@@ -97,6 +99,8 @@ static int open_audio(struct xreal_audio **out, const char *path) {
     void *library = dlopen("/lib/libaudio.so", RTLD_NOW | RTLD_GLOBAL);
     if (!library) goto fail;
     a->play_wav = dlsym(library, "NRAudioPlayWavFile");
+    a->set_vol_pct = dlsym(library, "NRAudioSetVolumePercentage");
+    a->set_wav_vol = dlsym(library, "NRAudioPlayWavFileVol");
     if (!a->play_wav) goto fail;
     memcpy(a->directory, "/tmp/xreal-audio-XXXXXX", sizeof(a->directory));
     if (!mkdtemp(a->directory)) {
@@ -266,6 +270,7 @@ static int seek_audio(struct xreal_audio *a, int64_t position_us) {
 struct audio_command {
     int64_t clock_us, seek_us;
     int playing;
+    int volume; /* -1 = unchanged, 0..100 = set hardware volume % */
 };
 
 static int64_t audio_now_us(void) {
@@ -296,6 +301,11 @@ static int run_worker(int control, int startup, const char *path) {
         if (ready > 0) {
             ssize_t bytes = read(control, &command, sizeof(command));
             if (bytes != sizeof(command)) break;
+            if (command.volume >= 0) {
+                int v = command.volume > 100 ? 100 : command.volume;
+                if (audio->set_vol_pct) (void)audio->set_vol_pct(v);
+                if (audio->set_wav_vol) (void)audio->set_wav_vol(v);
+            }
             if (command.seek_us >= 0 && seek_audio(audio, command.seek_us) != 0) {
                 puts("Cannot seek XREAL audio");
                 status = 1;
@@ -365,6 +375,15 @@ int xreal_audio_start(struct xreal_audio_worker *worker, const char *path) {
 int xreal_audio_update(const struct xreal_audio_worker *worker, int64_t clock_us,
                        int playing, int64_t seek_us) {
     if (worker->control < 0) return 0;
-    struct audio_command command = {.clock_us = clock_us, .seek_us = seek_us, .playing = playing};
+    struct audio_command command = {.clock_us = clock_us, .seek_us = seek_us, .playing = playing, .volume = -1};
+    return write_all(worker->control, &command, sizeof(command));
+}
+
+int xreal_audio_set_volume(const struct xreal_audio_worker *worker, int64_t clock_us,
+                           int playing, int volume) {
+    if (worker->control < 0) return 0;
+    if (volume < 0) volume = 0;
+    if (volume > 100) volume = 100;
+    struct audio_command command = {.clock_us = clock_us, .seek_us = -1, .playing = playing, .volume = volume};
     return write_all(worker->control, &command, sizeof(command));
 }

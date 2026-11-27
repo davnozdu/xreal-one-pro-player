@@ -132,7 +132,79 @@ static void close_display(struct display *d) {
 }
 
 static int g_nocache = 0;
-static int g_rgb565 = 0;
+static int g_rgb565 = 1;
+
+#define CONFIG_PATH "/usrdata/xreal_miniplay.conf"
+
+struct player_config {
+    int volume;      /* 0..100 */
+    int seek_step;   /* seconds: 5, 10, 15, 30, 60 */
+    int updown_mode; /* 0 = seek, 1 = volume */
+    int stretch;     /* 0 = fit aspect, 1 = stretch */
+    int rgb565;      /* 1 = 4-buffer RGB565 (default), 0 = ARGB8888 */
+};
+
+static struct player_config g_cfg = {
+    .volume = 80, .seek_step = 10, .updown_mode = 0, .stretch = 0, .rgb565 = 1,
+};
+
+static int starts_with(const char *s, const char *prefix) {
+    while (*prefix) {
+        if (*s++ != *prefix++) return 0;
+    }
+    return 1;
+}
+
+static void load_config(void) {
+    int fd = open(CONFIG_PATH, O_RDONLY);
+    if (fd < 0) return;
+    char buf[1024];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return;
+    buf[n] = '\0';
+    char *p = buf;
+    while (*p) {
+        char *line = p;
+        while (*p && *p != '\n' && *p != '\r') p++;
+        if (*p) *p++ = '\0';
+        while (*line == ' ' || *line == '\t') line++;
+        if (*line == '\0' || *line == '#') continue;
+        if (starts_with(line, "volume=")) {
+            int v = (int)strtol(line + 7, NULL, 10);
+            if (v >= 0 && v <= 100) g_cfg.volume = v;
+        } else if (starts_with(line, "seek_step=")) {
+            int s = (int)strtol(line + 10, NULL, 10);
+            if (s >= 1 && s <= 300) g_cfg.seek_step = s;
+        } else if (starts_with(line, "updown_mode=")) {
+            g_cfg.updown_mode = (starts_with(line + 12, "vol") || line[12] == '1') ? 1 : 0;
+        } else if (starts_with(line, "stretch=")) {
+            g_cfg.stretch = (int)strtol(line + 8, NULL, 10) ? 1 : 0;
+        } else if (starts_with(line, "rgb565=")) {
+            g_cfg.rgb565 = (int)strtol(line + 7, NULL, 10) ? 1 : 0;
+        }
+    }
+}
+
+static void save_config(void) {
+    char buf[256];
+    int len = snprintf(buf, sizeof(buf),
+                       "# xreal_miniplay config\n"
+                       "volume=%d\n"
+                       "seek_step=%d\n"
+                       "updown_mode=%s\n"
+                       "stretch=%d\n"
+                       "rgb565=%d\n",
+                       g_cfg.volume, g_cfg.seek_step,
+                       g_cfg.updown_mode ? "volume" : "seek",
+                       g_cfg.stretch, g_cfg.rgb565);
+    if (len <= 0) return;
+    int fd = open(CONFIG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+    ssize_t wr = write(fd, buf, (size_t)len);
+    (void)wr;
+    close(fd);
+}
 
 static int open_display(struct display *d, int native_yuv, int req_w, int req_h) {
     void *library = dlopen("/lib/libdisplayservice.so", RTLD_NOW | RTLD_GLOBAL);
@@ -488,47 +560,187 @@ static void render_argb_demo(uint32_t *px, int w, int stride_px, int h, int fram
     }
 }
 
+enum { MENU_ITEMS = 6 };
+
 struct btn_state {
     int fd;
     int paused;
-    int seek_delta; /* seconds: +10 or -10 */
+    int seek_delta; /* seconds */
     int64_t mode_down_us;
+    int mode_taps;
+    int64_t mode_tap_deadline;
+    int menu_open;
+    int menu_cursor;
+    int menu_edit_vol;
+    int vol_changed;
+    int ui_dirty;
+    int64_t hud_until;
 };
+
+static int next_seek_step(int cur) {
+    static const int steps[] = {5, 10, 15, 30, 60};
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        if (steps[i] > cur) return steps[i];
+    }
+    return steps[0];
+}
+
+static void draw_volume_hud(struct display *d) {
+    int w = 520, h = 84;
+    int x = (d->width - w) / 2, y = 44;
+    fill_panel(d, x - 3, y - 3, w + 6, h + 6, 180);
+    fill_panel(d, x, y, w, h, 24);
+    char label[32];
+    snprintf(label, sizeof(label), "VOLUME: %d%%", g_cfg.volume);
+    draw_text(d, x + 28, y + 16, label, 20);
+    int bar_w = w - 56;
+    fill_panel(d, x + 28, y + 54, bar_w, 12, 80);
+    int filled = bar_w * g_cfg.volume / 100;
+    if (filled > 0) fill_panel(d, x + 28, y + 54, filled, 12, 240);
+}
+
+static void draw_menu(struct display *d, const struct btn_state *b) {
+    int w = 760, h = 420;
+    int x = (d->width - w) / 2, y = (d->height - h) / 2;
+    fill_panel(d, x - 4, y - 4, w + 8, h + 8, 200);
+    fill_panel(d, x, y, w, h, 22);
+    draw_text(d, x + 36, y + 24, "XREAL MENU (3x MODE)", 28);
+    fill_panel(d, x + 24, y + 60, w - 48, 3, 120);
+
+    char lines[MENU_ITEMS][36];
+    snprintf(lines[0], sizeof(lines[0]), "KEYS: %s", g_cfg.updown_mode ? "VOLUME (+/-5%)" : "SEEK");
+    if (b->menu_edit_vol)
+        snprintf(lines[1], sizeof(lines[1]), "[VOLUME: %d%%]  UP/DN", g_cfg.volume);
+    else
+        snprintf(lines[1], sizeof(lines[1]), "VOLUME: %d%%", g_cfg.volume);
+    snprintf(lines[2], sizeof(lines[2]), "SEEK STEP: %ds", g_cfg.seek_step);
+    snprintf(lines[3], sizeof(lines[3]), "ASPECT: %s", g_stretch ? "STRETCH" : "FIT");
+    snprintf(lines[4], sizeof(lines[4]), "CLOSE MENU");
+    snprintf(lines[5], sizeof(lines[5]), "EXIT PLAYER");
+
+    for (int i = 0; i < MENU_ITEMS; i++) {
+        int row_y = y + 80 + i * 52;
+        if (i == b->menu_cursor) {
+            fill_panel(d, x + 24, row_y - 6, w - 48, 40, b->menu_edit_vol ? 110 : 75);
+        }
+        char row[40];
+        snprintf(row, sizeof(row), "%c %s", i == b->menu_cursor ? '>' : ' ', lines[i]);
+        draw_text(d, x + 36, row_y + 2, row, 28);
+    }
+}
+
+static void handle_single_mode_tap(struct btn_state *b) {
+    if (!b->menu_open) {
+        b->paused = !b->paused;
+        printf("[btn] %s\n", b->paused ? "PAUSED" : "RESUMED");
+        fflush(stdout);
+        return;
+    }
+    switch (b->menu_cursor) {
+    case 0:
+        g_cfg.updown_mode = !g_cfg.updown_mode;
+        save_config();
+        printf("[menu] updown_mode=%s\n", g_cfg.updown_mode ? "volume" : "seek");
+        break;
+    case 1:
+        b->menu_edit_vol = !b->menu_edit_vol;
+        if (!b->menu_edit_vol) save_config();
+        break;
+    case 2:
+        g_cfg.seek_step = next_seek_step(g_cfg.seek_step);
+        save_config();
+        printf("[menu] seek_step=%ds\n", g_cfg.seek_step);
+        break;
+    case 3:
+        g_stretch = !g_stretch;
+        g_cfg.stretch = g_stretch;
+        save_config();
+        printf("[menu] aspect=%s\n", g_stretch ? "stretch" : "fit");
+        break;
+    case 4:
+        b->menu_open = 0;
+        b->menu_edit_vol = 0;
+        break;
+    case 5:
+        b->menu_open = 0;
+        g_quit = 1;
+        break;
+    }
+    b->ui_dirty = 1;
+    fflush(stdout);
+}
 
 static void poll_buttons(struct btn_state *b) {
     if (b->fd < 0) return;
+    int64_t now = now_us();
     struct input_event_64 ev;
     while (read(b->fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
         if (ev.type != EV_KEY) continue;
+        now = now_us();
         if (ev.code == KEY_MODE_CODE) {
             if (ev.value == 1) {
-                b->mode_down_us = now_us();
+                b->mode_down_us = now;
             } else if (ev.value == 0 && b->mode_down_us > 0) {
-                int64_t held = now_us() - b->mode_down_us;
+                int64_t held = now - b->mode_down_us;
                 b->mode_down_us = 0;
                 if (held >= 1200000LL) {
+                    b->mode_taps = 0;
                     g_quit = 1;
                 } else {
-                    b->paused = !b->paused;
-                    printf("[btn] %s\n", b->paused ? "PAUSED" : "RESUMED");
-                    fflush(stdout);
+                    b->mode_taps++;
+                    b->mode_tap_deadline = now + 380000LL;
+                    if (b->mode_taps >= 3) {
+                        b->mode_taps = 0;
+                        b->mode_tap_deadline = 0;
+                        b->menu_open = !b->menu_open;
+                        b->menu_edit_vol = 0;
+                        b->ui_dirty = 1;
+                        printf("[menu] %s\n", b->menu_open ? "OPEN" : "CLOSE");
+                        fflush(stdout);
+                    }
                 }
             }
-        } else if (ev.code == KEY_UP_CODE && ev.value == 1) {
-            b->seek_delta += 10;
-            printf("[btn] seek +10s\n");
-            fflush(stdout);
-        } else if (ev.code == KEY_DOWN_CODE && ev.value == 1) {
-            b->seek_delta -= 10;
-            printf("[btn] seek -10s\n");
-            fflush(stdout);
+        } else if ((ev.code == KEY_UP_CODE || ev.code == KEY_DOWN_CODE) && ev.value == 1) {
+            int up = (ev.code == KEY_UP_CODE);
+            if (b->menu_open) {
+                if (b->menu_edit_vol) {
+                    g_cfg.volume += up ? 5 : -5;
+                    if (g_cfg.volume < 0) g_cfg.volume = 0;
+                    if (g_cfg.volume > 100) g_cfg.volume = 100;
+                    b->vol_changed = 1;
+                    b->ui_dirty = 1;
+                } else {
+                    b->menu_cursor = (b->menu_cursor + (up ? MENU_ITEMS - 1 : 1)) % MENU_ITEMS;
+                    b->ui_dirty = 1;
+                }
+            } else if (g_cfg.updown_mode == 1) {
+                g_cfg.volume += up ? 5 : -5;
+                if (g_cfg.volume < 0) g_cfg.volume = 0;
+                if (g_cfg.volume > 100) g_cfg.volume = 100;
+                b->vol_changed = 1;
+                b->hud_until = now + 2500000LL;
+                save_config();
+                printf("[btn] volume %d%%\n", g_cfg.volume);
+                fflush(stdout);
+            } else {
+                int step = g_cfg.seek_step;
+                b->seek_delta += up ? step : -step;
+                printf("[btn] seek %+ds\n", up ? step : -step);
+                fflush(stdout);
+            }
         } else if (ev.code == KEY_ALT_CODE && ev.value == 1) {
             printf("[btn] quit\n");
             fflush(stdout);
             g_quit = 1;
         }
     }
-    if (b->mode_down_us > 0 && (now_us() - b->mode_down_us) >= 1200000LL) {
+    if (b->mode_taps > 0 && now >= b->mode_tap_deadline) {
+        int taps = b->mode_taps;
+        b->mode_taps = 0;
+        b->mode_tap_deadline = 0;
+        if (taps == 1) handle_single_mode_tap(b);
+    }
+    if (b->mode_down_us > 0 && (now - b->mode_down_us) >= 1200000LL) {
         printf("[btn] long-press quit\n");
         fflush(stdout);
         g_quit = 1;
@@ -631,7 +843,7 @@ static void compute_fit_rect(int src_w, int src_h, int dst_w, int dst_h, int str
 }
 
 static int prepare_video(struct video *v, struct display *d, const char *title,
-                         int64_t position, int64_t duration) {
+                         int64_t position, int64_t duration, const struct btn_state *b) {
     AVFrame *f = v->frame;
     int64_t began = now_us();
     if (d->planar) {
@@ -681,6 +893,8 @@ static int prepare_video(struct video *v, struct display *d, const char *title,
             if (rows != fit_h) return -1;
         }
         if (title) draw_progress(d, title, position, duration);
+        if (b && b->menu_open) draw_menu(d, b);
+        else if (b && b->hud_until > now_us()) draw_volume_hud(d);
         flush_display_frame(d);
         v->prepare_us += now_us() - began;
         return 0;
@@ -707,6 +921,8 @@ static int prepare_video(struct video *v, struct display *d, const char *title,
         if (rows != fit_h) return -1;
     }
     if (title) draw_progress(d, title, position, duration);
+    if (b && b->menu_open) draw_menu(d, b);
+    else if (b && b->hud_until > now_us()) draw_volume_hud(d);
     flush_display_frame(d);
     v->prepare_us += now_us() - began;
     return 0;
@@ -727,12 +943,20 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
     while (!g_quit) {
         poll_buttons(p->buttons);
         int64_t now = now_us();
+        if (p->buttons->vol_changed) {
+            p->buttons->vol_changed = 0;
+            (void)xreal_audio_set_volume(&p->audio, p->clock_us, !p->paused_at_us, g_cfg.volume);
+        }
         if (p->buttons->paused) {
-            if (!p->paused_at_us) {
-                p->paused_at_us = now;
-                if (xreal_audio_update(&p->audio, p->clock_us, 0, -1) != 0) return -1;
+            if (!p->paused_at_us || p->buttons->ui_dirty) {
+                if (!p->paused_at_us) {
+                    p->paused_at_us = now;
+                    if (xreal_audio_update(&p->audio, p->clock_us, 0, -1) != 0) return -1;
+                }
+                p->buttons->ui_dirty = 0;
                 if (p->have_frame) {
-                    draw_progress(p->display, p->title, now - p->clock_us, p->duration);
+                    draw_progress(p->display, p->title, p->paused_at_us - p->clock_us, p->duration);
+                    if (p->buttons->menu_open) draw_menu(p->display, p->buttons);
                     flush_display_frame(p->display);
                     if (show_frame(p->display) != 0) return -1;
                 }
@@ -741,7 +965,8 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
             p->clock_us += now - p->paused_at_us;
             p->paused_at_us = 0;
             p->progress_until = now + 3 * (int64_t)AV_TIME_BASE;
-            if (xreal_audio_update(&p->audio, p->clock_us, 1, -1) != 0) return -1;
+            if (xreal_audio_set_volume(&p->audio, p->clock_us, 1, g_cfg.volume) != 0) return -1;
+    if (xreal_audio_update(&p->audio, p->clock_us, 1, -1) != 0) return -1;
         }
         if (g_quit || (p->end_us && now >= p->end_us) || p->buttons->seek_delta) return 0;
         if (!p->paused_at_us) {
@@ -763,6 +988,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     p->clock_us = start;
     p->duration = duration;
     p->progress_until = 0;
+    if (xreal_audio_set_volume(&p->audio, p->clock_us, 1, g_cfg.volume) != 0) return -1;
     if (xreal_audio_update(&p->audio, p->clock_us, 1, -1) != 0) return -1;
     p->end_us = max_secs > 0 ? start + max_secs * (int64_t)AV_TIME_BASE : 0;
 
@@ -830,7 +1056,8 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             p->clock_us = anchor - pts;
             p->progress_until = 0;
             if (max_secs > 0) p->end_us = anchor + max_secs * (int64_t)AV_TIME_BASE;
-            if (xreal_audio_update(&p->audio, p->clock_us, 1, -1) != 0) return -1;
+            if (xreal_audio_set_volume(&p->audio, p->clock_us, 1, g_cfg.volume) != 0) return -1;
+    if (xreal_audio_update(&p->audio, p->clock_us, 1, -1) != 0) return -1;
         } else {
             int64_t now = now_us();
             if (now - p->clock_us - pts > 2 * interval &&
@@ -851,7 +1078,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             /* Scale and compose into the spare buffer first: at the frame deadline
              * only the submit remains, so a slow scale cannot push the flip late. */
             const char *title = now < p->progress_until ? p->title : NULL;
-            if (prepare_video(v, d, title, pts, duration) != 0) return -1;
+            if (prepare_video(v, d, title, pts, duration, p->buttons) != 0) return -1;
             result = wait_for_position(p, pts - g_lead_us);
             if (result < 0) return -1;
             if (result == 0) {
@@ -861,7 +1088,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         }
         last_pts = pts;
         if (!p->have_frame) {
-            if (prepare_video(v, d, NULL, pts, duration) != 0) return -1;
+            if (prepare_video(v, d, NULL, pts, duration, p->buttons) != 0) return -1;
         }
         int64_t submit_begin = now_us();
         if (show_frame(d) != 0) return -1;
@@ -910,6 +1137,10 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
 }
 
 int main(int argc, char **argv) {
+    load_config();
+    g_stretch = g_cfg.stretch;
+    g_rgb565 = g_cfg.rgb565;
+
     int native_yuv = 0, hardware_decode = 0, reorder_depth = 1;
     while (argc > 1) {
         if (strcmp(argv[1], "--yuv") == 0) native_yuv = 1;
@@ -919,6 +1150,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[1], "--stretch") == 0) g_stretch = 1;
         else if (strcmp(argv[1], "--nocache") == 0) g_nocache = 1;
         else if (strcmp(argv[1], "--rgb565") == 0) g_rgb565 = 1;
+        else if (strcmp(argv[1], "--argb") == 0) g_rgb565 = 0;
         else if (strcmp(argv[1], "--guard") == 0 && argc > 2) {
             g_guard_us = strtol(argv[2], NULL, 10) * 1000;
             argc--;
@@ -929,7 +1161,7 @@ int main(int argc, char **argv) {
         argv++;
     }
     if (argc < 2) {
-        puts("Usage: xreal_miniplay --demo [seconds] | xreal_miniplay [--hwdecode] [--yuv] <media> [seconds]");
+        puts("Usage: xreal_miniplay --demo [seconds] | xreal_miniplay [--hwdecode] [--argb] [--stretch] <media> [seconds]");
         return 1;
     }
 
@@ -941,6 +1173,7 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
     int demo = strcmp(argv[1], "--demo") == 0;
+    if (demo) g_rgb565 = 0;
     int max_secs = argc >= 3 ? (int)strtol(argv[2], NULL, 10) : 0;
     g_lead_us = argc >= 4 ? strtol(argv[3], NULL, 10) * 1000 : 0;
     struct video video = {0};

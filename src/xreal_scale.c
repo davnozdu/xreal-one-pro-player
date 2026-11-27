@@ -22,6 +22,9 @@ struct scale_job {
     uint8_t *pixels;
     int dst_stride;
     int width, height;
+    int dst_x, dst_y;
+    int fb_w, fb_h;
+    int clipped;
     int rgb565;
     struct yuv_matrix matrix;
 };
@@ -113,6 +116,11 @@ static inline void blend_rows_rgb565_neon(uint8_t *dst, const uint8_t *a, const 
         vst1q_u16((uint16_t *)(dst + i),
                   vaddq_u16(vandq_u16(a0, b0), vshrq_n_u16(vandq_u16(veorq_u16(a0, b0), mask), 1)));
     }
+    for (; i + 2 <= bytes; i += 2) {
+        uint16_t a0 = *(const uint16_t *)(a + i);
+        uint16_t b0 = *(const uint16_t *)(b + i);
+        *(uint16_t *)(dst + i) = (uint16_t)((a0 & b0) + (((a0 ^ b0) & 0xF7DEu) >> 1));
+    }
 }
 
 static void render_band_rgb565(const struct xreal_scale *s, int row_begin, int row_end) {
@@ -176,9 +184,100 @@ static void render_band_rgb565(const struct xreal_scale *s, int row_begin, int r
     }
 }
 
+static void render_band_rgb565_clipped(const struct xreal_scale *s, int row_begin, int row_end) {
+    static const uint8_t dither_even[8] = {0, 4, 0, 4, 0, 4, 0, 4};
+    static const uint8_t dither_odd[8]  = {6, 2, 6, 2, 6, 2, 6, 2};
+    const uint8x8_t d_even = vld1_u8(dither_even);
+    const uint8x8_t d_odd  = vld1_u8(dither_odd);
+    const struct scale_job *j = &s->job;
+    const AVFrame *f = j->frame;
+    const int width = j->width;
+    const int height = j->height;
+    const int dst_x = j->dst_x;
+    const int dst_y = j->dst_y;
+    const int fb_w = j->fb_w;
+    const int groups = width / 16;
+    const struct yuv_matrix m = j->matrix;
+    const size_t dst_stride = (size_t)j->dst_stride;
+
+    int vis_x0 = dst_x < 0 ? 0 : dst_x;
+    int vis_x1 = dst_x + width > fb_w ? fb_w : dst_x + width;
+    if (vis_x0 >= vis_x1) return;
+    const size_t vis_bytes = (size_t)(vis_x1 - vis_x0) * 2;
+
+    int g_first = (vis_x0 - dst_x) / 16;
+    int g_last  = (vis_x1 - dst_x + 15) / 16;
+    if (g_first < 0) g_first = 0;
+    if (g_last > groups) g_last = groups;
+
+    int previous = -1;
+    uint8_t *prev_out = NULL;
+    uint8_t *pending_blend = NULL;
+
+    for (int row = row_begin; row < row_end; row++) {
+        int fb_row = dst_y + row;
+        int y = row * f->height / height;
+        uint8_t *out_vis = j->pixels + (size_t)fb_row * dst_stride + (size_t)vis_x0 * 2;
+        if (y == previous && prev_out) {
+            if (!pending_blend && row + 1 < row_end) {
+                pending_blend = out_vis;
+            } else {
+                memcpy(out_vis, prev_out, vis_bytes);
+            }
+            continue;
+        }
+        const uint8_t *luma = f->data[0] + y * f->linesize[0];
+        const uint8_t *cb = f->data[1] + (y >> 1) * f->linesize[1];
+        const uint8_t *cr = f->data[2] + (y >> 1) * f->linesize[2];
+        uint8x8_t dith = (fb_row & 1) ? d_odd : d_even;
+        uint16_t *fb_line = (uint16_t *)(j->pixels + (size_t)fb_row * dst_stride);
+
+        for (int g = g_first; g < g_last; g++) {
+            int gx0 = dst_x + g * 16;
+            struct pixel_group map = s->groups[g];
+            uint8x16_t lsrc = vld1q_u8(luma + map.luma_base);
+            uint8x16_t usrc = vld1q_u8(cb + map.chroma_base);
+            uint8x16_t vsrc = vld1q_u8(cr + map.chroma_base);
+            uint8x16_t yy = vrhaddq_u8(vqtbl1q_u8(lsrc, map.luma_idx0),
+                                       vqtbl1q_u8(lsrc, map.luma_idx1));
+            uint8x16_t uu = vrhaddq_u8(vqtbl1q_u8(usrc, map.chroma_idx0),
+                                       vqtbl1q_u8(usrc, map.chroma_idx1));
+            uint8x16_t vv = vrhaddq_u8(vqtbl1q_u8(vsrc, map.chroma_idx0),
+                                       vqtbl1q_u8(vsrc, map.chroma_idx1));
+            uint16x8_t p0 = to_rgb565(vget_low_u8(yy),  vget_low_u8(uu),  vget_low_u8(vv),  m, dith);
+            uint16x8_t p1 = to_rgb565(vget_high_u8(yy), vget_high_u8(uu), vget_high_u8(vv), m, dith);
+            if (gx0 >= 0 && gx0 + 16 <= fb_w) {
+                vst1q_u16(fb_line + gx0,     p0);
+                vst1q_u16(fb_line + gx0 + 8, p1);
+            } else {
+                uint16_t tmp[16];
+                vst1q_u16(tmp,     p0);
+                vst1q_u16(tmp + 8, p1);
+                int c0 = gx0 < 0 ? -gx0 : 0;
+                int c1 = gx0 + 16 > fb_w ? fb_w - gx0 : 16;
+                if (c0 < c1) {
+                    memcpy(fb_line + gx0 + c0, tmp + c0, (size_t)(c1 - c0) * 2);
+                }
+            }
+        }
+        if (pending_blend && prev_out) {
+            blend_rows_rgb565_neon(pending_blend, prev_out, out_vis, vis_bytes);
+            pending_blend = NULL;
+        }
+        previous = y;
+        prev_out = out_vis;
+    }
+    if (pending_blend && prev_out) {
+        memcpy(pending_blend, prev_out, vis_bytes);
+    }
+}
+
 static void render_band(const struct xreal_scale *s, int row_begin, int row_end) {
     if (s->job.rgb565) {
-        render_band_rgb565(s, row_begin, row_end);
+        if (s->job.clipped)
+            render_band_rgb565_clipped(s, row_begin, row_end);
+        else
+            render_band_rgb565(s, row_begin, row_end);
         return;
     }
     const struct scale_job *j = &s->job;
@@ -284,12 +383,18 @@ static void *worker_main(void *opaque) {
             return NULL;
         }
         seen = s->generation;
-        int h = s->job.height;
+        int r0 = s->job.clipped ? (s->job.dst_y < 0 ? -s->job.dst_y : 0) : 0;
+        int r1 = s->job.clipped ? (s->job.dst_y + s->job.height > s->job.fb_h
+                                   ? s->job.fb_h - s->job.dst_y : s->job.height)
+                                : s->job.height;
+        int span = r1 - r0;
         pthread_mutex_unlock(&s->lock);
 
-        int begin = id * h / SCALE_THREADS;
-        int end = (id + 1) * h / SCALE_THREADS;
-        render_band(s, begin, end);
+        if (span > 0) {
+            int begin = r0 + id * span / SCALE_THREADS;
+            int end = r0 + (id + 1) * span / SCALE_THREADS;
+            render_band(s, begin, end);
+        }
 
         pthread_mutex_lock(&s->lock);
         if (--s->pending == 0) {
@@ -433,8 +538,9 @@ int xreal_scale_plane(struct xreal_scale **scaler, const uint8_t *source, int st
     return 1;
 }
 
-static int run_scale_job(struct xreal_scale **scaler, const AVFrame *f, uint8_t *pixels,
-                         int dst_stride, int width, int height, int rgb565) {
+static int run_scale_job_ex(struct xreal_scale **scaler, const AVFrame *f, uint8_t *pixels,
+                            int dst_stride, int width, int height, int rgb565,
+                            int clipped, int dst_x, int dst_y, int fb_w, int fb_h) {
     if ((f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P) ||
         f->width < 32 || f->width > 1920 || f->width > width || f->height > height || width % 16) {
         return 0;
@@ -457,14 +563,21 @@ static int run_scale_job(struct xreal_scale **scaler, const AVFrame *f, uint8_t 
     else m = hd_matrix ? (struct yuv_matrix){16, 37, 57, -7, -17, 68}
                        : (struct yuv_matrix){16, 37, 51, -13, -26, 65};
 
+    int r0 = clipped ? (dst_y < 0 ? -dst_y : 0) : 0;
+    int r1 = clipped ? (dst_y + height > fb_h ? fb_h - dst_y : height) : height;
+    int span = r1 - r0;
+    if (span <= 0) return 1;
+
     struct xreal_scale *s = *scaler;
     s->job = (struct scale_job){
         .frame = f, .pixels = pixels, .dst_stride = dst_stride,
-        .width = width, .height = height, .rgb565 = rgb565, .matrix = m,
+        .width = width, .height = height,
+        .dst_x = dst_x, .dst_y = dst_y, .fb_w = fb_w, .fb_h = fb_h,
+        .clipped = clipped, .rgb565 = rgb565, .matrix = m,
     };
 
     if (!s->pool_ready) {
-        render_band(s, 0, height);
+        render_band(s, r0, r1);
         return 1;
     }
 
@@ -474,7 +587,7 @@ static int run_scale_job(struct xreal_scale **scaler, const AVFrame *f, uint8_t 
     pthread_cond_broadcast(&s->start_cond);
     pthread_mutex_unlock(&s->lock);
 
-    render_band(s, 0, height / SCALE_THREADS);
+    render_band(s, r0, r0 + span / SCALE_THREADS);
 
     pthread_mutex_lock(&s->lock);
     while (s->pending > 0) {
@@ -486,10 +599,16 @@ static int run_scale_job(struct xreal_scale **scaler, const AVFrame *f, uint8_t 
 
 int xreal_scale_yuv420(struct xreal_scale **scaler, const AVFrame *f, uint8_t *pixels,
                        int dst_stride, int width, int height) {
-    return run_scale_job(scaler, f, pixels, dst_stride, width, height, 0);
+    return run_scale_job_ex(scaler, f, pixels, dst_stride, width, height, 0, 0, 0, 0, 0, 0);
 }
 
 int xreal_scale_yuv420_rgb565(struct xreal_scale **scaler, const AVFrame *f, uint16_t *pixels,
                               int dst_stride_bytes, int width, int height) {
-    return run_scale_job(scaler, f, (uint8_t *)pixels, dst_stride_bytes, width, height, 1);
+    return run_scale_job_ex(scaler, f, (uint8_t *)pixels, dst_stride_bytes, width, height, 1, 0, 0, 0, 0, 0);
+}
+
+int xreal_scale_yuv420_rgb565_clipped(struct xreal_scale **scaler, const AVFrame *f,
+                                      uint16_t *fb, int fb_w, int fb_h,
+                                      int dst_x, int dst_y, int dst_w, int dst_h) {
+    return run_scale_job_ex(scaler, f, (uint8_t *)fb, fb_w * 2, dst_w, dst_h, 1, 1, dst_x, dst_y, fb_w, fb_h);
 }

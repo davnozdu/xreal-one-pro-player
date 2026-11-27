@@ -124,6 +124,7 @@ def main():
             str(crt), str(ROOT / 'src/xreal_miniplay.c'), str(ROOT / 'src/xreal_audio.c'),
             str(ROOT / 'src/xreal_scale.c'),
             str(ROOT / 'src/xreal_vdec.c'),
+            str(ROOT / 'src/xreal_imu.c'),
             '-L', str(stubs),
             *[f'-l:{soname}' for soname, _, _ in STUBS],
             '-o', str(args.output),

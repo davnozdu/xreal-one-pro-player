@@ -33,6 +33,7 @@
 #include <dlfcn.h>
 
 #include "xreal_audio.h"
+#include "xreal_imu.h"
 #include "xreal_scale.h"
 #include "xreal_vdec.h"
 #include "font8x8_basic.h"
@@ -142,11 +143,33 @@ struct player_config {
     int updown_mode; /* 0 = seek, 1 = volume */
     int stretch;     /* 0 = fit aspect, 1 = stretch */
     int rgb565;      /* 1 = 4-buffer RGB565 (default), 0 = ARGB8888 */
+    int dof_mode;    /* 0 = OFF, 1 = FOLLOW (Smooth), 2 = ANCHOR */
+    int screen_pct;  /* 75, 85, 95, 100 (used when dof_mode != OFF) */
 };
 
 static struct player_config g_cfg = {
     .volume = 80, .seek_step = 10, .updown_mode = 0, .stretch = 0, .rgb565 = 1,
+    .dof_mode = XREAL_DOF_FOLLOW, .screen_pct = 85,
 };
+
+static struct xreal_imu *g_imu = NULL;
+
+static const char *dof_mode_name(int mode) {
+    if (mode == XREAL_DOF_FOLLOW) return "FOLLOW";
+    if (mode == XREAL_DOF_ANCHOR) return "ANCHOR";
+    return "OFF";
+}
+
+static int step_screen_pct(int cur, int dir) {
+    static const int sizes[] = {75, 85, 95, 100};
+    int n = (int)(sizeof(sizes) / sizeof(sizes[0]));
+    int idx = 1;
+    for (int i = 0; i < n; i++) {
+        if (sizes[i] == cur) { idx = i; break; }
+    }
+    idx = (idx + (dir > 0 ? 1 : n - 1)) % n;
+    return sizes[idx];
+}
 
 static int starts_with(const char *s, const char *prefix) {
     while (*prefix) {
@@ -182,22 +205,35 @@ static void load_config(void) {
             g_cfg.stretch = (int)strtol(line + 8, NULL, 10) ? 1 : 0;
         } else if (starts_with(line, "rgb565=")) {
             g_cfg.rgb565 = (int)strtol(line + 7, NULL, 10) ? 1 : 0;
+        } else if (starts_with(line, "dof_mode=")) {
+            const char *v = line + 9;
+            if (starts_with(v, "anchor") || v[0] == '2') g_cfg.dof_mode = XREAL_DOF_ANCHOR;
+            else if (starts_with(v, "follow") || v[0] == '1') g_cfg.dof_mode = XREAL_DOF_FOLLOW;
+            else g_cfg.dof_mode = XREAL_DOF_OFF;
+        } else if (starts_with(line, "screen_pct=")) {
+            int pct = (int)strtol(line + 11, NULL, 10);
+            if (pct == 75 || pct == 85 || pct == 95 || pct == 100) g_cfg.screen_pct = pct;
         }
     }
 }
 
 static void save_config(void) {
-    char buf[256];
+    char buf[320];
     int len = snprintf(buf, sizeof(buf),
                        "# xreal_miniplay config\n"
                        "volume=%d\n"
                        "seek_step=%d\n"
                        "updown_mode=%s\n"
                        "stretch=%d\n"
-                       "rgb565=%d\n",
+                       "rgb565=%d\n"
+                       "dof_mode=%s\n"
+                       "screen_pct=%d\n",
                        g_cfg.volume, g_cfg.seek_step,
                        g_cfg.updown_mode ? "volume" : "seek",
-                       g_cfg.stretch, g_cfg.rgb565);
+                       g_cfg.stretch, g_cfg.rgb565,
+                       g_cfg.dof_mode == XREAL_DOF_ANCHOR ? "anchor" :
+                       (g_cfg.dof_mode == XREAL_DOF_FOLLOW ? "follow" : "off"),
+                       g_cfg.screen_pct);
     if (len <= 0) return;
     int fd = open(CONFIG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return;
@@ -560,7 +596,7 @@ static void render_argb_demo(uint32_t *px, int w, int stride_px, int h, int fram
     }
 }
 
-enum { MENU_ITEMS = 6 };
+enum { MENU_ITEMS = 8 };
 
 struct btn_state {
     int fd;
@@ -578,6 +614,7 @@ struct btn_state {
     int vol_changed;
     int ui_dirty;
     int64_t hud_until;
+    char hud_text[32];
 };
 
 static int step_seek_value(int cur, int dir) {
@@ -591,11 +628,15 @@ static int step_seek_value(int cur, int dir) {
     return steps[idx];
 }
 
-static void draw_volume_hud(struct display *d) {
-    int w = 520, h = 84;
+static void draw_hud(struct display *d, const struct btn_state *b) {
+    int w = 520, h = b->hud_text[0] ? 64 : 84;
     int x = (d->width - w) / 2, y = 44;
     fill_panel(d, x - 3, y - 3, w + 6, h + 6, 180);
     fill_panel(d, x, y, w, h, 24);
+    if (b->hud_text[0]) {
+        draw_text(d, x + 28, y + 20, b->hud_text, 20);
+        return;
+    }
     char label[32];
     snprintf(label, sizeof(label), "VOLUME: %d%%", g_cfg.volume);
     draw_text(d, x + 28, y + 16, label, 20);
@@ -606,7 +647,7 @@ static void draw_volume_hud(struct display *d) {
 }
 
 static void draw_menu(struct display *d, const struct btn_state *b) {
-    int w = 820, h = 468;
+    int w = 860, h = 576;
     int x = (d->width - w) / 2, y = (d->height - h) / 2;
     fill_panel(d, x - 4, y - 4, w + 8, h + 8, 200);
     fill_panel(d, x, y, w, h, 22);
@@ -614,16 +655,18 @@ static void draw_menu(struct display *d, const struct btn_state *b) {
     fill_panel(d, x + 24, y + 58, w - 48, 3, 120);
 
     char lines[MENU_ITEMS][40];
-    snprintf(lines[0], sizeof(lines[0]), "KEYS: %s", g_cfg.updown_mode ? "VOLUME" : "SEEK");
-    snprintf(lines[1], sizeof(lines[1]), "VOLUME: %3d%%", g_cfg.volume);
-    snprintf(lines[2], sizeof(lines[2]), "SEEK STEP: %ds", g_cfg.seek_step);
-    snprintf(lines[3], sizeof(lines[3]), "ASPECT: %s", g_stretch ? "STRETCH" : "FIT");
-    snprintf(lines[4], sizeof(lines[4]), "CLOSE MENU");
-    snprintf(lines[5], sizeof(lines[5]), "EXIT PLAYER");
+    snprintf(lines[0], sizeof(lines[0]), "3DOF: %s", dof_mode_name(g_cfg.dof_mode));
+    snprintf(lines[1], sizeof(lines[1]), "SCREEN SIZE: %d%%", g_cfg.screen_pct);
+    snprintf(lines[2], sizeof(lines[2]), "RECENTER SCREEN");
+    snprintf(lines[3], sizeof(lines[3]), "KEYS: %s", g_cfg.updown_mode ? "VOLUME" : "SEEK");
+    snprintf(lines[4], sizeof(lines[4]), "VOLUME: %3d%%", g_cfg.volume);
+    snprintf(lines[5], sizeof(lines[5]), "SEEK STEP: %ds", g_cfg.seek_step);
+    snprintf(lines[6], sizeof(lines[6]), "ASPECT: %s", g_stretch ? "STRETCH" : "FIT");
+    snprintf(lines[7], sizeof(lines[7]), "EXIT PLAYER");
 
     int row_y = y + 76;
     for (int i = 0; i < MENU_ITEMS; i++) {
-        int row_h = (i == 1) ? 74 : 46;
+        int row_h = (i == 4) ? 74 : 46;
         int selected = (i == b->menu_cursor);
         int editing = (selected && b->menu_edit_vol);
         if (selected) {
@@ -634,9 +677,9 @@ static void draw_menu(struct display *d, const struct btn_state *b) {
             snprintf(row, sizeof(row), "* %s  <UP/DN>", lines[i]);
         else
             snprintf(row, sizeof(row), "%c %s", selected ? '>' : ' ', lines[i]);
-        draw_text(d, x + 36, row_y + 4, row, 31);
+        draw_text(d, x + 36, row_y + 4, row, 32);
 
-        if (i == 1) {
+        if (i == 4) {
             /* Visual volume slider bar with thumb knob */
             int sx = x + 60, sy = row_y + 42, sw = w - 120, sh = 14;
             fill_panel(d, sx, sy, sw, sh, editing ? 60 : 45);
@@ -658,17 +701,21 @@ static void handle_single_mode_tap(struct btn_state *b) {
         fflush(stdout);
         return;
     }
-    if (b->menu_cursor >= 0 && b->menu_cursor <= 3) {
-        b->menu_edit_vol = !b->menu_edit_vol;
-        if (!b->menu_edit_vol) save_config();
-        printf("[menu] item %d %s\n", b->menu_cursor, b->menu_edit_vol ? "EDIT" : "SAVED");
-    } else if (b->menu_cursor == 4) {
+    if (b->menu_cursor == 2) {
+        xreal_imu_recenter(g_imu);
         b->menu_open = 0;
         b->menu_edit_vol = 0;
-    } else if (b->menu_cursor == 5) {
+        snprintf(b->hud_text, sizeof(b->hud_text), "RECENTERED");
+        b->hud_until = now_us() + 1200000LL;
+        puts("[menu] RECENTERED");
+    } else if (b->menu_cursor == 7) {
         b->menu_open = 0;
         b->menu_edit_vol = 0;
         g_quit = 1;
+    } else {
+        b->menu_edit_vol = !b->menu_edit_vol;
+        if (!b->menu_edit_vol) save_config();
+        printf("[menu] item %d %s\n", b->menu_cursor, b->menu_edit_vol ? "EDIT" : "SAVED");
     }
     b->ui_dirty = 1;
     fflush(stdout);
@@ -709,15 +756,20 @@ static void poll_buttons(struct btn_state *b) {
             if (b->menu_open) {
                 if (b->menu_edit_vol) {
                     if (b->menu_cursor == 0) {
-                        g_cfg.updown_mode = !g_cfg.updown_mode;
+                        g_cfg.dof_mode = (g_cfg.dof_mode + (up ? 1 : 2)) % 3;
+                        xreal_imu_set_mode(g_imu, g_cfg.dof_mode);
                     } else if (b->menu_cursor == 1) {
+                        g_cfg.screen_pct = step_screen_pct(g_cfg.screen_pct, up ? 1 : -1);
+                    } else if (b->menu_cursor == 3) {
+                        g_cfg.updown_mode = !g_cfg.updown_mode;
+                    } else if (b->menu_cursor == 4) {
                         g_cfg.volume += up ? 5 : -5;
                         if (g_cfg.volume < 0) g_cfg.volume = 0;
                         if (g_cfg.volume > 100) g_cfg.volume = 100;
                         b->vol_changed = 1;
-                    } else if (b->menu_cursor == 2) {
+                    } else if (b->menu_cursor == 5) {
                         g_cfg.seek_step = step_seek_value(g_cfg.seek_step, up ? 1 : -1);
-                    } else if (b->menu_cursor == 3) {
+                    } else if (b->menu_cursor == 6) {
                         g_stretch = !g_stretch;
                         g_cfg.stretch = g_stretch;
                     }
@@ -732,6 +784,7 @@ static void poll_buttons(struct btn_state *b) {
                 if (g_cfg.volume < 0) g_cfg.volume = 0;
                 if (g_cfg.volume > 100) g_cfg.volume = 100;
                 b->vol_changed = 1;
+                b->hud_text[0] = '\0';
                 b->hud_until = now + 2500000LL;
                 save_config();
                 printf("[btn] volume %d%%\n", g_cfg.volume);
@@ -771,7 +824,16 @@ static void poll_buttons(struct btn_state *b) {
         int taps = b->mode_taps;
         b->mode_taps = 0;
         b->mode_tap_deadline = 0;
-        if (taps == 1) handle_single_mode_tap(b);
+        if (taps == 1) {
+            handle_single_mode_tap(b);
+        } else if (taps == 2 && !b->menu_open) {
+            xreal_imu_recenter(g_imu);
+            snprintf(b->hud_text, sizeof(b->hud_text), "RECENTERED");
+            b->hud_until = now + 1200000LL;
+            b->ui_dirty = 1;
+            puts("[btn] double-tap recenter");
+            fflush(stdout);
+        }
     }
     if (b->alt_taps > 0 && now >= b->alt_tap_deadline) {
         int taps = b->alt_taps;
@@ -803,6 +865,8 @@ struct video {
     struct xreal_scale *fast_scaler;
     struct xreal_scale *chroma_scaler;
     struct xreal_vdec *hardware_decoder;
+    uint16_t *tmp_rgb565;
+    size_t tmp_rgb565_cap;
     int64_t decode_us, prepare_us, submit_us;
     int decoded, draining;
     int64_t origin_us;
@@ -835,6 +899,7 @@ static void close_video(struct video *v) {
     sws_freeContext(v->scaler);
     xreal_scale_free(v->fast_scaler);
     xreal_scale_free(v->chroma_scaler);
+    free(v->tmp_rgb565);
     av_frame_free(&v->frame);
     av_packet_free(&v->packet);
     avcodec_free_context(&v->codec);
@@ -909,38 +974,94 @@ static int prepare_video(struct video *v, struct display *d, const char *title,
         return 0;
     }
     d->current = (d->current + 1) % d->num_buffers;
+    int dof_active = (g_imu && g_cfg.dof_mode != XREAL_DOF_OFF);
+    int virt_w = d->width, virt_h = d->height;
+    int ox = 0, oy = 0;
+    if (dof_active) {
+        int pct = g_cfg.screen_pct;
+        if (pct < 75 || pct > 100) pct = 85;
+        virt_w = ((d->width * pct / 100) + 8) & ~15;
+        virt_h = ((d->height * pct / 100) + 1) & ~1;
+        if (virt_w > d->width) virt_w = d->width;
+        if (virt_h > d->height) virt_h = d->height;
+        xreal_imu_get_offset(g_imu, &ox, &oy);
+    }
     int fit_x, fit_y, fit_w, fit_h;
-    compute_fit_rect(f->width, f->height, d->width, d->height, g_stretch,
+    compute_fit_rect(f->width, f->height, virt_w, virt_h, g_stretch,
                      &fit_x, &fit_y, &fit_w, &fit_h);
+    fit_x += (d->width - virt_w) / 2 + ox;
+    fit_y += (d->height - virt_h) / 2 + oy;
+
     if (d->rgb565) {
         uint16_t *fb16 = (uint16_t *)display_pixels(d);
-        if (fit_y > 0) {
-            memset(fb16, 0, (size_t)fit_y * (size_t)d->width * 2);
-            memset(fb16 + (size_t)(fit_y + fit_h) * (size_t)d->width, 0,
-                   (size_t)(d->height - fit_y - fit_h) * (size_t)d->width * 2);
-        }
-        if (fit_x > 0) {
-            int rx = fit_x + fit_w, rw = d->width - rx;
-            for (int r = fit_y; r < fit_y + fit_h; r++) {
-                memset(fb16 + (size_t)r * (size_t)d->width, 0, (size_t)fit_x * 2);
-                memset(fb16 + (size_t)r * (size_t)d->width + rx, 0, (size_t)rw * 2);
+        int vx0 = fit_x < 0 ? 0 : (fit_x > d->width ? d->width : fit_x);
+        int vx1 = fit_x + fit_w < 0 ? 0 : (fit_x + fit_w > d->width ? d->width : fit_x + fit_w);
+        int vy0 = fit_y < 0 ? 0 : (fit_y > d->height ? d->height : fit_y);
+        int vy1 = fit_y + fit_h < 0 ? 0 : (fit_y + fit_h > d->height ? d->height : fit_y + fit_h);
+
+        if (vx0 >= vx1 || vy0 >= vy1) {
+            memset(fb16, 0, (size_t)d->width * (size_t)d->height * 2);
+        } else {
+            if (vy0 > 0)
+                memset(fb16, 0, (size_t)vy0 * (size_t)d->width * 2);
+            if (vy1 < d->height)
+                memset(fb16 + (size_t)vy1 * (size_t)d->width, 0,
+                       (size_t)(d->height - vy1) * (size_t)d->width * 2);
+            if (vx0 > 0 || vx1 < d->width) {
+                int rw = d->width - vx1;
+                for (int r = vy0; r < vy1; r++) {
+                    uint16_t *line = fb16 + (size_t)r * (size_t)d->width;
+                    if (vx0 > 0) memset(line, 0, (size_t)vx0 * 2);
+                    if (rw > 0) memset(line + vx1, 0, (size_t)rw * 2);
+                }
             }
-        }
-        uint16_t *sub16 = fb16 + (size_t)fit_y * (size_t)d->width + (size_t)fit_x;
-        if (!xreal_scale_yuv420_rgb565(&v->fast_scaler, f, sub16, d->width * 2, fit_w, fit_h)) {
-            v->scaler = sws_getCachedContext(v->scaler, f->width, f->height, f->format,
-                                            fit_w, fit_h, AV_PIX_FMT_RGB565LE,
-                                            SWS_FAST_BILINEAR, NULL, NULL, NULL);
-            if (!v->scaler) return -1;
-            uint8_t *pixels[] = {(uint8_t *)sub16, NULL, NULL, NULL};
-            int strides[] = {d->width * 2, 0, 0, 0};
-            int rows = sws_scale(v->scaler, (const uint8_t *const *)f->data, f->linesize,
-                                 0, f->height, pixels, strides);
-            if (rows != fit_h) return -1;
+
+            int scaled = 0;
+            if (fit_x >= 0 && fit_y >= 0 && fit_x + fit_w <= d->width && fit_y + fit_h <= d->height) {
+                uint16_t *sub16 = fb16 + (size_t)fit_y * (size_t)d->width + (size_t)fit_x;
+                scaled = xreal_scale_yuv420_rgb565(&v->fast_scaler, f, sub16, d->width * 2, fit_w, fit_h);
+            } else {
+                scaled = xreal_scale_yuv420_rgb565_clipped(&v->fast_scaler, f, fb16, d->width, d->height,
+                                                           fit_x, fit_y, fit_w, fit_h);
+            }
+            if (!scaled) {
+                v->scaler = sws_getCachedContext(v->scaler, f->width, f->height, f->format,
+                                                fit_w, fit_h, AV_PIX_FMT_RGB565LE,
+                                                SWS_FAST_BILINEAR, NULL, NULL, NULL);
+                if (!v->scaler) return -1;
+                if (fit_x >= 0 && fit_y >= 0 && fit_x + fit_w <= d->width && fit_y + fit_h <= d->height) {
+                    uint16_t *sub16 = fb16 + (size_t)fit_y * (size_t)d->width + (size_t)fit_x;
+                    uint8_t *pixels[] = {(uint8_t *)sub16, NULL, NULL, NULL};
+                    int strides[] = {d->width * 2, 0, 0, 0};
+                    if (sws_scale(v->scaler, (const uint8_t *const *)f->data, f->linesize,
+                                  0, f->height, pixels, strides) != fit_h) return -1;
+                } else {
+                    size_t need = (size_t)fit_w * (size_t)fit_h * 2;
+                    if (need > v->tmp_rgb565_cap) {
+                        uint16_t *nb = malloc(need);
+                        if (!nb) return -1;
+                        free(v->tmp_rgb565);
+                        v->tmp_rgb565 = nb;
+                        v->tmp_rgb565_cap = need;
+                    }
+                    uint8_t *pixels[] = {(uint8_t *)v->tmp_rgb565, NULL, NULL, NULL};
+                    int strides[] = {fit_w * 2, 0, 0, 0};
+                    if (sws_scale(v->scaler, (const uint8_t *const *)f->data, f->linesize,
+                                  0, f->height, pixels, strides) != fit_h) return -1;
+                    int src_x0 = vx0 - fit_x;
+                    size_t copy_bytes = (size_t)(vx1 - vx0) * 2;
+                    for (int r = vy0; r < vy1; r++) {
+                        int sr = r - fit_y;
+                        memcpy(fb16 + (size_t)r * (size_t)d->width + vx0,
+                               v->tmp_rgb565 + (size_t)sr * (size_t)fit_w + src_x0,
+                               copy_bytes);
+                    }
+                }
+            }
         }
         if (title) draw_progress(d, title, position, duration);
         if (b && b->menu_open) draw_menu(d, b);
-        else if (b && b->hud_until > now_us()) draw_volume_hud(d);
+        else if (b && b->hud_until > now_us()) draw_hud(d, b);
         flush_display_frame(d);
         v->prepare_us += now_us() - began;
         return 0;
@@ -968,7 +1089,7 @@ static int prepare_video(struct video *v, struct display *d, const char *title,
     }
     if (title) draw_progress(d, title, position, duration);
     if (b && b->menu_open) draw_menu(d, b);
-    else if (b && b->hud_until > now_us()) draw_volume_hud(d);
+    else if (b && b->hud_until > now_us()) draw_hud(d, b);
     flush_display_frame(d);
     v->prepare_us += now_us() - began;
     return 0;
@@ -1187,7 +1308,7 @@ int main(int argc, char **argv) {
     g_stretch = g_cfg.stretch;
     g_rgb565 = g_cfg.rgb565;
 
-    int native_yuv = 0, hardware_decode = 0, reorder_depth = 1;
+    int native_yuv = 0, hardware_decode = 0, reorder_depth = 1, pause_pilot = 0;
     while (argc > 1) {
         if (strcmp(argv[1], "--yuv") == 0) native_yuv = 1;
         else if (strcmp(argv[1], "--hwdecode") == 0) hardware_decode = 1;
@@ -1197,6 +1318,14 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[1], "--nocache") == 0) g_nocache = 1;
         else if (strcmp(argv[1], "--rgb565") == 0) g_rgb565 = 1;
         else if (strcmp(argv[1], "--argb") == 0) g_rgb565 = 0;
+        else if (strcmp(argv[1], "--pause-pilot") == 0) pause_pilot = 1;
+        else if (strcmp(argv[1], "--dof") == 0 && argc > 2) {
+            if (strcmp(argv[2], "anchor") == 0) g_cfg.dof_mode = XREAL_DOF_ANCHOR;
+            else if (strcmp(argv[2], "follow") == 0) g_cfg.dof_mode = XREAL_DOF_FOLLOW;
+            else g_cfg.dof_mode = XREAL_DOF_OFF;
+            argc--;
+            argv++;
+        }
         else if (strcmp(argv[1], "--guard") == 0 && argc > 2) {
             g_guard_us = strtol(argv[2], NULL, 10) * 1000;
             argc--;
@@ -1233,13 +1362,24 @@ int main(int argc, char **argv) {
     int status = 1;
     char saved_freq[32] = {0};
     int boosted = (set_cpu_max_freq("1584000\n", saved_freq, sizeof(saved_freq)) == 0);
-    pid_t pilot_pid = find_pilot_pid();
-    if (pilot_pid > 0 && kill(pilot_pid, SIGSTOP) == 0) {
-        g_pilot_pid = pilot_pid;
-        printf("Paused Pilot (pid %d) during playback\n", (int)pilot_pid);
-        fflush(stdout);
+    pid_t pilot_pid = -1;
+    if (pause_pilot) {
+        pilot_pid = find_pilot_pid();
+        if (pilot_pid > 0 && kill(pilot_pid, SIGSTOP) == 0) {
+            g_pilot_pid = pilot_pid;
+            printf("Paused Pilot (pid %d) during playback\n", (int)pilot_pid);
+            fflush(stdout);
+        } else {
+            pilot_pid = -1;
+        }
     } else {
-        pilot_pid = -1;
+        g_imu = xreal_imu_start();
+        if (g_imu) {
+            xreal_imu_set_mode(g_imu, g_cfg.dof_mode);
+            printf("3DoF active: mode=%s screen=%d%%\n",
+                   dof_mode_name(g_cfg.dof_mode), g_cfg.screen_pct);
+            fflush(stdout);
+        }
     }
 
     if (!demo && xreal_audio_start(&playback.audio, argv[1]) < 0) {
@@ -1287,6 +1427,15 @@ int main(int argc, char **argv) {
     status = 0;
 
 cleanup:
+    if (g_imu) {
+        uint64_t pkts = 0;
+        float yaw = 0.0f, pitch = 0.0f;
+        xreal_imu_get_stats(g_imu, &pkts, &yaw, &pitch);
+        printf("[imu] stopped: packets=%llu final_yaw=%.1fdeg final_pitch=%.1fdeg\n",
+               (unsigned long long)pkts, yaw, pitch);
+        xreal_imu_stop(g_imu);
+        g_imu = NULL;
+    }
     if (btn.fd >= 0) close(btn.fd);
     close_display(&display);
     xreal_audio_stop(&playback.audio);

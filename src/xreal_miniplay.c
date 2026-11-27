@@ -84,7 +84,7 @@ _Static_assert(offsetof(struct display_frame, pixels) == 0x120, "display buffer 
 _Static_assert(sizeof(struct display_frame) == 0x2a8, "display frame ABI");
 _Static_assert(sizeof(struct display_pool_config) == 40, "display pool ABI");
 
-enum { OSD_MAX_BUFFERS = 3 };
+enum { OSD_MAX_BUFFERS = 4 };
 
 struct display {
     struct display_frame frames[OSD_MAX_BUFFERS];

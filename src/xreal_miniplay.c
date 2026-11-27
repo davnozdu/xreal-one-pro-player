@@ -654,7 +654,7 @@ static void draw_menu(struct display *d, const struct btn_state *b) {
     int x = (d->width - w) / 2, y = (d->height - h) / 2;
     fill_panel(d, x - 4, y - 4, w + 8, h + 8, 200);
     fill_panel(d, x, y, w, h, 22);
-    draw_text(d, x + 36, y + 22, "XREAL MENU (2x ALT=EXIT)", 30);
+    draw_text(d, x + 36, y + 22, "XREAL MENU (3x ALT=EXIT)", 30);
     fill_panel(d, x + 24, y + 58, w - 48, 3, 120);
 
     char lines[MENU_ITEMS][40];
@@ -812,10 +812,10 @@ static void poll_buttons(struct btn_state *b) {
                 } else {
                     b->alt_taps++;
                     b->alt_tap_deadline = now + 380000LL;
-                    if (b->alt_taps >= 2) {
+                    if (b->alt_taps >= 3) {
                         b->alt_taps = 0;
                         b->alt_tap_deadline = 0;
-                        printf("[btn] alt double-click quit\n");
+                        printf("[btn] alt triple-click quit\n");
                         fflush(stdout);
                         g_quit = 1;
                     }

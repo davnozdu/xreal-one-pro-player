@@ -159,16 +159,19 @@ static void process_one_bsp(const uint8_t *p) {
         g_still_streak = 0;
     }
 
-    double cx = rx - g_bias[0];
     double cy = ry - g_bias[1];
+    double cz = rz - g_bias[2];
 
     /* Micro-jitter deadzone */
-    if (dabs(cx) < 0.18) cx = 0.0;
     if (dabs(cy) < 0.18) cy = 0.0;
+    if (dabs(cz) < 0.18) cz = 0.0;
 
+    /* Measured gravity acc=(+0.52, 0.00, +0.81)g -> FLU frame (+X fwd, +Y left, +Z up):
+     *   +cz = yaw left  (CCW from above)
+     *   +cy = pitch down */
     if (dt > 0.0) {
-        g_head_pitch += cx * dt;
-        g_head_yaw   += cy * dt;
+        g_head_pitch += cy * dt;
+        g_head_yaw   += cz * dt;
     }
 }
 
@@ -389,8 +392,10 @@ void xreal_imu_get_offset(struct xreal_imu *imu, int *out_dx, int *out_dy) {
         dpitch = dclamp(dpitch, -ANCHOR_MAX_DEG, ANCHOR_MAX_DEG);
     }
 
-    double target_dx = -dyaw * (double)PX_PER_DEG;
-    double target_dy =  dpitch * (double)PX_PER_DEG;
+    /* FLU frame: turning head left (+dyaw) shifts anchored image right (+dx);
+     * nodding head down (+dpitch) shifts anchored image up (-dy). */
+    double target_dx =  dyaw * (double)PX_PER_DEG;
+    double target_dy = -dpitch * (double)PX_PER_DEG;
 
     double s_alpha = dt / (0.018 + dt);
     imu->smooth_dx += (target_dx - imu->smooth_dx) * s_alpha;

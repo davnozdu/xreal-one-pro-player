@@ -1378,16 +1378,8 @@ int main(int argc, char **argv) {
         puts("Cannot initialize the XREAL audio stream");
         goto cleanup;
     }
-    if (!demo && open_video(&video, argv[1], hardware_decode, reorder_depth) != 0) {
-        printf("Cannot decode video from %s\n", argv[1]);
-        goto cleanup;
-    }
-    int req_w = (!demo && video.stream) ? video.stream->codecpar->width : OLED_WIDTH;
-    int req_h = (!demo && video.stream) ? video.stream->codecpar->height : OLED_HEIGHT;
-    if (open_display(&display, native_yuv && !demo, req_w, req_h) != 0) goto cleanup;
-
-    /* Start IMU Binder client AFTER xreal_audio_start() fork() so the child
-     * audio process never inherits an active /dev/binder mapping. */
+    /* Fork IMU helper BEFORE open_display() so it never inherits displayservice's
+     * /dev/binder mapping, while keeping SIGALRM isolated from the main player. */
     if (!pause_pilot) {
         g_imu = xreal_imu_start();
         if (g_imu) {
@@ -1397,6 +1389,13 @@ int main(int argc, char **argv) {
             fflush(stdout);
         }
     }
+    if (!demo && open_video(&video, argv[1], hardware_decode, reorder_depth) != 0) {
+        printf("Cannot decode video from %s\n", argv[1]);
+        goto cleanup;
+    }
+    int req_w = (!demo && video.stream) ? video.stream->codecpar->width : OLED_WIDTH;
+    int req_h = (!demo && video.stream) ? video.stream->codecpar->height : OLED_HEIGHT;
+    if (open_display(&display, native_yuv && !demo, req_w, req_h) != 0) goto cleanup;
 
     btn.fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
     if (btn.fd < 0 || ioctl(btn.fd, EVIOCGRAB_REQ, 1) != 0) {

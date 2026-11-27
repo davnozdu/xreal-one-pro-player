@@ -14,7 +14,7 @@ STUBS = [
         'close', 'usleep',
         'mkdtemp', 'snprintf', 'unlink', 'rmdir', 'pipe', 'poll', 'fork', 'waitpid',
         'fcntl', 'kill', '_exit', 'alarm', 'opendir', 'readdir', 'closedir',
-        'ioctl', 'signal', 'clock_gettime', '__errno_location',
+        'ioctl', 'signal', 'clock_gettime', '__errno_location', 'mmap', 'munmap',
     ]),
     ('libdl.so.2', 'GLIBC_2.17', ['dlopen', 'dlsym', 'dlerror']),
     ('libpthread.so.0', 'GLIBC_2.17', [

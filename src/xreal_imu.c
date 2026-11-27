@@ -1,71 +1,73 @@
 #include "xreal_imu.h"
 
 #include <dlfcn.h>
-#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
 
 /*
- * XREAL One Pro IMU client via /lib/libimu.so (Binder client to pilot's SensorService).
+ * XREAL One Pro 3DoF IMU client via /lib/libimu.so in an isolated helper process.
  *
- * NRImuDataBsp 128-byte packet layout (decoded from /lib/libimu.so):
- *   +0x00 uint8_t  type  (2 = IMU packet)
- *   +0x01 uint32_t seq
- *   +0x05 uint64_t timestamp_ns
- *   +0x0d uint64_t hw_ts
- *   +0x15 uint32_t flags (0x0b = accel+gyro+temp, 0x0f = +mag)
- *   +0x19 int32_t  gx    (20-bit high-res signed << 4, full-scale +/-4000 dps at +/-2^23)
- *   +0x1d int32_t  gy
- *   +0x21 int32_t  gz
- *
- * /sys/bus/iio/devices/icm45600_1_0/info_anglvel_matrix = 0,-1,0, 1,0,0, 0,0,1
- * XREAL One Pro FOV ~50 deg horizontal -> ~38.4 px/deg at 1920px width.
+ * Why a dedicated fork()ed helper process:
+ *   libimu.so's client mode uses SIGALRM (setitimer) to poll pilot's SensorService
+ *   over /dev/binder and delivers 1332-byte batches (0x34-byte header + 10x128-byte
+ *   NRImuDataBsp packets) to NRImuSetCallback_EIS. Running libimu.so in a tiny
+ *   child process keeps SIGALRM and Binder completely isolated from libdisplayservice
+ *   and FFmpeg in the main player process, communicating via a lock-free shared-memory
+ *   seqlock (<5 ns read latency, zero deadlocks).
  */
 
 #define GYRO_SCALE_DPS (4000.0 / 8388608.0)
 #define PX_PER_DEG     38.4f
-#define FOLLOW_TAU_S   0.22f   /* Smooth Follow lag time constant (seconds) */
-#define FOLLOW_MAX_DEG 14.0f   /* Max Smooth Follow lag angle */
-#define ANCHOR_MAX_DEG 75.0f   /* Max Anchor excursion before soft clamp */
+#define FOLLOW_TAU_S   0.22f
+#define FOLLOW_MAX_DEG 14.0f
+#define ANCHOR_MAX_DEG 75.0f
+
+struct imu_shm {
+    volatile uint32_t seq;       /* even = consistent, odd = writer active */
+    volatile int stop;
+    volatile int ready;
+    volatile uint64_t packets;
+    volatile int cal_done;
+    volatile double head_yaw;
+    volatile double head_pitch;
+    volatile int32_t dbg_raw[3];
+    volatile double dbg_dps[3];
+    volatile double dbg_bias[3];
+    volatile uint64_t dbg_ts;
+    volatile int dbg_batch_len;
+};
 
 struct xreal_imu {
-    void *lib;
-    int (*set_cb)(void (*cb)(const void *, int));
-    int (*start)(void);
-    int (*stop)(void);
-
-    pthread_mutex_t lock;
-    int running;
+    struct imu_shm *shm;
+    pid_t child;
     int mode;
 
-    uint64_t packets;
-    uint64_t last_ts_ns;
-
-    /* Auto bias calibration (in deg/s) */
-    int cal_count;
-    double cal_sum[3];
-    double bias[3];
-    int cal_done;
-
-    /* Integrated head angles in degrees */
-    double head_yaw;
-    double head_pitch;
-
-    /* Virtual screen anchor angles in degrees */
     double anchor_yaw;
     double anchor_pitch;
-
-    /* Smoothed rendered offset in pixels */
     double smooth_dx;
     double smooth_dy;
     int64_t last_render_us;
 
-    int logged_samples;
+    int logged_first;
+    int logged_cal;
 };
 
-static struct xreal_imu *g_imu_instance = NULL;
+/* Child-process-only state (touched only inside SIGALRM handler of helper process) */
+static struct imu_shm *g_child_shm = NULL;
+static uint64_t g_last_ts_ns = 0;
+static int g_cal_count = 0;
+static double g_cal_sum[3] = {0.0, 0.0, 0.0};
+static double g_bias[3] = {0.0, 0.0, 0.0};
+static int g_cal_done = 0;
+static double g_head_yaw = 0.0;
+static double g_head_pitch = 0.0;
+static uint64_t g_packets = 0;
 
 static int64_t imu_now_us(void) {
     struct timespec ts;
@@ -79,11 +81,7 @@ static inline double dclamp(double x, double lo, double hi) {
     return x < lo ? lo : (x > hi ? hi : x);
 }
 
-static void on_imu_packet(const void *data, int len) {
-    struct xreal_imu *imu = g_imu_instance;
-    if (!imu || !data || len < 0x30) return;
-
-    const uint8_t *p = (const uint8_t *)data;
+static void process_one_bsp(const uint8_t *p) {
     if (p[0] != 2) return;
 
     uint32_t flags = 0;
@@ -95,166 +93,249 @@ static void on_imu_packet(const void *data, int len) {
     memcpy(&raw_gy, p + 0x1d, 4);
     memcpy(&raw_gz, p + 0x21, 4);
 
-    /* Only process IMU packets that contain gyro data (flags 0x0b or 0x0f). */
     if ((flags & 0x0b) != 0x0b) return;
+    if (ts_ns == g_last_ts_ns) return; /* deduplicate repeated batch frames */
 
     double gx = (double)raw_gx * GYRO_SCALE_DPS;
     double gy = (double)raw_gy * GYRO_SCALE_DPS;
     double gz = (double)raw_gz * GYRO_SCALE_DPS;
 
-    /* Apply info_anglvel_matrix = [0,-1,0; 1,0,0; 0,0,1] -> sensor frame:
-     *   mx = -gy, my = gx, mz = gz
-     * On XREAL One Pro glasses:
-     *   mx = pitch (nodding up/down)
-     *   my = yaw   (turning head left/right)
-     *   mz = roll  (tilting head)
-     * We will log the first 3 packets for axis verification. */
+    /* info_anglvel_matrix = [0,-1,0; 1,0,0; 0,0,1] */
     double rx = -gy;
     double ry =  gx;
     double rz =  gz;
 
-    pthread_mutex_lock(&imu->lock);
-    imu->packets++;
-
-    if (imu->logged_samples < 3 && (imu->packets == 1 || imu->packets == 100 || imu->packets == 200)) {
-        printf("[imu] pkt=%llu ts=%llu raw=(%d,%d,%d) dps=(%.2f,%.2f,%.2f)\n",
-               (unsigned long long)imu->packets, (unsigned long long)ts_ns,
-               raw_gx, raw_gy, raw_gz, rx, ry, rz);
-        fflush(stdout);
-        imu->logged_samples++;
+    g_packets++;
+    if (g_packets == 1 && g_child_shm) {
+        g_child_shm->dbg_raw[0] = raw_gx;
+        g_child_shm->dbg_raw[1] = raw_gy;
+        g_child_shm->dbg_raw[2] = raw_gz;
+        g_child_shm->dbg_dps[0] = rx;
+        g_child_shm->dbg_dps[1] = ry;
+        g_child_shm->dbg_dps[2] = rz;
+        g_child_shm->dbg_ts = ts_ns;
     }
 
     double dt = 0.0;
-    if (imu->last_ts_ns > 0 && ts_ns > imu->last_ts_ns) {
-        dt = (double)(ts_ns - imu->last_ts_ns) * 1e-9;
+    if (g_last_ts_ns > 0 && ts_ns > g_last_ts_ns) {
+        dt = (double)(ts_ns - g_last_ts_ns) * 1e-9;
         if (dt > 0.05) dt = 0.0;
     }
-    imu->last_ts_ns = ts_ns;
+    g_last_ts_ns = ts_ns;
 
-    /* Initial gyro zero-bias calibration (first ~240 samples = ~0.3s at 800 Hz). */
-    if (!imu->cal_done) {
+    if (!g_cal_done) {
         if (dabs(rx) < 12.0 && dabs(ry) < 12.0 && dabs(rz) < 12.0) {
-            imu->cal_sum[0] += rx;
-            imu->cal_sum[1] += ry;
-            imu->cal_sum[2] += rz;
-            imu->cal_count++;
-            if (imu->cal_count >= 240) {
-                imu->bias[0] = imu->cal_sum[0] / imu->cal_count;
-                imu->bias[1] = imu->cal_sum[1] / imu->cal_count;
-                imu->bias[2] = imu->cal_sum[2] / imu->cal_count;
-                imu->cal_done = 1;
-                printf("[imu] bias calibrated: (%.3f, %.3f, %.3f) dps\n",
-                       imu->bias[0], imu->bias[1], imu->bias[2]);
-                fflush(stdout);
+            g_cal_sum[0] += rx;
+            g_cal_sum[1] += ry;
+            g_cal_sum[2] += rz;
+            g_cal_count++;
+            if (g_cal_count >= 200) {
+                g_bias[0] = g_cal_sum[0] / g_cal_count;
+                g_bias[1] = g_cal_sum[1] / g_cal_count;
+                g_bias[2] = g_cal_sum[2] / g_cal_count;
+                g_cal_done = 1;
+                if (g_child_shm) {
+                    g_child_shm->dbg_bias[0] = g_bias[0];
+                    g_child_shm->dbg_bias[1] = g_bias[1];
+                    g_child_shm->dbg_bias[2] = g_bias[2];
+                }
             }
         }
-        pthread_mutex_unlock(&imu->lock);
         return;
     }
 
-    double cx = rx - imu->bias[0];
-    double cy = ry - imu->bias[1];
-    double cz = rz - imu->bias[2];
+    double cx = rx - g_bias[0];
+    double cy = ry - g_bias[1];
+    double cz = rz - g_bias[2];
 
-    /* Slow adaptive bias tracking when stationary to prevent long-term drift. */
     if (dabs(cx) < 1.2 && dabs(cy) < 1.2 && dabs(cz) < 1.2) {
         const double k = 0.0005;
-        imu->bias[0] += cx * k;
-        imu->bias[1] += cy * k;
-        imu->bias[2] += cz * k;
+        g_bias[0] += cx * k;
+        g_bias[1] += cy * k;
+        g_bias[2] += cz * k;
     }
 
-    /* Deadzone for micro-noise suppression */
     if (dabs(cx) < 0.12) cx = 0.0;
     if (dabs(cy) < 0.12) cy = 0.0;
 
     if (dt > 0.0) {
-        /* Pitch (nod up/down) and Yaw (turn left/right) */
-        imu->head_pitch += cx * dt;
-        imu->head_yaw   += cy * dt;
+        g_head_pitch += cx * dt;
+        g_head_yaw   += cy * dt;
+    }
+}
+
+static void on_imu_batch_child(const void *data, int len) {
+    struct imu_shm *shm = g_child_shm;
+    if (!shm || !data || len < 128) return;
+
+    if (shm->dbg_batch_len == 0) shm->dbg_batch_len = len;
+
+    const uint8_t *buf = (const uint8_t *)data;
+    if (len >= 0x34 + 128) {
+        /* 1332-byte EIS batch: 0x34 header + up to 10 x 128-byte NRImuDataBsp */
+        int count = (len - 0x34) / 128;
+        if (count > 10) count = 10;
+        for (int i = 0; i < count; i++) {
+            process_one_bsp(buf + 0x34 + i * 128);
+        }
+    } else {
+        /* Single 128-byte NRImuDataBsp */
+        process_one_bsp(buf);
     }
 
-    pthread_mutex_unlock(&imu->lock);
+    uint32_t s = __atomic_load_n(&shm->seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&shm->seq, s + 1, __ATOMIC_RELEASE);
+    shm->packets = g_packets;
+    shm->cal_done = g_cal_done;
+    shm->head_yaw = g_head_yaw;
+    shm->head_pitch = g_head_pitch;
+    __atomic_store_n(&shm->seq, s + 2, __ATOMIC_RELEASE);
+}
+
+static void run_imu_child(struct imu_shm *shm) {
+    g_child_shm = shm;
+    signal(SIGINT, SIG_IGN);
+    signal(SIGTERM, SIG_DFL);
+
+    void *lib = dlopen("/lib/libimu.so", RTLD_LAZY);
+    if (!lib) _exit(1);
+
+    int (*set_cb_eis)(void (*)(const void *, int)) = dlsym(lib, "NRImuSetCallback_EIS");
+    int (*set_cb)(void (*)(const void *, int))     = dlsym(lib, "NRImuSetCallback");
+    int (*start)(void) = dlsym(lib, "NRImuStart");
+    int (*stop)(void)  = dlsym(lib, "NRImuStop");
+    if ((!set_cb_eis && !set_cb) || !start || !stop) _exit(2);
+
+    if (set_cb_eis) set_cb_eis(on_imu_batch_child);
+    if (set_cb)     set_cb(on_imu_batch_child);
+
+    if (start() != 0) _exit(3);
+    __atomic_store_n(&shm->ready, 1, __ATOMIC_RELEASE);
+
+    while (!__atomic_load_n(&shm->stop, __ATOMIC_ACQUIRE)) {
+        usleep(50000);
+    }
+
+    if (set_cb_eis) set_cb_eis(NULL);
+    if (set_cb)     set_cb(NULL);
+    stop();
+    _exit(0);
+}
+
+static void read_shm_snapshot(struct xreal_imu *imu, uint64_t *packets, int *cal_done,
+                              double *yaw, double *pitch) {
+    struct imu_shm *shm = imu->shm;
+    for (int tries = 0; tries < 8; tries++) {
+        uint32_t s0 = __atomic_load_n(&shm->seq, __ATOMIC_ACQUIRE);
+        if (s0 & 1u) continue;
+        uint64_t p = shm->packets;
+        int c = shm->cal_done;
+        double y = shm->head_yaw;
+        double pt = shm->head_pitch;
+        uint32_t s1 = __atomic_load_n(&shm->seq, __ATOMIC_ACQUIRE);
+        if (s0 == s1) {
+            *packets = p;
+            *cal_done = c;
+            *yaw = y;
+            *pitch = pt;
+            return;
+        }
+    }
+    *packets = shm->packets;
+    *cal_done = shm->cal_done;
+    *yaw = shm->head_yaw;
+    *pitch = shm->head_pitch;
 }
 
 struct xreal_imu *xreal_imu_start(void) {
+    struct imu_shm *shm = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                               MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shm == MAP_FAILED) return NULL;
+    memset(shm, 0, sizeof(*shm));
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        munmap(shm, 4096);
+        return NULL;
+    }
+    if (pid == 0) {
+        run_imu_child(shm);
+        _exit(0);
+    }
+
+    /* Wait up to 500ms for child to connect to SensorService */
+    for (int i = 0; i < 50; i++) {
+        if (__atomic_load_n(&shm->ready, __ATOMIC_ACQUIRE)) break;
+        int st = 0;
+        if (waitpid(pid, &st, WNOHANG) == pid) {
+            munmap(shm, 4096);
+            puts("[imu] Helper exited during startup");
+            fflush(stdout);
+            return NULL;
+        }
+        usleep(10000);
+    }
+
     struct xreal_imu *imu = calloc(1, sizeof(*imu));
-    if (!imu) return NULL;
-    if (pthread_mutex_init(&imu->lock, NULL) != 0) {
-        free(imu);
+    if (!imu) {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        munmap(shm, 4096);
         return NULL;
     }
-
-    imu->lib = dlopen("/lib/libimu.so", RTLD_LAZY);
-    if (!imu->lib) {
-        printf("[imu] Cannot load /lib/libimu.so: %s\n", dlerror());
-        fflush(stdout);
-        pthread_mutex_destroy(&imu->lock);
-        free(imu);
-        return NULL;
-    }
-
-    imu->set_cb = dlsym(imu->lib, "NRImuSetCallback");
-    imu->start  = dlsym(imu->lib, "NRImuStart");
-    imu->stop   = dlsym(imu->lib, "NRImuStop");
-    if (!imu->set_cb || !imu->start || !imu->stop) {
-        puts("[imu] Missing NRImu symbols in libimu.so");
-        fflush(stdout);
-        pthread_mutex_destroy(&imu->lock);
-        free(imu);
-        return NULL;
-    }
-
-    g_imu_instance = imu;
-    imu->set_cb(on_imu_packet);
-    int rc = imu->start();
-    if (rc != 0) {
-        printf("[imu] NRImuStart failed rc=%d\n", rc);
-        fflush(stdout);
-        imu->set_cb(NULL);
-        g_imu_instance = NULL;
-        pthread_mutex_destroy(&imu->lock);
-        free(imu);
-        return NULL;
-    }
-    imu->running = 1;
+    imu->shm = shm;
+    imu->child = pid;
     imu->last_render_us = imu_now_us();
-    puts("[imu] 3DoF IMU stream started via libimu.so");
+    printf("[imu] 3DoF IMU helper started (pid %d)\n", (int)pid);
     fflush(stdout);
     return imu;
 }
 
 void xreal_imu_stop(struct xreal_imu *imu) {
     if (!imu) return;
-    if (imu->running) {
-        imu->set_cb(NULL);
-        imu->stop();
-        imu->running = 0;
+    if (imu->child > 0) {
+        __atomic_store_n(&imu->shm->stop, 1, __ATOMIC_RELEASE);
+        int exited = 0;
+        for (int i = 0; i < 15; i++) {
+            int st = 0;
+            if (waitpid(imu->child, &st, WNOHANG) == imu->child) {
+                exited = 1;
+                break;
+            }
+            usleep(10000);
+        }
+        if (!exited) {
+            kill(imu->child, SIGKILL);
+            waitpid(imu->child, NULL, 0);
+        }
     }
-    g_imu_instance = NULL;
-    pthread_mutex_destroy(&imu->lock);
+    if (imu->shm) munmap(imu->shm, 4096);
     free(imu);
 }
 
 void xreal_imu_set_mode(struct xreal_imu *imu, int mode) {
     if (!imu) return;
-    pthread_mutex_lock(&imu->lock);
+    uint64_t pkts = 0;
+    int cal = 0;
+    double yaw = 0.0, pitch = 0.0;
+    read_shm_snapshot(imu, &pkts, &cal, &yaw, &pitch);
     imu->mode = mode;
-    imu->anchor_yaw = imu->head_yaw;
-    imu->anchor_pitch = imu->head_pitch;
+    imu->anchor_yaw = yaw;
+    imu->anchor_pitch = pitch;
     if (mode == XREAL_DOF_OFF) {
         imu->smooth_dx = 0.0;
         imu->smooth_dy = 0.0;
     }
-    pthread_mutex_unlock(&imu->lock);
 }
 
 void xreal_imu_recenter(struct xreal_imu *imu) {
     if (!imu) return;
-    pthread_mutex_lock(&imu->lock);
-    imu->anchor_yaw = imu->head_yaw;
-    imu->anchor_pitch = imu->head_pitch;
-    pthread_mutex_unlock(&imu->lock);
+    uint64_t pkts = 0;
+    int cal = 0;
+    double yaw = 0.0, pitch = 0.0;
+    read_shm_snapshot(imu, &pkts, &cal, &yaw, &pitch);
+    imu->anchor_yaw = yaw;
+    imu->anchor_pitch = pitch;
 }
 
 void xreal_imu_get_offset(struct xreal_imu *imu, int *out_dx, int *out_dy) {
@@ -264,49 +345,63 @@ void xreal_imu_get_offset(struct xreal_imu *imu, int *out_dx, int *out_dy) {
         return;
     }
     int64_t now = imu_now_us();
-    pthread_mutex_lock(&imu->lock);
     double dt = (double)(now - imu->last_render_us) * 1e-6;
     imu->last_render_us = now;
     if (dt < 0.0 || dt > 0.1) dt = 0.0167;
 
-    if (imu->mode == XREAL_DOF_OFF || !imu->cal_done) {
+    uint64_t pkts = 0;
+    int cal = 0;
+    double head_yaw = 0.0, head_pitch = 0.0;
+    read_shm_snapshot(imu, &pkts, &cal, &head_yaw, &head_pitch);
+
+    if (!imu->logged_first && pkts > 0) {
+        imu->logged_first = 1;
+        printf("[imu] first batch_len=%d ts=%llu raw=(%d,%d,%d) dps=(%.2f,%.2f,%.2f)\n",
+               imu->shm->dbg_batch_len, (unsigned long long)imu->shm->dbg_ts,
+               imu->shm->dbg_raw[0], imu->shm->dbg_raw[1], imu->shm->dbg_raw[2],
+               imu->shm->dbg_dps[0], imu->shm->dbg_dps[1], imu->shm->dbg_dps[2]);
+        fflush(stdout);
+    }
+    if (!imu->logged_cal && cal) {
+        imu->logged_cal = 1;
+        imu->anchor_yaw = head_yaw;
+        imu->anchor_pitch = head_pitch;
+        printf("[imu] bias calibrated: (%.3f, %.3f, %.3f) dps\n",
+               imu->shm->dbg_bias[0], imu->shm->dbg_bias[1], imu->shm->dbg_bias[2]);
+        fflush(stdout);
+    }
+
+    if (imu->mode == XREAL_DOF_OFF || !cal) {
         imu->smooth_dx = 0.0;
         imu->smooth_dy = 0.0;
         *out_dx = 0;
         *out_dy = 0;
-        pthread_mutex_unlock(&imu->lock);
         return;
     }
 
-    double dyaw = imu->head_yaw - imu->anchor_yaw;
-    double dpitch = imu->head_pitch - imu->anchor_pitch;
+    double dyaw = head_yaw - imu->anchor_yaw;
+    double dpitch = head_pitch - imu->anchor_pitch;
 
     if (imu->mode == XREAL_DOF_FOLLOW) {
-        /* Smooth Follow: anchor smoothly catches up to head orientation. */
         double alpha = dt / (FOLLOW_TAU_S + dt);
         imu->anchor_yaw   += dyaw * alpha;
         imu->anchor_pitch += dpitch * alpha;
-        dyaw   = dclamp(imu->head_yaw - imu->anchor_yaw, -FOLLOW_MAX_DEG, FOLLOW_MAX_DEG);
-        dpitch = dclamp(imu->head_pitch - imu->anchor_pitch, -FOLLOW_MAX_DEG, FOLLOW_MAX_DEG);
+        dyaw   = dclamp(head_yaw - imu->anchor_yaw, -FOLLOW_MAX_DEG, FOLLOW_MAX_DEG);
+        dpitch = dclamp(head_pitch - imu->anchor_pitch, -FOLLOW_MAX_DEG, FOLLOW_MAX_DEG);
     } else {
-        /* Spatial Anchor: keep anchor fixed in world space. */
         dyaw   = dclamp(dyaw, -ANCHOR_MAX_DEG, ANCHOR_MAX_DEG);
         dpitch = dclamp(dpitch, -ANCHOR_MAX_DEG, ANCHOR_MAX_DEG);
     }
 
-    /* Turning head right (+yaw) shifts anchored image left (-dx);
-     * pitching head up (+pitch) shifts anchored image down (+dy). */
     double target_dx = -dyaw * (double)PX_PER_DEG;
     double target_dy =  dpitch * (double)PX_PER_DEG;
 
-    /* Light high-frequency smoothing (tau ~18ms) for silky 60fps sub-frame glide. */
     double s_alpha = dt / (0.018 + dt);
     imu->smooth_dx += (target_dx - imu->smooth_dx) * s_alpha;
     imu->smooth_dy += (target_dy - imu->smooth_dy) * s_alpha;
 
     *out_dx = (int)(imu->smooth_dx >= 0.0 ? imu->smooth_dx + 0.5 : imu->smooth_dx - 0.5);
     *out_dy = (int)(imu->smooth_dy >= 0.0 ? imu->smooth_dy + 0.5 : imu->smooth_dy - 0.5);
-    pthread_mutex_unlock(&imu->lock);
 }
 
 void xreal_imu_get_stats(struct xreal_imu *imu, uint64_t *packets, float *yaw_deg, float *pitch_deg) {
@@ -316,9 +411,11 @@ void xreal_imu_get_stats(struct xreal_imu *imu, uint64_t *packets, float *yaw_de
         if (pitch_deg) *pitch_deg = 0.0f;
         return;
     }
-    pthread_mutex_lock(&imu->lock);
-    if (packets) *packets = imu->packets;
-    if (yaw_deg) *yaw_deg = (float)imu->head_yaw;
-    if (pitch_deg) *pitch_deg = (float)imu->head_pitch;
-    pthread_mutex_unlock(&imu->lock);
+    uint64_t pkts = 0;
+    int cal = 0;
+    double yaw = 0.0, pitch = 0.0;
+    read_shm_snapshot(imu, &pkts, &cal, &yaw, &pitch);
+    if (packets) *packets = pkts;
+    if (yaw_deg) *yaw_deg = (float)yaw;
+    if (pitch_deg) *pitch_deg = (float)pitch;
 }

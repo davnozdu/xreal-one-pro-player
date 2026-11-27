@@ -370,6 +370,9 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h)
             int32_t pos[2] = {0, 0};
             uint32_t chn[5] = {0, 0, 0, disp_w, disp_h};
             int layer = display_layers[eye];
+            /* Reset layer/channel in case a previous process exited abnormally. */
+            d->disable_channel(layer, 0);
+            d->disable_layer(layer);
             if (set_buf_len && d->num_buffers >= 3) {
                 int r_bl = set_buf_len(layer, 2);
                 printf("VO layer %d SetDisplayBufLen(2) rc=0x%x\n", layer, (unsigned)r_bl);

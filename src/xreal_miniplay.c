@@ -580,12 +580,15 @@ struct btn_state {
     int64_t hud_until;
 };
 
-static int next_seek_step(int cur) {
+static int step_seek_value(int cur, int dir) {
     static const int steps[] = {5, 10, 15, 30, 60};
-    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
-        if (steps[i] > cur) return steps[i];
+    int n = (int)(sizeof(steps) / sizeof(steps[0]));
+    int idx = 1;
+    for (int i = 0; i < n; i++) {
+        if (steps[i] == cur) { idx = i; break; }
     }
-    return steps[0];
+    idx = (idx + (dir > 0 ? 1 : n - 1)) % n;
+    return steps[idx];
 }
 
 static void draw_volume_hud(struct display *d) {
@@ -603,32 +606,48 @@ static void draw_volume_hud(struct display *d) {
 }
 
 static void draw_menu(struct display *d, const struct btn_state *b) {
-    int w = 760, h = 420;
+    int w = 820, h = 468;
     int x = (d->width - w) / 2, y = (d->height - h) / 2;
     fill_panel(d, x - 4, y - 4, w + 8, h + 8, 200);
     fill_panel(d, x, y, w, h, 22);
-    draw_text(d, x + 36, y + 24, "XREAL MENU (2x ALT=EXIT)", 28);
-    fill_panel(d, x + 24, y + 60, w - 48, 3, 120);
+    draw_text(d, x + 36, y + 22, "XREAL MENU (2x ALT=EXIT)", 30);
+    fill_panel(d, x + 24, y + 58, w - 48, 3, 120);
 
-    char lines[MENU_ITEMS][36];
-    snprintf(lines[0], sizeof(lines[0]), "KEYS: %s", g_cfg.updown_mode ? "VOLUME (+/-5%)" : "SEEK");
-    if (b->menu_edit_vol)
-        snprintf(lines[1], sizeof(lines[1]), "[VOLUME: %d%%]  UP/DN", g_cfg.volume);
-    else
-        snprintf(lines[1], sizeof(lines[1]), "VOLUME: %d%%", g_cfg.volume);
+    char lines[MENU_ITEMS][40];
+    snprintf(lines[0], sizeof(lines[0]), "KEYS: %s", g_cfg.updown_mode ? "VOLUME" : "SEEK");
+    snprintf(lines[1], sizeof(lines[1]), "VOLUME: %3d%%", g_cfg.volume);
     snprintf(lines[2], sizeof(lines[2]), "SEEK STEP: %ds", g_cfg.seek_step);
     snprintf(lines[3], sizeof(lines[3]), "ASPECT: %s", g_stretch ? "STRETCH" : "FIT");
     snprintf(lines[4], sizeof(lines[4]), "CLOSE MENU");
     snprintf(lines[5], sizeof(lines[5]), "EXIT PLAYER");
 
+    int row_y = y + 76;
     for (int i = 0; i < MENU_ITEMS; i++) {
-        int row_y = y + 80 + i * 52;
-        if (i == b->menu_cursor) {
-            fill_panel(d, x + 24, row_y - 6, w - 48, 40, b->menu_edit_vol ? 110 : 75);
+        int row_h = (i == 1) ? 74 : 46;
+        int selected = (i == b->menu_cursor);
+        int editing = (selected && b->menu_edit_vol);
+        if (selected) {
+            fill_panel(d, x + 24, row_y - 4, w - 48, row_h, editing ? 115 : 68);
         }
-        char row[40];
-        snprintf(row, sizeof(row), "%c %s", i == b->menu_cursor ? '>' : ' ', lines[i]);
-        draw_text(d, x + 36, row_y + 2, row, 28);
+        char row[48];
+        if (editing)
+            snprintf(row, sizeof(row), "* %s  <UP/DN>", lines[i]);
+        else
+            snprintf(row, sizeof(row), "%c %s", selected ? '>' : ' ', lines[i]);
+        draw_text(d, x + 36, row_y + 4, row, 31);
+
+        if (i == 1) {
+            /* Visual volume slider bar with thumb knob */
+            int sx = x + 60, sy = row_y + 42, sw = w - 120, sh = 14;
+            fill_panel(d, sx, sy, sw, sh, editing ? 60 : 45);
+            int filled = sw * g_cfg.volume / 100;
+            if (filled > 0) fill_panel(d, sx, sy, filled, sh, editing ? 250 : 200);
+            int thumb_x = sx + filled - 5;
+            if (thumb_x < sx) thumb_x = sx;
+            if (thumb_x > sx + sw - 10) thumb_x = sx + sw - 10;
+            fill_panel(d, thumb_x, sy - 5, 10, sh + 10, 255);
+        }
+        row_y += row_h + 6;
     }
 }
 
@@ -639,35 +658,17 @@ static void handle_single_mode_tap(struct btn_state *b) {
         fflush(stdout);
         return;
     }
-    switch (b->menu_cursor) {
-    case 0:
-        g_cfg.updown_mode = !g_cfg.updown_mode;
-        save_config();
-        printf("[menu] updown_mode=%s\n", g_cfg.updown_mode ? "volume" : "seek");
-        break;
-    case 1:
+    if (b->menu_cursor >= 0 && b->menu_cursor <= 3) {
         b->menu_edit_vol = !b->menu_edit_vol;
         if (!b->menu_edit_vol) save_config();
-        break;
-    case 2:
-        g_cfg.seek_step = next_seek_step(g_cfg.seek_step);
-        save_config();
-        printf("[menu] seek_step=%ds\n", g_cfg.seek_step);
-        break;
-    case 3:
-        g_stretch = !g_stretch;
-        g_cfg.stretch = g_stretch;
-        save_config();
-        printf("[menu] aspect=%s\n", g_stretch ? "stretch" : "fit");
-        break;
-    case 4:
+        printf("[menu] item %d %s\n", b->menu_cursor, b->menu_edit_vol ? "EDIT" : "SAVED");
+    } else if (b->menu_cursor == 4) {
         b->menu_open = 0;
         b->menu_edit_vol = 0;
-        break;
-    case 5:
+    } else if (b->menu_cursor == 5) {
         b->menu_open = 0;
+        b->menu_edit_vol = 0;
         g_quit = 1;
-        break;
     }
     b->ui_dirty = 1;
     fflush(stdout);
@@ -707,10 +708,20 @@ static void poll_buttons(struct btn_state *b) {
             int up = (ev.code == KEY_UP_CODE);
             if (b->menu_open) {
                 if (b->menu_edit_vol) {
-                    g_cfg.volume += up ? 5 : -5;
-                    if (g_cfg.volume < 0) g_cfg.volume = 0;
-                    if (g_cfg.volume > 100) g_cfg.volume = 100;
-                    b->vol_changed = 1;
+                    if (b->menu_cursor == 0) {
+                        g_cfg.updown_mode = !g_cfg.updown_mode;
+                    } else if (b->menu_cursor == 1) {
+                        g_cfg.volume += up ? 5 : -5;
+                        if (g_cfg.volume < 0) g_cfg.volume = 0;
+                        if (g_cfg.volume > 100) g_cfg.volume = 100;
+                        b->vol_changed = 1;
+                    } else if (b->menu_cursor == 2) {
+                        g_cfg.seek_step = step_seek_value(g_cfg.seek_step, up ? 1 : -1);
+                    } else if (b->menu_cursor == 3) {
+                        g_stretch = !g_stretch;
+                        g_cfg.stretch = g_stretch;
+                    }
+                    save_config();
                     b->ui_dirty = 1;
                 } else {
                     b->menu_cursor = (b->menu_cursor + (up ? MENU_ITEMS - 1 : 1)) % MENU_ITEMS;

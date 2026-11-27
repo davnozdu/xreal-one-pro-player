@@ -163,6 +163,7 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h)
     int (*enable)(int, int, int, int, int, int) = dlsym(library, "enable_osd_vo_layer");
     int (*set_layer_attr)(int, const void *) = dlsym(library, "AR_MPI_VO_SetVideoLayerAttr");
     int (*set_layer_pos)(int, const void *) = dlsym(library, "AR_MPI_VO_SetVideoLayerPos");
+    int (*set_buf_len)(int, uint32_t) = dlsym(library, "AR_MPI_VO_SetDisplayBufLen");
     int (*enable_layer)(int) = dlsym(library, "AR_MPI_VO_EnableVideoLayer");
     int (*set_chn_attr)(int, int, const void *) = dlsym(library, "AR_MPI_VO_SetChnAttr");
     int (*enable_chn)(int, int) = dlsym(library, "AR_MPI_VO_EnableChn");
@@ -261,6 +262,10 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h)
             int32_t pos[2] = {0, 0};
             uint32_t chn[5] = {0, 0, 0, disp_w, disp_h};
             int layer = display_layers[eye];
+            if (set_buf_len && d->num_buffers >= 3) {
+                int r_bl = set_buf_len(layer, 2);
+                printf("VO layer %d SetDisplayBufLen(2) rc=0x%x\n", layer, (unsigned)r_bl);
+            }
             int r_attr = set_layer_attr(layer, attr);
             int r_pos = r_attr == 0 ? set_layer_pos(layer, pos) : -1;
             int r_en = r_pos == 0 ? enable_layer(layer) : -1;

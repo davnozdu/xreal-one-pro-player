@@ -1372,14 +1372,6 @@ int main(int argc, char **argv) {
         } else {
             pilot_pid = -1;
         }
-    } else {
-        g_imu = xreal_imu_start();
-        if (g_imu) {
-            xreal_imu_set_mode(g_imu, g_cfg.dof_mode);
-            printf("3DoF active: mode=%s screen=%d%%\n",
-                   dof_mode_name(g_cfg.dof_mode), g_cfg.screen_pct);
-            fflush(stdout);
-        }
     }
 
     if (!demo && xreal_audio_start(&playback.audio, argv[1]) < 0) {
@@ -1393,6 +1385,18 @@ int main(int argc, char **argv) {
     int req_w = (!demo && video.stream) ? video.stream->codecpar->width : OLED_WIDTH;
     int req_h = (!demo && video.stream) ? video.stream->codecpar->height : OLED_HEIGHT;
     if (open_display(&display, native_yuv && !demo, req_w, req_h) != 0) goto cleanup;
+
+    /* Start IMU Binder client AFTER xreal_audio_start() fork() so the child
+     * audio process never inherits an active /dev/binder mapping. */
+    if (!pause_pilot) {
+        g_imu = xreal_imu_start();
+        if (g_imu) {
+            xreal_imu_set_mode(g_imu, g_cfg.dof_mode);
+            printf("3DoF active: mode=%s screen=%d%%\n",
+                   dof_mode_name(g_cfg.dof_mode), g_cfg.screen_pct);
+            fflush(stdout);
+        }
+    }
 
     btn.fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
     if (btn.fd < 0 || ioctl(btn.fd, EVIOCGRAB_REQ, 1) != 0) {

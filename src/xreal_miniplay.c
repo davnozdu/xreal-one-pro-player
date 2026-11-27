@@ -567,6 +567,7 @@ struct btn_state {
     int paused;
     int seek_delta; /* seconds */
     int64_t mode_down_us;
+    int64_t alt_down_us;
     int mode_taps;
     int64_t mode_tap_deadline;
     int menu_open;
@@ -728,10 +729,24 @@ static void poll_buttons(struct btn_state *b) {
                 printf("[btn] seek %+ds\n", up ? step : -step);
                 fflush(stdout);
             }
-        } else if (ev.code == KEY_ALT_CODE && ev.value == 1) {
-            printf("[btn] quit\n");
-            fflush(stdout);
-            g_quit = 1;
+        } else if (ev.code == KEY_ALT_CODE) {
+            if (ev.value == 1) {
+                b->alt_down_us = now;
+            } else if (ev.value == 0 && b->alt_down_us > 0) {
+                int64_t held = now - b->alt_down_us;
+                b->alt_down_us = 0;
+                if (held >= 1200000LL) {
+                    printf("[btn] alt long-press quit\n");
+                    fflush(stdout);
+                    g_quit = 1;
+                } else {
+                    b->menu_open = !b->menu_open;
+                    b->menu_edit_vol = 0;
+                    b->ui_dirty = 1;
+                    printf("[menu] %s (alt)\n", b->menu_open ? "OPEN" : "CLOSE");
+                    fflush(stdout);
+                }
+            }
         }
     }
     if (b->mode_taps > 0 && now >= b->mode_tap_deadline) {
@@ -740,7 +755,8 @@ static void poll_buttons(struct btn_state *b) {
         b->mode_tap_deadline = 0;
         if (taps == 1) handle_single_mode_tap(b);
     }
-    if (b->mode_down_us > 0 && (now - b->mode_down_us) >= 1200000LL) {
+    if ((b->mode_down_us > 0 && (now - b->mode_down_us) >= 1200000LL) ||
+        (b->alt_down_us > 0 && (now - b->alt_down_us) >= 1200000LL)) {
         printf("[btn] long-press quit\n");
         fflush(stdout);
         g_quit = 1;

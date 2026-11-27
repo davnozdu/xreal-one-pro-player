@@ -13,31 +13,31 @@
 /*
  * XREAL One Pro 3DoF IMU client via /lib/libimu.so in an isolated helper process.
  *
- * Why a dedicated fork()ed helper process:
- *   libimu.so's client mode uses SIGALRM (setitimer) to poll pilot's SensorService
- *   over /dev/binder and delivers 1332-byte batches (0x34-byte header + 10x128-byte
- *   NRImuDataBsp packets) to NRImuSetCallback_EIS. Running libimu.so in a tiny
- *   child process keeps SIGALRM and Binder completely isolated from libdisplayservice
- *   and FFmpeg in the main player process, communicating via a lock-free shared-memory
- *   seqlock (<5 ns read latency, zero deadlocks).
+ * NRImuDataBsp 128-byte packet layout:
+ *   +0x00 uint8_t  type  (2 = IMU)
+ *   +0x05 uint64_t timestamp_ns
+ *   +0x15 uint32_t flags (0x0b = accel+gyro+temp, 0x0f = +mag)
+ *   +0x19 int32_t  gx, gy, gz (20-bit high-res signed << 4, +/-4000 dps at +/-2^23)
+ *   +0x25 int32_t  ax, ay, az (20-bit high-res signed << 4, +/-32 g   at +/-2^23)
  */
 
 #define GYRO_SCALE_DPS (4000.0 / 8388608.0)
+#define ACC_SCALE_G    (32.0   / 8388608.0)
 #define PX_PER_DEG     38.4f
 #define FOLLOW_TAU_S   0.22f
 #define FOLLOW_MAX_DEG 14.0f
-#define ANCHOR_MAX_DEG 75.0f
+#define ANCHOR_MAX_DEG 60.0f
 
 struct imu_shm {
-    volatile uint32_t seq;       /* even = consistent, odd = writer active */
+    volatile uint32_t seq;
     volatile int stop;
     volatile int ready;
     volatile uint64_t packets;
-    volatile int cal_done;
     volatile double head_yaw;
     volatile double head_pitch;
     volatile int32_t dbg_raw[3];
     volatile double dbg_dps[3];
+    volatile double dbg_acc[3];
     volatile double dbg_bias[3];
     volatile uint64_t dbg_ts;
     volatile int dbg_batch_len;
@@ -53,18 +53,16 @@ struct xreal_imu {
     double smooth_dx;
     double smooth_dy;
     int64_t last_render_us;
-
     int logged_first;
-    int logged_cal;
 };
 
-/* Child-process-only state (touched only inside SIGALRM handler of helper process) */
+/* Child-process-only state */
 static struct imu_shm *g_child_shm = NULL;
 static uint64_t g_last_ts_ns = 0;
-static int g_cal_count = 0;
-static double g_cal_sum[3] = {0.0, 0.0, 0.0};
+static double g_prev_g[3] = {0.0, 0.0, 0.0};
+static int g_still_streak = 0;
+static int g_bias_updates = 0;
 static double g_bias[3] = {0.0, 0.0, 0.0};
-static int g_cal_done = 0;
 static double g_head_yaw = 0.0;
 static double g_head_pitch = 0.0;
 static uint64_t g_packets = 0;
@@ -87,14 +85,18 @@ static void process_one_bsp(const uint8_t *p) {
     uint32_t flags = 0;
     uint64_t ts_ns = 0;
     int32_t raw_gx = 0, raw_gy = 0, raw_gz = 0;
+    int32_t raw_ax = 0, raw_ay = 0, raw_az = 0;
     memcpy(&ts_ns,  p + 0x05, 8);
     memcpy(&flags,  p + 0x15, 4);
     memcpy(&raw_gx, p + 0x19, 4);
     memcpy(&raw_gy, p + 0x1d, 4);
     memcpy(&raw_gz, p + 0x21, 4);
+    memcpy(&raw_ax, p + 0x25, 4);
+    memcpy(&raw_ay, p + 0x29, 4);
+    memcpy(&raw_az, p + 0x2d, 4);
 
     if ((flags & 0x0b) != 0x0b) return;
-    if (ts_ns == g_last_ts_ns) return; /* deduplicate repeated batch frames */
+    if (ts_ns == g_last_ts_ns) return;
 
     double gx = (double)raw_gx * GYRO_SCALE_DPS;
     double gy = (double)raw_gy * GYRO_SCALE_DPS;
@@ -107,12 +109,18 @@ static void process_one_bsp(const uint8_t *p) {
 
     g_packets++;
     if (g_packets == 1 && g_child_shm) {
+        double ax = (double)raw_ax * ACC_SCALE_G;
+        double ay = (double)raw_ay * ACC_SCALE_G;
+        double az = (double)raw_az * ACC_SCALE_G;
         g_child_shm->dbg_raw[0] = raw_gx;
         g_child_shm->dbg_raw[1] = raw_gy;
         g_child_shm->dbg_raw[2] = raw_gz;
         g_child_shm->dbg_dps[0] = rx;
         g_child_shm->dbg_dps[1] = ry;
         g_child_shm->dbg_dps[2] = rz;
+        g_child_shm->dbg_acc[0] = -ay;
+        g_child_shm->dbg_acc[1] =  ax;
+        g_child_shm->dbg_acc[2] =  az;
         g_child_shm->dbg_ts = ts_ns;
     }
 
@@ -123,40 +131,40 @@ static void process_one_bsp(const uint8_t *p) {
     }
     g_last_ts_ns = ts_ns;
 
-    if (!g_cal_done) {
-        if (dabs(rx) < 12.0 && dabs(ry) < 12.0 && dabs(rz) < 12.0) {
-            g_cal_sum[0] += rx;
-            g_cal_sum[1] += ry;
-            g_cal_sum[2] += rz;
-            g_cal_count++;
-            if (g_cal_count >= 200) {
-                g_bias[0] = g_cal_sum[0] / g_cal_count;
-                g_bias[1] = g_cal_sum[1] / g_cal_count;
-                g_bias[2] = g_cal_sum[2] / g_cal_count;
-                g_cal_done = 1;
-                if (g_child_shm) {
-                    g_child_shm->dbg_bias[0] = g_bias[0];
-                    g_child_shm->dbg_bias[1] = g_bias[1];
-                    g_child_shm->dbg_bias[2] = g_bias[2];
-                }
+    /* Strict stationary detection: only track gyro bias when truly still
+     * (angular rate < 2.0 dps and sample-to-sample delta < 0.4 dps for >=40 samples). */
+    double dg0 = dabs(rx - g_prev_g[0]);
+    double dg1 = dabs(ry - g_prev_g[1]);
+    double dg2 = dabs(rz - g_prev_g[2]);
+    g_prev_g[0] = rx;
+    g_prev_g[1] = ry;
+    g_prev_g[2] = rz;
+
+    if (dabs(rx) < 2.0 && dabs(ry) < 2.0 && dabs(rz) < 2.0 &&
+        dg0 < 0.4 && dg1 < 0.4 && dg2 < 0.4) {
+        g_still_streak++;
+        if (g_still_streak >= 40) {
+            double k = g_bias_updates < 100 ? 0.02 : 0.001;
+            g_bias[0] = dclamp(g_bias[0] + (rx - g_bias[0]) * k, -2.5, 2.5);
+            g_bias[1] = dclamp(g_bias[1] + (ry - g_bias[1]) * k, -2.5, 2.5);
+            g_bias[2] = dclamp(g_bias[2] + (rz - g_bias[2]) * k, -2.5, 2.5);
+            g_bias_updates++;
+            if (g_child_shm) {
+                g_child_shm->dbg_bias[0] = g_bias[0];
+                g_child_shm->dbg_bias[1] = g_bias[1];
+                g_child_shm->dbg_bias[2] = g_bias[2];
             }
         }
-        return;
+    } else {
+        g_still_streak = 0;
     }
 
     double cx = rx - g_bias[0];
     double cy = ry - g_bias[1];
-    double cz = rz - g_bias[2];
 
-    if (dabs(cx) < 1.2 && dabs(cy) < 1.2 && dabs(cz) < 1.2) {
-        const double k = 0.0005;
-        g_bias[0] += cx * k;
-        g_bias[1] += cy * k;
-        g_bias[2] += cz * k;
-    }
-
-    if (dabs(cx) < 0.12) cx = 0.0;
-    if (dabs(cy) < 0.12) cy = 0.0;
+    /* Micro-jitter deadzone */
+    if (dabs(cx) < 0.18) cx = 0.0;
+    if (dabs(cy) < 0.18) cy = 0.0;
 
     if (dt > 0.0) {
         g_head_pitch += cx * dt;
@@ -172,21 +180,18 @@ static void on_imu_batch_child(const void *data, int len) {
 
     const uint8_t *buf = (const uint8_t *)data;
     if (len >= 0x34 + 128) {
-        /* 1332-byte EIS batch: 0x34 header + up to 10 x 128-byte NRImuDataBsp */
         int count = (len - 0x34) / 128;
         if (count > 10) count = 10;
         for (int i = 0; i < count; i++) {
             process_one_bsp(buf + 0x34 + i * 128);
         }
     } else {
-        /* Single 128-byte NRImuDataBsp */
         process_one_bsp(buf);
     }
 
     uint32_t s = __atomic_load_n(&shm->seq, __ATOMIC_RELAXED);
     __atomic_store_n(&shm->seq, s + 1, __ATOMIC_RELEASE);
     shm->packets = g_packets;
-    shm->cal_done = g_cal_done;
     shm->head_yaw = g_head_yaw;
     shm->head_pitch = g_head_pitch;
     __atomic_store_n(&shm->seq, s + 2, __ATOMIC_RELEASE);
@@ -222,27 +227,24 @@ static void run_imu_child(struct imu_shm *shm) {
     _exit(0);
 }
 
-static void read_shm_snapshot(struct xreal_imu *imu, uint64_t *packets, int *cal_done,
+static void read_shm_snapshot(struct xreal_imu *imu, uint64_t *packets,
                               double *yaw, double *pitch) {
     struct imu_shm *shm = imu->shm;
     for (int tries = 0; tries < 8; tries++) {
         uint32_t s0 = __atomic_load_n(&shm->seq, __ATOMIC_ACQUIRE);
         if (s0 & 1u) continue;
         uint64_t p = shm->packets;
-        int c = shm->cal_done;
         double y = shm->head_yaw;
         double pt = shm->head_pitch;
         uint32_t s1 = __atomic_load_n(&shm->seq, __ATOMIC_ACQUIRE);
         if (s0 == s1) {
             *packets = p;
-            *cal_done = c;
             *yaw = y;
             *pitch = pt;
             return;
         }
     }
     *packets = shm->packets;
-    *cal_done = shm->cal_done;
     *yaw = shm->head_yaw;
     *pitch = shm->head_pitch;
 }
@@ -263,7 +265,6 @@ struct xreal_imu *xreal_imu_start(void) {
         _exit(0);
     }
 
-    /* Wait up to 500ms for child to connect to SensorService */
     for (int i = 0; i < 50; i++) {
         if (__atomic_load_n(&shm->ready, __ATOMIC_ACQUIRE)) break;
         int st = 0;
@@ -309,16 +310,19 @@ void xreal_imu_stop(struct xreal_imu *imu) {
             waitpid(imu->child, NULL, 0);
         }
     }
-    if (imu->shm) munmap(imu->shm, 4096);
+    if (imu->shm) {
+        printf("[imu] final bias=(%.3f,%.3f,%.3f) dps\n",
+               imu->shm->dbg_bias[0], imu->shm->dbg_bias[1], imu->shm->dbg_bias[2]);
+        munmap(imu->shm, 4096);
+    }
     free(imu);
 }
 
 void xreal_imu_set_mode(struct xreal_imu *imu, int mode) {
     if (!imu) return;
     uint64_t pkts = 0;
-    int cal = 0;
     double yaw = 0.0, pitch = 0.0;
-    read_shm_snapshot(imu, &pkts, &cal, &yaw, &pitch);
+    read_shm_snapshot(imu, &pkts, &yaw, &pitch);
     imu->mode = mode;
     imu->anchor_yaw = yaw;
     imu->anchor_pitch = pitch;
@@ -331,9 +335,8 @@ void xreal_imu_set_mode(struct xreal_imu *imu, int mode) {
 void xreal_imu_recenter(struct xreal_imu *imu) {
     if (!imu) return;
     uint64_t pkts = 0;
-    int cal = 0;
     double yaw = 0.0, pitch = 0.0;
-    read_shm_snapshot(imu, &pkts, &cal, &yaw, &pitch);
+    read_shm_snapshot(imu, &pkts, &yaw, &pitch);
     imu->anchor_yaw = yaw;
     imu->anchor_pitch = pitch;
 }
@@ -350,28 +353,21 @@ void xreal_imu_get_offset(struct xreal_imu *imu, int *out_dx, int *out_dy) {
     if (dt < 0.0 || dt > 0.1) dt = 0.0167;
 
     uint64_t pkts = 0;
-    int cal = 0;
     double head_yaw = 0.0, head_pitch = 0.0;
-    read_shm_snapshot(imu, &pkts, &cal, &head_yaw, &head_pitch);
+    read_shm_snapshot(imu, &pkts, &head_yaw, &head_pitch);
 
     if (!imu->logged_first && pkts > 0) {
         imu->logged_first = 1;
-        printf("[imu] first batch_len=%d ts=%llu raw=(%d,%d,%d) dps=(%.2f,%.2f,%.2f)\n",
-               imu->shm->dbg_batch_len, (unsigned long long)imu->shm->dbg_ts,
-               imu->shm->dbg_raw[0], imu->shm->dbg_raw[1], imu->shm->dbg_raw[2],
-               imu->shm->dbg_dps[0], imu->shm->dbg_dps[1], imu->shm->dbg_dps[2]);
-        fflush(stdout);
-    }
-    if (!imu->logged_cal && cal) {
-        imu->logged_cal = 1;
         imu->anchor_yaw = head_yaw;
         imu->anchor_pitch = head_pitch;
-        printf("[imu] bias calibrated: (%.3f, %.3f, %.3f) dps\n",
-               imu->shm->dbg_bias[0], imu->shm->dbg_bias[1], imu->shm->dbg_bias[2]);
+        printf("[imu] first batch_len=%d ts=%llu dps=(%.2f,%.2f,%.2f) acc=(%.2f,%.2f,%.2f)g\n",
+               imu->shm->dbg_batch_len, (unsigned long long)imu->shm->dbg_ts,
+               imu->shm->dbg_dps[0], imu->shm->dbg_dps[1], imu->shm->dbg_dps[2],
+               imu->shm->dbg_acc[0], imu->shm->dbg_acc[1], imu->shm->dbg_acc[2]);
         fflush(stdout);
     }
 
-    if (imu->mode == XREAL_DOF_OFF || !cal) {
+    if (imu->mode == XREAL_DOF_OFF || pkts == 0) {
         imu->smooth_dx = 0.0;
         imu->smooth_dy = 0.0;
         *out_dx = 0;
@@ -412,9 +408,8 @@ void xreal_imu_get_stats(struct xreal_imu *imu, uint64_t *packets, float *yaw_de
         return;
     }
     uint64_t pkts = 0;
-    int cal = 0;
     double yaw = 0.0, pitch = 0.0;
-    read_shm_snapshot(imu, &pkts, &cal, &yaw, &pitch);
+    read_shm_snapshot(imu, &pkts, &yaw, &pitch);
     if (packets) *packets = pkts;
     if (yaw_deg) *yaw_deg = (float)yaw;
     if (pitch_deg) *pitch_deg = (float)pitch;

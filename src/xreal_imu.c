@@ -1,11 +1,14 @@
 #include "xreal_imu.h"
 
 #include <dlfcn.h>
+#include <math.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -23,18 +26,19 @@
 
 #define GYRO_SCALE_DPS   (4000.0 / 8388608.0)
 #define ACC_SCALE_G      (32.0   / 8388608.0)
-#define PX_PER_DEG       36.0f
-#define FOLLOW_TAU_S     0.32f   /* Smooth Follow gaze catch-up time constant */
-#define FOLLOW_GAIN      0.35f   /* Gentle displacement so screen never whips away */
-#define FOLLOW_MAX_DEG   7.0f    /* Comfortable max lag angle in Smooth Follow */
-#define FOLLOW_SMOOTH_S  0.14f   /* Velvet over-damped glide (zero spring bounce) */
-#define ANCHOR_MAX_DEG   60.0f
-#define ANCHOR_SMOOTH_S  0.045f  /* Smooth, rock-solid Anchor with zero overshoot */
+#define PX_PER_DEG       36.0
+#define FOLLOW_TAU_S     0.32
+#define FOLLOW_GAIN      0.35
+#define FOLLOW_MAX_DEG   7.0
+#define FOLLOW_SMOOTH_S  0.10
+#define ANCHOR_MAX_DEG   60.0
+#define ANCHOR_SMOOTH_S  0.015
 
 struct imu_shm {
     volatile uint32_t seq;
     volatile int stop;
     volatile int ready;
+    volatile int tracking;
     volatile uint64_t packets;
     volatile double head_yaw;
     volatile double head_pitch;
@@ -49,14 +53,15 @@ struct imu_shm {
 struct xreal_imu {
     struct imu_shm *shm;
     pid_t child;
+    pthread_mutex_t lock;
     int mode;
 
     double anchor_yaw;
     double anchor_pitch;
     double smooth_dx;
     double smooth_dy;
-    double vel_dx;
-    double vel_dy;
+    double filtered_dx;
+    double filtered_dy;
     int64_t last_render_us;
     int logged_first;
 };
@@ -182,7 +187,8 @@ static void process_one_bsp(const uint8_t *p) {
 
 static void on_imu_batch_child(const void *data, int len) {
     struct imu_shm *shm = g_child_shm;
-    if (!shm || !data || len < 128) return;
+    if (!shm || !data || len < 128 ||
+        !__atomic_load_n(&shm->tracking, __ATOMIC_ACQUIRE)) return;
 
     if (shm->dbg_batch_len == 0) shm->dbg_batch_len = len;
 
@@ -219,13 +225,18 @@ static void run_imu_child(struct imu_shm *shm) {
     int (*stop)(void)  = dlsym(lib, "NRImuStop");
     if ((!set_cb_eis && !set_cb) || !start || !stop) _exit(2);
 
-    if (set_cb_eis) set_cb_eis(on_imu_batch_child);
-    if (set_cb)     set_cb(on_imu_batch_child);
-
     if (start() != 0) _exit(3);
     __atomic_store_n(&shm->ready, 1, __ATOMIC_RELEASE);
 
+    int subscribed = 0;
     while (!__atomic_load_n(&shm->stop, __ATOMIC_ACQUIRE)) {
+        int tracking = __atomic_load_n(&shm->tracking, __ATOMIC_ACQUIRE);
+        if (tracking != subscribed) {
+            void (*callback)(const void *, int) = tracking ? on_imu_batch_child : NULL;
+            if (set_cb_eis) set_cb_eis(callback);
+            if (set_cb) set_cb(callback);
+            subscribed = tracking;
+        }
         usleep(50000);
     }
 
@@ -263,12 +274,14 @@ struct xreal_imu *xreal_imu_start(void) {
     if (shm == MAP_FAILED) return NULL;
     memset(shm, 0, sizeof(*shm));
 
+    pid_t parent = getpid();
     pid_t pid = fork();
     if (pid < 0) {
         munmap(shm, 4096);
         return NULL;
     }
     if (pid == 0) {
+        if (prctl(PR_SET_PDEATHSIG, (long)SIGKILL, 0L, 0L, 0L) != 0 || getppid() != parent) _exit(1);
         run_imu_child(shm);
         _exit(0);
     }
@@ -286,7 +299,8 @@ struct xreal_imu *xreal_imu_start(void) {
     }
 
     struct xreal_imu *imu = calloc(1, sizeof(*imu));
-    if (!imu) {
+    if (!imu || pthread_mutex_init(&imu->lock, NULL) != 0) {
+        free(imu);
         kill(pid, SIGKILL);
         waitpid(pid, NULL, 0);
         munmap(shm, 4096);
@@ -323,32 +337,48 @@ void xreal_imu_stop(struct xreal_imu *imu) {
                imu->shm->dbg_bias[0], imu->shm->dbg_bias[1], imu->shm->dbg_bias[2]);
         munmap(imu->shm, 4096);
     }
+    pthread_mutex_destroy(&imu->lock);
     free(imu);
+}
+
+static void recenter_locked(struct xreal_imu *imu) {
+    uint64_t pkts = 0;
+    double yaw = 0.0, pitch = 0.0;
+    read_shm_snapshot(imu, &pkts, &yaw, &pitch);
+    imu->anchor_yaw = yaw;
+    imu->anchor_pitch = pitch;
+    imu->filtered_dx = imu->smooth_dx;
+    imu->filtered_dy = imu->smooth_dy;
+    imu->last_render_us = imu_now_us();
 }
 
 void xreal_imu_set_mode(struct xreal_imu *imu, int mode) {
     if (!imu) return;
-    uint64_t pkts = 0;
-    double yaw = 0.0, pitch = 0.0;
-    read_shm_snapshot(imu, &pkts, &yaw, &pitch);
+    pthread_mutex_lock(&imu->lock);
     imu->mode = mode;
-    imu->anchor_yaw = yaw;
-    imu->anchor_pitch = pitch;
     if (mode == XREAL_DOF_OFF) {
         imu->smooth_dx = 0.0;
         imu->smooth_dy = 0.0;
-        imu->vel_dx = 0.0;
-        imu->vel_dy = 0.0;
     }
+    recenter_locked(imu);
+    __atomic_store_n(&imu->shm->tracking, mode != XREAL_DOF_OFF, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&imu->lock);
 }
 
 void xreal_imu_recenter(struct xreal_imu *imu) {
     if (!imu) return;
-    uint64_t pkts = 0;
-    double yaw = 0.0, pitch = 0.0;
-    read_shm_snapshot(imu, &pkts, &yaw, &pitch);
-    imu->anchor_yaw = yaw;
-    imu->anchor_pitch = pitch;
+    pthread_mutex_lock(&imu->lock);
+    recenter_locked(imu);
+    pthread_mutex_unlock(&imu->lock);
+}
+
+/* Keep small offsets linear and ease into the limit with a continuous slope. */
+static double limit_follow(double angle) {
+    double knee = FOLLOW_MAX_DEG / 2.0;
+    double excess = dabs(angle) - knee;
+    if (excess <= 0.0) return angle;
+    double limited = FOLLOW_MAX_DEG - knee * (knee / (knee + excess));
+    return angle < 0.0 ? -limited : limited;
 }
 
 void xreal_imu_get_offset(struct xreal_imu *imu, int *out_dx, int *out_dy) {
@@ -357,10 +387,10 @@ void xreal_imu_get_offset(struct xreal_imu *imu, int *out_dx, int *out_dy) {
         *out_dy = 0;
         return;
     }
+    pthread_mutex_lock(&imu->lock);
     int64_t now = imu_now_us();
     double dt = (double)(now - imu->last_render_us) * 1e-6;
     imu->last_render_us = now;
-    if (dt < 0.0 || dt > 0.1) dt = 0.0167;
 
     uint64_t pkts = 0;
     double head_yaw = 0.0, head_pitch = 0.0;
@@ -380,46 +410,51 @@ void xreal_imu_get_offset(struct xreal_imu *imu, int *out_dx, int *out_dy) {
     if (imu->mode == XREAL_DOF_OFF || pkts == 0) {
         imu->smooth_dx = 0.0;
         imu->smooth_dy = 0.0;
-        imu->vel_dx = 0.0;
-        imu->vel_dy = 0.0;
+        imu->filtered_dx = 0.0;
+        imu->filtered_dy = 0.0;
         *out_dx = 0;
         *out_dy = 0;
+        pthread_mutex_unlock(&imu->lock);
         return;
     }
 
     double dyaw = head_yaw - imu->anchor_yaw;
     double dpitch = head_pitch - imu->anchor_pitch;
     double gain = 1.0;
-    double smooth_tau = (double)ANCHOR_SMOOTH_S;
+    double smooth_tau = ANCHOR_SMOOTH_S;
 
     if (imu->mode == XREAL_DOF_FOLLOW) {
-        double alpha = dt / ((double)FOLLOW_TAU_S + dt);
-        imu->anchor_yaw   += dyaw * alpha;
-        imu->anchor_pitch += dpitch * alpha;
-        dyaw   = dclamp(head_yaw - imu->anchor_yaw, -(double)FOLLOW_MAX_DEG, (double)FOLLOW_MAX_DEG);
-        dpitch = dclamp(head_pitch - imu->anchor_pitch, -(double)FOLLOW_MAX_DEG, (double)FOLLOW_MAX_DEG);
-        gain = (double)FOLLOW_GAIN;
-        smooth_tau = (double)FOLLOW_SMOOTH_S;
+        double decay = exp(-dt / FOLLOW_TAU_S);
+        imu->anchor_yaw = head_yaw - dyaw * decay;
+        imu->anchor_pitch = head_pitch - dpitch * decay;
+        dyaw   = limit_follow(dyaw * decay);
+        dpitch = limit_follow(dpitch * decay);
+        gain = FOLLOW_GAIN;
+        smooth_tau = FOLLOW_SMOOTH_S;
     } else {
-        dyaw   = dclamp(dyaw, -(double)ANCHOR_MAX_DEG, (double)ANCHOR_MAX_DEG);
-        dpitch = dclamp(dpitch, -(double)ANCHOR_MAX_DEG, (double)ANCHOR_MAX_DEG);
+        dyaw   = dclamp(dyaw, -ANCHOR_MAX_DEG, ANCHOR_MAX_DEG);
+        dpitch = dclamp(dpitch, -ANCHOR_MAX_DEG, ANCHOR_MAX_DEG);
     }
 
     /* FLU frame: turning head left (+dyaw) shifts anchored image right (+dx);
      * nodding head down (+dpitch) shifts anchored image up (-dy). */
-    double target_dx =  dyaw * (double)PX_PER_DEG * gain;
-    double target_dy = -dpitch * (double)PX_PER_DEG * gain;
+    double target_dx =  dyaw * PX_PER_DEG * gain;
+    double target_dy = -dpitch * PX_PER_DEG * gain;
 
-    /* Two-stage cascaded over-damped low-pass filter:
-     * S-curve velvet start/stop with strictly ZERO spring bounce or overshoot. */
-    double a = dt / (smooth_tau + dt);
-    imu->vel_dx    += (target_dx - imu->vel_dx) * a;
-    imu->vel_dy    += (target_dy - imu->vel_dy) * a;
-    imu->smooth_dx += (imu->vel_dx - imu->smooth_dx) * a;
-    imu->smooth_dy += (imu->vel_dy - imu->smooth_dy) * a;
+    /* Exact step of two cascaded low-pass stages for a held target. */
+    double elapsed = dt / smooth_tau;
+    double decay = exp(-elapsed);
+    double cross = elapsed * decay;
+    double error_x = imu->filtered_dx - target_dx;
+    double error_y = imu->filtered_dy - target_dy;
+    imu->smooth_dx = target_dx + (imu->smooth_dx - target_dx) * decay + error_x * cross;
+    imu->smooth_dy = target_dy + (imu->smooth_dy - target_dy) * decay + error_y * cross;
+    imu->filtered_dx = target_dx + error_x * decay;
+    imu->filtered_dy = target_dy + error_y * decay;
 
     *out_dx = (int)(imu->smooth_dx >= 0.0 ? imu->smooth_dx + 0.5 : imu->smooth_dx - 0.5);
     *out_dy = (int)(imu->smooth_dy >= 0.0 ? imu->smooth_dy + 0.5 : imu->smooth_dy - 0.5);
+    pthread_mutex_unlock(&imu->lock);
 }
 
 void xreal_imu_get_stats(struct xreal_imu *imu, uint64_t *packets, float *yaw_deg, float *pitch_deg) {

@@ -10,17 +10,20 @@ ROOT = Path(__file__).resolve().parent
 STUBS = [
     ('libc.so.6', 'GLIBC_2.17', [
         '__libc_start_main', 'printf', 'puts', 'fflush', 'stdout', 'malloc', 'calloc', 'free',
-        'memset', 'memcpy', 'strcmp', 'strlen', 'strrchr', 'strtol', 'open', 'read', 'write',
+        'memset', 'memcpy', 'strcmp', 'strncmp', 'strlen', 'strrchr', 'strtol', 'open', 'read', 'write',
         'close', 'usleep',
-        'mkdtemp', 'snprintf', 'unlink', 'rmdir', 'pipe', 'poll', 'fork', 'waitpid',
-        'fcntl', 'kill', '_exit', 'alarm', 'opendir', 'readdir', 'closedir',
+        'mkdtemp', 'snprintf', 'unlink', 'rmdir', 'pipe', 'poll', 'fork', 'getpid', 'getppid', 'prctl', 'waitpid',
+        'fcntl', 'flock', 'kill', '_exit', 'execl', 'execv', 'alarm', 'opendir', 'readdir', 'closedir',
         'ioctl', 'signal', 'clock_gettime', '__errno_location', 'mmap', 'munmap',
     ]),
     ('libdl.so.2', 'GLIBC_2.17', ['dlopen', 'dlsym', 'dlerror']),
+    ('libm.so.6', 'GLIBC_2.17', ['exp']),
     ('libpthread.so.0', 'GLIBC_2.17', [
         'pthread_create', 'pthread_join',
         'pthread_mutex_init', 'pthread_mutex_destroy', 'pthread_mutex_lock', 'pthread_mutex_unlock',
-        'pthread_cond_init', 'pthread_cond_destroy', 'pthread_cond_wait', 'pthread_cond_broadcast',
+        'pthread_cond_init', 'pthread_cond_destroy', 'pthread_cond_wait', 'pthread_cond_timedwait',
+        'pthread_cond_broadcast', 'pthread_condattr_init', 'pthread_condattr_destroy',
+        'pthread_condattr_setclock',
     ]),
     ('libavformat.so.60', 'LIBAVFORMAT_60', [
         'avformat_open_input', 'avformat_find_stream_info', 'avformat_close_input',
@@ -36,7 +39,7 @@ STUBS = [
     ]),
     ('libswscale.so.7', 'LIBSWSCALE_7', ['sws_getCachedContext', 'sws_scale', 'sws_freeContext']),
     ('libavutil.so.58', 'LIBAVUTIL_58', [
-        'av_frame_alloc', 'av_frame_free', 'av_rescale_q', 'av_rescale_rnd', 'av_fast_malloc', 'av_free',
+        'av_frame_alloc', 'av_frame_free', 'av_dict_set', 'av_dict_free', 'av_rescale_q', 'av_rescale_rnd', 'av_fast_malloc', 'av_free',
     ]),
     ('libswresample.so.4', 'LIBSWRESAMPLE_4', [
         'swr_alloc_set_opts2', 'swr_init', 'swr_close', 'swr_free', 'swr_get_out_samples', 'swr_convert',
@@ -92,14 +95,17 @@ def main():
     p.add_argument('--clang', default='clang')
     p.add_argument('--sysroot', default='/usr/aarch64-linux-gnu')
     p.add_argument('--ffmpeg-inc', default='/usr/include')
-    p.add_argument('--output', type=Path, default=ROOT / 'dist/xreal_miniplay')
+    p.add_argument('--launcher', action='store_true', help='build the standalone runner for the installed player')
+    p.add_argument('--output', type=Path)
     args = p.parse_args()
-    args.output.parent.mkdir(parents=True, exist_ok=True)
+    output = args.output or ROOT / ('dist/xreal_standalone' if args.launcher else 'dist/xreal_miniplay')
+    libraries = STUBS[:1] if args.launcher else STUBS
+    output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
         stubs = td_path / 'stubs'
         stubs.mkdir()
-        for soname, ver, syms in STUBS:
+        for soname, ver, syms in libraries:
             make_stub(args.clang, stubs, soname, ver, syms)
         crt = td_path / 'crt_start.c'
         crt.write_text(CRT_START)
@@ -107,11 +113,15 @@ def main():
         ff_inc = td_path / 'ff_inc'
         ff_inc.mkdir()
         search_dirs = [Path(args.ffmpeg_inc), Path('/usr/include/x86_64-linux-gnu'), Path('/usr/include/aarch64-linux-gnu'), Path('/usr/include')]
-        for sub in ('libavcodec', 'libavformat', 'libavutil', 'libswscale', 'libswresample'):
-            src = next((d / sub for d in search_dirs if (d / sub).is_dir()), None)
-            if src is None:
-                raise FileNotFoundError(f'Missing FFmpeg header directory: {sub}')
-            (ff_inc / sub).symlink_to(src)
+        if args.launcher:
+            sources = ['xreal_standalone.c', 'xreal_display_session.c']
+        else:
+            sources = ['xreal_miniplay.c', 'xreal_audio.c', 'xreal_scale.c', 'xreal_vdec.c', 'xreal_imu.c']
+            for sub in ('libavcodec', 'libavformat', 'libavutil', 'libswscale', 'libswresample'):
+                src = next((d / sub for d in search_dirs if (d / sub).is_dir()), None)
+                if src is None:
+                    raise FileNotFoundError(f'Missing FFmpeg header directory: {sub}')
+                (ff_inc / sub).symlink_to(src)
         subprocess.run([
             args.clang, '--target=aarch64-linux-gnu', '-std=gnu17', '-O2', '-nostdlib',
             '-fuse-ld=lld', '-Wall', '-Wextra', '-Werror',
@@ -121,15 +131,12 @@ def main():
             '-Wl,--dynamic-linker,/lib/ld-linux-aarch64.so.1',
             '-Wl,--disable-new-dtags,-rpath,/usrdata/pilot/bin:/lib:/usr/lib',
             '-Wl,--no-undefined',
-            str(crt), str(ROOT / 'src/xreal_miniplay.c'), str(ROOT / 'src/xreal_audio.c'),
-            str(ROOT / 'src/xreal_scale.c'),
-            str(ROOT / 'src/xreal_vdec.c'),
-            str(ROOT / 'src/xreal_imu.c'),
+            str(crt), *[str(ROOT / 'src' / source) for source in sources],
             '-L', str(stubs),
-            *[f'-l:{soname}' for soname, _, _ in STUBS],
-            '-o', str(args.output),
+            *[f'-l:{soname}' for soname, _, _ in libraries],
+            '-o', str(output),
         ], check=True)
-    print(f'Built {args.output} ({args.output.stat().st_size} bytes)')
+    print(f'Built {output} ({output.stat().st_size} bytes)')
 
 
 if __name__ == '__main__':

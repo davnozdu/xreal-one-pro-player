@@ -28,8 +28,9 @@ jobs:
       - name: Build xreal_miniplay (ARM64)
         run: |
           python3 build.py --clang clang --output dist/xreal_miniplay
-          file dist/xreal_miniplay
-          sha256sum dist/xreal_miniplay > dist/SHA256SUMS.txt
+          python3 build.py --clang clang --launcher --output dist/xreal_standalone
+          file dist/xreal_miniplay dist/xreal_standalone
+          (cd dist && sha256sum xreal_miniplay xreal_standalone > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
       - name: Publish release
@@ -37,5 +38,6 @@ jobs:
         with:
           files: |
             dist/xreal_miniplay
+            dist/xreal_standalone
             dist/SHA256SUMS.txt
           body_path: .github/release-body.md

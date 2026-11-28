@@ -1,0 +1,36 @@
+#ifndef XREAL_STREAM_IO_H
+#define XREAL_STREAM_IO_H
+
+#include <stdint.h>
+
+/* Pipe ABI used by the native XREAL launcher. Each record fits in PIPE_BUF. */
+enum { STREAM_PAUSE = 1, STREAM_RESUME, STREAM_SEEK, STREAM_VOLUME, STREAM_STOP };
+enum { STREAM_STARTING = 0, STREAM_PLAYING, STREAM_PAUSED, STREAM_ENDED, STREAM_STOPPED, STREAM_ERROR };
+struct stream_command {
+    int64_t value;
+    int32_t operation;
+    int32_t reserved;
+};
+struct stream_status {
+    int64_t position_ms, duration_ms;
+    int32_t phase, volume, width, height;
+    int32_t seekable, reserved;
+};
+_Static_assert(sizeof(struct stream_command) == 16, "stream control ABI");
+_Static_assert(sizeof(struct stream_status) == 40, "stream status ABI");
+
+#ifdef XREAL_MEDIA_INPUT
+#include <string.h>
+#include <libavformat/avformat.h>
+static inline int xreal_open_media(AVFormatContext **format, const char *path) {
+    AVDictionary *options = 0;
+    if (!strncmp(path, "http://", 7) || !strncmp(path, "https://", 8)) {
+        av_dict_set(&options, "rw_timeout", "12000000", 0);
+        av_dict_set(&options, "protocol_whitelist", "http,https,tcp,tls,crypto", 0);
+    }
+    int result = avformat_open_input(format, path, 0, &options);
+    av_dict_free(&options);
+    return result;
+}
+#endif
+#endif

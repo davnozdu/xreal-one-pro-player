@@ -1,4 +1,6 @@
 #include "xreal_audio.h"
+#define XREAL_MEDIA_INPUT
+#include "xreal_stream_io.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -7,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -69,7 +72,7 @@ static int open_audio(struct xreal_audio **out, const char *path) {
     if (!a) return -1;
     a->skip_until_us = AV_NOPTS_VALUE;
     int result = -1;
-    if (avformat_open_input(&a->format, path, NULL, NULL) < 0 ||
+    if (xreal_open_media(&a->format, path) < 0 ||
         avformat_find_stream_info(a->format, NULL) < 0) goto fail;
     const AVCodec *decoder = NULL;
     int index = av_find_best_stream(a->format, AVMEDIA_TYPE_AUDIO, -1, -1, &decoder, 0);
@@ -347,8 +350,10 @@ int xreal_audio_start(struct xreal_audio_worker *worker, const char *path) {
         close(control[1]);
         return -1;
     }
+    pid_t parent = getpid();
     pid_t pid = fork();
     if (pid == 0) {
+        if (prctl(PR_SET_PDEATHSIG, (long)SIGKILL, 0L, 0L, 0L) != 0 || getppid() != parent) _exit(1);
         close(control[1]);
         close(startup[0]);
         int status = run_worker(control[0], startup[1], path);
@@ -359,7 +364,8 @@ int xreal_audio_start(struct xreal_audio_worker *worker, const char *path) {
     close(startup[1]);
     struct pollfd event = {.fd = startup[0], .events = POLLIN};
     int result = -1;
-    if (pid > 0 && poll(&event, 1, 3000) > 0) {
+    int startup_ms = !strncmp(path, "http://", 7) || !strncmp(path, "https://", 8) ? 15000 : 3000;
+    if (pid > 0 && poll(&event, 1, startup_ms) > 0) {
         if (read(startup[0], &result, sizeof(result)) != sizeof(result)) result = -1;
     }
     close(startup[0]);

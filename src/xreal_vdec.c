@@ -40,7 +40,7 @@ _Static_assert(sizeof(struct decoder_packet) == 56, "decoder packet ABI");
 _Static_assert(sizeof(struct decoder_frame) == 56, "decoder frame ABI");
 _Static_assert(offsetof(struct frame_metadata, stride_y) == 0x70, "decoder metadata ABI");
 
-enum { VDEC_REORDER_DEPTH = 4, VDEC_READY_CAP = 3, VDEC_SLOTS = 8 };
+enum { VDEC_REORDER_DEPTH = 4, VDEC_READY_CAP = 3, VDEC_SLOTS = 8, VDEC_LOOKAHEAD = 16 };
 
 struct vdec_slot {
     int64_t pts;
@@ -54,6 +54,10 @@ struct xreal_vdec {
     AVStream *stream;
     AVBSFContext *filter;
     AVPacket *packet;
+    AVPacket *ahead[VDEC_LOOKAHEAD];
+    int ahead_head, ahead_count, ahead_limit, input_eof;
+    int64_t timestamps[VDEC_LOOKAHEAD + VDEC_SLOTS];
+    int timestamp_count;
     struct vdec_slot slots[VDEC_SLOTS];
     int queue[VDEC_SLOTS];
     int ready_q[VDEC_READY_CAP];
@@ -151,6 +155,7 @@ void xreal_vdec_close(struct xreal_vdec *d) {
         pthread_mutex_destroy(&d->lock);
     }
     for (int i = 0; i < VDEC_SLOTS; i++) free(d->slots[i].y);
+    for (int i = 0; i < d->ahead_limit; i++) av_packet_free(&d->ahead[i]);
     av_bsf_free(&d->filter);
     av_packet_free(&d->packet);
     free(d);
@@ -167,6 +172,11 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
     d->stream = stream;
     d->width = params->width;
     d->height = params->height;
+    d->ahead_limit = params->video_delay > 0 ? VDEC_LOOKAHEAD : 4;
+    for (int i = 0; i < d->ahead_limit; i++) {
+        d->ahead[i] = av_packet_alloc();
+        if (!d->ahead[i]) goto fail;
+    }
     d->reorder_depth = (reorder_depth >= 1 && reorder_depth <= VDEC_REORDER_DEPTH) ? reorder_depth : VDEC_REORDER_DEPTH;
     d->current_slot = -1;
     size_t y_bytes = (size_t)d->width * (size_t)d->height;
@@ -180,7 +190,8 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
     }
     d->bitrate = 5000000;
     if (params->bit_rate > 0 && params->bit_rate < 40000000) d->bitrate = (int)params->bit_rate;
-    double fps = av_q2d(stream->avg_frame_rate);
+    AVRational rate = stream->avg_frame_rate.num > 0 ? stream->avg_frame_rate : stream->r_frame_rate;
+    double fps = rate.den > 0 ? av_q2d(rate) : 0;
     d->fps = fps >= 1 && fps <= 120 ? (int)(fps + 0.5) : 30;
     d->packet = av_packet_alloc();
     if (!d->packet || av_bsf_alloc(bsf, &d->filter) < 0 ||
@@ -225,8 +236,8 @@ fail:
     return NULL;
 }
 
-static int send_packet(struct xreal_vdec *d, AVFormatContext *format) {
-    int result = av_bsf_receive_packet(d->filter, d->packet);
+static int read_packet(struct xreal_vdec *d, AVFormatContext *format, AVPacket *output) {
+    int result = av_bsf_receive_packet(d->filter, output);
     while (result == AVERROR(EAGAIN)) {
         do {
             av_packet_unref(d->packet);
@@ -234,23 +245,55 @@ static int send_packet(struct xreal_vdec *d, AVFormatContext *format) {
         } while (result == 0 && d->packet->stream_index != d->stream->index);
         if (result < 0 && result != AVERROR_EOF) return -1;
         if (av_bsf_send_packet(d->filter, result == AVERROR_EOF ? NULL : d->packet) < 0) return -1;
-        result = av_bsf_receive_packet(d->filter, d->packet);
+        result = av_bsf_receive_packet(d->filter, output);
     }
-    if (result == AVERROR_EOF) {
+    return result;
+}
+
+static int send_packet(struct xreal_vdec *d, AVFormatContext *format) {
+    while (!d->input_eof && d->ahead_count < d->ahead_limit) {
+        int tail = (d->ahead_head + d->ahead_count) % d->ahead_limit;
+        int result = read_packet(d, format, d->ahead[tail]);
+        if (result == AVERROR_EOF) {
+            d->input_eof = 1;
+            break;
+        }
+        if (result < 0 || d->timestamp_count >= VDEC_LOOKAHEAD + VDEC_SLOTS) return -1;
+        d->timestamps[d->timestamp_count++] = d->ahead[tail]->pts;
+        d->ahead_count++;
+    }
+    if (d->ahead_count == 0) {
         /* The firmware may reject an empty packet. Retrieve buffered pictures
          * until AcquireFrameBuffer reports the queue is empty. */
         finish_decoder(d);
         return 0;
     }
-    if (result < 0) return -1;
+    AVPacket *source = d->ahead[d->ahead_head];
     const struct decoder_packet packet = {
-        .pts = d->packet->pts, .data = d->packet->data, .size = (uint32_t)d->packet->size,
+        .pts = source->pts, .data = source->data, .size = (uint32_t)source->size,
     };
-    result = d->send(d->handle, &packet);
-    av_packet_unref(d->packet);
+    int result = d->send(d->handle, &packet);
+    av_packet_unref(source);
+    d->ahead_head = (d->ahead_head + 1) % d->ahead_limit;
+    d->ahead_count--;
     if (result != 0) return -1;
     d->pending++;
     return 1;
+}
+
+/* The firmware outputs pictures in display order but can echo decode-order PTS.
+ * Match each output picture to the earliest presentation timestamp in the input
+ * window. The lookahead stays in compressed memory and does not grow the HW pool. */
+static int64_t picture_timestamp(struct xreal_vdec *d, int64_t fallback) {
+    if (d->timestamp_count == 0) return fallback;
+    int best = 0;
+    for (int i = 1; i < d->timestamp_count; i++) {
+        if (d->timestamps[i] != AV_NOPTS_VALUE &&
+            (d->timestamps[best] == AV_NOPTS_VALUE || d->timestamps[i] < d->timestamps[best])) best = i;
+    }
+    int64_t timestamp = d->timestamps[best];
+    d->timestamps[best] = d->timestamps[--d->timestamp_count];
+    return timestamp != AV_NOPTS_VALUE ? timestamp : fallback;
 }
 
 static void copy_plane(uint8_t *dst, const uint8_t *src, int dst_stride, int src_stride, int rows) {
@@ -306,21 +349,20 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
     const uint8_t *src2 = m->planes[2];
     uint8_t *cached = NULL;
     uint32_t cached_sz = 0;
+    /* The firmware can report the full physical allocation but omit its virtual base.
+     * In that layout the luma plane is the first byte of the allocation. */
+    uintptr_t base = (uintptr_t)(hw.contiguous ? hw.contiguous : src0);
+    uint64_t y_bytes = (uint64_t)m->stride_y * m->height;
+    uint64_t uv_bytes = (uint64_t)m->stride_uv * ((m->height + 1) / 2);
     if (d->mmap_cache && d->munmap_cache && d->invalid_cache_pa &&
         hw.physical_address >= 0x33000000ULL &&
-        hw.size >= (uint64_t)m->stride_y * m->height * 3 / 2 &&
-        hw.size <= 16U * 1024U * 1024U &&
-        hw.contiguous &&
-        m->planes[0] >= hw.contiguous &&
-        m->planes[1] >= hw.contiguous &&
-        m->planes[2] >= hw.contiguous) {
-        ptrdiff_t off0 = m->planes[0] - hw.contiguous;
-        ptrdiff_t off1 = m->planes[1] - hw.contiguous;
-        ptrdiff_t off2 = m->planes[2] - hw.contiguous;
-        if (off0 >= 0 && off1 >= 0 && off2 >= 0 &&
-            (uint64_t)off0 < hw.size &&
-            (uint64_t)off1 < hw.size &&
-            (uint64_t)off2 < hw.size) {
+        hw.size >= y_bytes + 2 * uv_bytes && hw.size <= 16U * 1024U * 1024U &&
+        (uintptr_t)src0 >= base && (uintptr_t)src1 >= base && (uintptr_t)src2 >= base) {
+        uint64_t off0 = (uintptr_t)src0 - base;
+        uint64_t off1 = (uintptr_t)src1 - base;
+        uint64_t off2 = (uintptr_t)src2 - base;
+        if (off0 <= hw.size - y_bytes && off1 <= hw.size - uv_bytes && off2 <= hw.size - uv_bytes &&
+            (hw.contiguous || (off1 >= y_bytes && off2 >= off1 + uv_bytes))) {
             uint32_t sz = (uint32_t)hw.size;
             void *v = d->mmap_cache(hw.physical_address, sz);
             if (v && v != (void *)-1) {
@@ -348,7 +390,7 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
     copy_plane(s->y, src0, d->width, (int)m->stride_y, d->height);
     copy_plane(s->u, src1, uv_w, (int)m->stride_uv, uv_h);
     copy_plane(s->v, src2, uv_w, (int)m->stride_uv, uv_h);
-    s->pts = hw.pts;
+    s->pts = picture_timestamp(d, hw.pts);
     s->in_use = 1;
 
     if (cached) d->munmap_cache(cached, cached_sz);
@@ -463,6 +505,8 @@ int xreal_vdec_reset(struct xreal_vdec *d) {
     d->active = 0;
     av_bsf_flush(d->filter);
     av_packet_unref(d->packet);
+    for (int i = 0; i < d->ahead_limit; i++) av_packet_unref(d->ahead[i]);
+    d->ahead_count = d->ahead_head = d->timestamp_count = d->input_eof = 0;
     d->pending = d->eof = 0;
     return start_decoder(d);
 }

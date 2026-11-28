@@ -6,8 +6,10 @@
  *     (/usrdata/pilot/bin/libavformat.so.60, libavcodec.so.60, libswscale.so.7, libavutil.so.58).
  *   - Renders directly onto both OLED eyes at 1920x1080 using the hardware OSD.
  *   - Temple button controls via /dev/input/event0 (gpio-keys, exclusive EVIOCGRAB):
- *       Center (KEY_MODE = 373, short press) : Pause / Resume
- *       Center (long press >= 1.2s) or 431   : Quit cleanly
+ *       Center (KEY_MODE = 373, short press) : Pause / Resume or select in the menu
+ *       ALT (431, short press)               : Pause / Resume
+ *       Center or ALT (double press)         : Open / close the player menu
+ *       Center or ALT (long press >= 1.2s)   : Quit cleanly
  *       Up     (KEY_UP   = 103)              : Seek +10 s
  *       Down   (KEY_DOWN = 108)              : Seek -10 s
  */
@@ -152,7 +154,7 @@ struct player_config {
 };
 
 static struct player_config g_cfg = {
-    .volume = 80, .seek_step = 10, .updown_mode = 0, .stretch = 0, .rgb565 = 1,
+    .volume = 80, .seek_step = 10, .updown_mode = 1, .stretch = 0, .rgb565 = 1,
     .dof_mode = XREAL_DOF_FOLLOW, .screen_pct = 85,
 };
 
@@ -246,7 +248,7 @@ static void save_config(void) {
     close(fd);
 }
 
-static int open_display(struct display *d, int native_yuv, int req_w, int req_h) {
+static int open_display(struct display *d, int native_yuv, int req_w, int req_h, int phone_stream) {
     void *library = dlopen("/lib/libdisplayservice.so", RTLD_NOW | RTLD_GLOBAL);
     if (!library) {
         printf("Cannot load libdisplayservice: %s\n", dlerror());
@@ -298,8 +300,9 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h)
     uint32_t bpp = d->rgb565 ? 2u : 4u;
     d->frame_bytes = (uint32_t)d->width * (uint32_t)d->height * bpp;
 
-    /* Leave more contiguous MMZ space for full-HD decoder reference frames. */
-    d->num_buffers = d->rgb565 ? ((int64_t)req_w * req_h > 1280 * 720 ? 2 : OSD_MAX_BUFFERS) : 2;
+    /* Keep MMZ available for the reference frames of streamed H.264 profiles. */
+    int reserve_decoder_memory = phone_stream || (int64_t)req_w * req_h > 1280 * 720;
+    d->num_buffers = d->rgb565 && !reserve_decoder_memory ? OSD_MAX_BUFFERS : 2;
     struct display_pool_config config = {.block_size = d->frame_bytes, .block_count = (uint32_t)d->num_buffers};
     d->pool = create_pool(&config);
     if (d->pool < 0 && d->num_buffers > 2) {
@@ -467,6 +470,7 @@ static int set_cpu_max_freq(const char *freq_khz, char *saved, size_t saved_sz) 
             close(rfd);
             if (n > 0) saved[n] = '\0';
         }
+        if (!saved[0]) return -1;
     }
     int wfd = open(path, O_WRONLY);
     if (wfd < 0) return -1;
@@ -659,7 +663,7 @@ static void draw_menu(struct display *d, const struct btn_state *b, const struct
     int x = (d->width - w) / 2, y = (d->height - h) / 2;
     fill_panel(d, x - 4, y - 4, w + 8, h + 8, 200);
     fill_panel(d, x, y, w, h, 22);
-    draw_text(d, x + 36, y + 22, "XREAL MENU (3x ALT=EXIT)", 30);
+    draw_text(d, x + 36, y + 22, "XREAL MENU (2x X/ALT=CLOSE)", 30);
     fill_panel(d, x + 24, y + 58, w - 48, 3, 120);
 
     char lines[MENU_ITEMS][40];
@@ -702,13 +706,21 @@ static void draw_menu(struct display *d, const struct btn_state *b, const struct
     }
 }
 
+static void toggle_pause(struct btn_state *b) {
+    b->paused = !b->paused;
+    printf("[btn] %s\n", b->paused ? "PAUSED" : "RESUMED");
+    fflush(stdout);
+}
+
+static void toggle_menu(struct btn_state *b, const char *button) {
+    b->menu_open = !b->menu_open;
+    b->menu_edit_vol = 0;
+    b->ui_dirty = 1;
+    printf("[menu] %s (%s)\n", b->menu_open ? "OPEN" : "CLOSE", button);
+    fflush(stdout);
+}
+
 static void handle_single_mode_tap(struct btn_state *b) {
-    if (!b->menu_open) {
-        b->paused = !b->paused;
-        printf("[btn] %s\n", b->paused ? "PAUSED" : "RESUMED");
-        fflush(stdout);
-        return;
-    }
     if (b->menu_cursor == 2) {
         xreal_imu_recenter(g_imu);
         b->menu_open = 0;
@@ -772,11 +784,14 @@ static void poll_buttons(struct btn_state *b) {
                     if (b->mode_taps >= 3) {
                         b->mode_taps = 0;
                         b->mode_tap_deadline = 0;
-                        b->menu_open = !b->menu_open;
-                        b->menu_edit_vol = 0;
-                        b->ui_dirty = 1;
-                        printf("[menu] %s\n", b->menu_open ? "OPEN" : "CLOSE");
-                        fflush(stdout);
+                        if (!b->menu_open) {
+                            xreal_imu_recenter(g_imu);
+                            snprintf(b->hud_text, sizeof(b->hud_text), "RECENTERED");
+                            b->hud_until = now + 1200000LL;
+                            b->ui_dirty = 1;
+                            puts("[btn] triple-tap recenter");
+                            fflush(stdout);
+                        }
                     }
                 }
             }
@@ -847,14 +862,10 @@ static void poll_buttons(struct btn_state *b) {
         b->mode_taps = 0;
         b->mode_tap_deadline = 0;
         if (taps == 1) {
-            handle_single_mode_tap(b);
-        } else if (taps == 2 && !b->menu_open) {
-            xreal_imu_recenter(g_imu);
-            snprintf(b->hud_text, sizeof(b->hud_text), "RECENTERED");
-            b->hud_until = now + 1200000LL;
-            b->ui_dirty = 1;
-            puts("[btn] double-tap recenter");
-            fflush(stdout);
+            if (b->menu_open) handle_single_mode_tap(b);
+            else toggle_pause(b);
+        } else if (taps == 2) {
+            toggle_menu(b, "X");
         }
     }
     if (b->alt_taps > 0 && now >= b->alt_tap_deadline) {
@@ -862,11 +873,9 @@ static void poll_buttons(struct btn_state *b) {
         b->alt_taps = 0;
         b->alt_tap_deadline = 0;
         if (taps == 1) {
-            b->menu_open = !b->menu_open;
-            b->menu_edit_vol = 0;
-            b->ui_dirty = 1;
-            printf("[menu] %s (alt)\n", b->menu_open ? "OPEN" : "CLOSE");
-            fflush(stdout);
+            toggle_pause(b);
+        } else if (taps == 2) {
+            toggle_menu(b, "ALT");
         } else if (taps == 3) {
             /* Give the standalone watcher a chance to see a continued five-tap gesture. */
             puts("[btn] alt triple-click quit");
@@ -879,6 +888,26 @@ static void poll_buttons(struct btn_state *b) {
         printf("[btn] long-press quit\n");
         fflush(stdout);
         g_quit = 1;
+    }
+}
+
+static void wait_for_oled_boot(struct btn_state *buttons) {
+    /* USB becomes available before the OLED is ready after a boot without DP.
+     * Attempting to enable the OSD channel in that window can wedge the firmware. */
+    const int64_t ready_at_us = 35000000LL;
+    if (now_us() >= ready_at_us) return;
+    int fd = open("/sys/devices/platform/soc/a0a0000.dp/dprx_video_attrs/fps", O_RDONLY);
+    if (fd < 0) return;
+    char fps[16] = {0};
+    ssize_t size = read(fd, fps, sizeof(fps) - 1);
+    close(fd);
+    if (size <= 0 || strtol(fps, NULL, 10) > 0) return;
+
+    puts("Waiting for the OLED to initialize after boot without DisplayPort");
+    fflush(stdout);
+    while (!g_quit && now_us() < ready_at_us) {
+        poll_buttons(buttons);
+        if (!g_quit) usleep(100000);
     }
 }
 
@@ -904,16 +933,25 @@ struct video {
     int64_t origin_us;
 };
 
-static int open_video(struct video *v, const char *path, int prefer_hardware, int reorder_depth, int phone_stream) {
+static int open_video(struct video *v, const char *path, int prefer_hardware, int reorder_depth,
+                      int *stream_retry) {
     if (xreal_open_media(&v->format, path) < 0 ||
         avformat_find_stream_info(v->format, NULL) < 0) return -1;
     const AVCodec *decoder = NULL;
-    int index = av_find_best_stream(v->format, AVMEDIA_TYPE_VIDEO, -1, -1, &decoder, 0);
+    int index = av_find_best_stream(v->format, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     if (index < 0) return -1;
     v->stream = v->format->streams[index];
-    if (phone_stream && (v->stream->codecpar->width > OLED_WIDTH || v->stream->codecpar->height > OLED_HEIGHT)) {
-        puts("Phone stream exceeds the OLED resolution. Reduce the source on Android before playing.");
+    AVCodecParameters *params = v->stream->codecpar;
+    if (stream_retry && (params->width > OLED_WIDTH || params->height > OLED_HEIGHT)) {
+        *stream_retry = STREAM_NEEDS_SCALE;
         return -1;
+    }
+    if (params->codec_id == AV_CODEC_ID_AV1) {
+        /* FFmpeg 6's native AV1 decoder needs a hardware backend absent on this target. */
+        decoder = avcodec_find_decoder_by_name("libdav1d");
+        if (!decoder) decoder = avcodec_find_decoder_by_name("libaom-av1");
+    } else {
+        decoder = avcodec_find_decoder(params->codec_id);
     }
     v->origin_us = v->format->start_time == AV_NOPTS_VALUE ? 0 : v->format->start_time;
     v->frame = av_frame_alloc();
@@ -922,12 +960,37 @@ static int open_video(struct video *v, const char *path, int prefer_hardware, in
         v->hardware_decoder = xreal_vdec_open(v->stream, reorder_depth);
         if (v->hardware_decoder) return 0;
     }
+    if (!decoder) {
+        if (stream_retry) *stream_retry = STREAM_NEEDS_CODEC;
+        return -1;
+    }
+    printf("Software video decoder: %dx%d\n", v->stream->codecpar->width, v->stream->codecpar->height);
     v->codec = avcodec_alloc_context3(decoder);
     v->packet = av_packet_alloc();
     if (!v->codec || !v->packet || !v->frame ||
         avcodec_parameters_to_context(v->codec, v->stream->codecpar) < 0) return -1;
     v->codec->thread_count = 4;
-    return avcodec_open2(v->codec, decoder, NULL);
+    int result = avcodec_open2(v->codec, decoder, NULL);
+    if (result == AVERROR(ENOSYS) && stream_retry) *stream_retry = STREAM_NEEDS_CODEC;
+    return result;
+}
+
+static void report_audio_tracks(const AVFormatContext *format, int fd) {
+    int ordinal = 0, count = 0;
+    for (unsigned i = 0; i < format->nb_streams && count < STREAM_MAX_AUDIO_TRACKS; i++) {
+        const AVStream *stream = format->streams[i];
+        if (stream->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) continue;
+        struct stream_audio_info info = {.ordinal = ++ordinal, .kind = STREAM_AUDIO_INFO};
+        if (!avcodec_find_decoder(stream->codecpar->codec_id)) continue;
+        const AVDictionaryEntry *language = av_dict_get(stream->metadata, "language", NULL, 0);
+        const AVDictionaryEntry *title = av_dict_get(stream->metadata, "title", NULL, 0);
+        if (language) snprintf(info.language, sizeof(info.language), "%s", language->value);
+        if (title) snprintf(info.title, sizeof(info.title), "%s", title->value);
+        if (write(fd, &info, sizeof(info)) != sizeof(info)) break;
+        count++;
+    }
+    const struct stream_audio_info end = {.kind = STREAM_AUDIO_INFO};
+    (void)write(fd, &end, sizeof(end));
 }
 
 static void close_video(struct video *v) {
@@ -1270,9 +1333,58 @@ struct playback {
     struct video_presenter presenter;
     const char *title;
     int64_t duration, progress_until;
-    int have_frame, stream_status, stream_width, stream_height, stream_seekable;
+    int have_frame, stream_status, stream_width, stream_height, stream_seekable, stream_retry;
     int64_t stream_report_at, stream_position;
+    int adaptive_cpu, cpu_step, cpu_floor;
+    int64_t cpu_headroom_since;
 };
+
+static const char *const playback_frequencies[] = {
+    "1128000\n", "1272000\n", "1416000\n", "1584000\n",
+};
+enum { CPU_IDLE = 1, CPU_FAST = sizeof(playback_frequencies) / sizeof(playback_frequencies[0]) - 1 };
+
+static void playback_cpu_step(struct playback *p, int step) {
+    if (!p->adaptive_cpu || p->cpu_step == step) return;
+    int64_t start = now_us();
+    if (set_cpu_max_freq(playback_frequencies[step], NULL, 0) != 0) {
+        /* Preserve the last successfully applied limit until cleanup restores the system limit. */
+        p->adaptive_cpu = 0;
+        return;
+    }
+    p->cpu_step = step;
+    printf("Playback CPU limit: %.3f GHz, change took %lld us\n",
+           strtol(playback_frequencies[step], NULL, 10) / 1000000.0, (long long)(now_us() - start));
+    fflush(stdout);
+}
+
+static void boost_playback_cpu(struct playback *p) {
+    p->cpu_headroom_since = 0;
+    playback_cpu_step(p, CPU_FAST);
+}
+
+static void tune_playback_cpu(struct playback *p, int64_t due_us, int64_t interval) {
+    if (!p->adaptive_cpu || !p->have_frame || p->paused_at_us) return;
+    if (p->buttons->menu_open || (g_imu && g_cfg.dof_mode != XREAL_DOF_OFF)) {
+        boost_playback_cpu(p);
+        return;
+    }
+    int64_t now = now_us();
+    int64_t slack = due_us - now;
+    if (slack < -interval / 8) {
+        boost_playback_cpu(p);
+    } else if (slack < 0) {
+        p->cpu_headroom_since = 0;
+    } else if (p->cpu_step > p->cpu_floor) {
+        /* Change the limit during existing idle time, after several stable seconds. */
+        if (!p->cpu_headroom_since) p->cpu_headroom_since = now;
+        else if (now - p->cpu_headroom_since >= 5000000LL &&
+                 slack >= 12000 && slack >= interval / 3) {
+            playback_cpu_step(p, p->cpu_step - 1);
+            p->cpu_headroom_since = now;
+        }
+    }
+}
 
 static void report_stream(struct playback *p, int phase, int64_t now) {
     if (p->stream_status < 0) return;
@@ -1285,6 +1397,7 @@ static void report_stream(struct playback *p, int phase, int64_t now) {
         .volume = g_cfg.volume,
         .width = p->stream_width, .height = p->stream_height,
         .seekable = p->stream_seekable,
+        .reserved = p->stream_retry,
     };
     (void)write(p->stream_status, &status, sizeof(status));
 }
@@ -1300,12 +1413,18 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
                          p->buttons->paused != (p->paused_at_us != 0);
         if (p->buttons->vol_changed) {
             p->buttons->vol_changed = 0;
-            (void)xreal_audio_set_volume(&p->audio, p->clock_us, !p->paused_at_us, g_cfg.volume);
+            (void)xreal_audio_set_volume(&p->audio, g_cfg.volume);
         }
         if (p->buttons->paused) {
             if (!p->paused_at_us) {
                 p->paused_at_us = now;
-                if (xreal_audio_update(&p->audio, p->clock_us, 0, -1) != 0) return -1;
+                p->cpu_headroom_since = 0;
+                int64_t audio_seek = p->stream_seekable ? now - p->clock_us : -1;
+                if (xreal_audio_update(&p->audio, p->clock_us, 0, audio_seek) != 0) return -1;
+            }
+            if (ui_changed && p->adaptive_cpu) {
+                int tracking = g_imu && g_cfg.dof_mode != XREAL_DOF_OFF;
+                playback_cpu_step(p, tracking || p->buttons->menu_open ? CPU_FAST : CPU_IDLE);
             }
             if (!presenter->started && ui_changed && p->have_frame) {
                 draw_progress(p->display, p->title, p->paused_at_us - p->clock_us, p->duration);
@@ -1314,10 +1433,11 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
                 p->buttons->ui_dirty = 0;
             }
         } else if (p->paused_at_us) {
+            boost_playback_cpu(p);
+            now = now_us();
             p->clock_us += now - p->paused_at_us;
             p->paused_at_us = 0;
             p->progress_until = now + 3 * (int64_t)AV_TIME_BASE;
-            if (xreal_audio_set_volume(&p->audio, p->clock_us, 1, g_cfg.volume) != 0) return -1;
             if (xreal_audio_update(&p->audio, p->clock_us, 1, -1) != 0) return -1;
         }
         if (presenter->started && ui_changed) {
@@ -1356,8 +1476,8 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     p->stream_seekable = duration > 0 && !(v->format->ctx_flags & AVFMTCTX_UNSEEKABLE) &&
         (hls || !v->format->pb || (v->format->pb->seekable & AVIO_SEEKABLE_NORMAL));
     p->progress_until = 0;
-    if (xreal_audio_set_volume(&p->audio, p->clock_us, 1, g_cfg.volume) != 0) return -1;
-    if (xreal_audio_update(&p->audio, p->clock_us, 1, -1) != 0) return -1;
+    if (p->buttons->paused) p->paused_at_us = start;
+    if (xreal_audio_set_volume(&p->audio, g_cfg.volume) != 0) return -1;
     p->end_us = max_secs > 0 ? start + max_secs * (int64_t)AV_TIME_BASE : 0;
 
     AVRational fps = v->stream->avg_frame_rate;
@@ -1365,6 +1485,12 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     int64_t interval = fps.num > 0 && fps.den > 0 ?
         av_rescale_q(1, av_inv_q(fps), AV_TIME_BASE_Q) : AV_TIME_BASE / 30;
     if (interval < 10000 || interval > AV_TIME_BASE) interval = AV_TIME_BASE / 30;
+    p->adaptive_cpu = p->adaptive_cpu && v->hardware_decoder && !d->planar &&
+        fps.num > 0 && fps.den > 0 && (int64_t)fps.num <= 30LL * fps.den;
+    p->cpu_floor = v->stream->codecpar->width <= 1280 && v->stream->codecpar->height <= 720
+        ? ((int64_t)fps.num <= 25LL * fps.den ? 0 : 2) : CPU_FAST;
+    if (p->adaptive_cpu && p->paused_at_us && g_cfg.dof_mode == XREAL_DOF_OFF)
+        playback_cpu_step(p, CPU_IDLE);
     int64_t last_pts = -interval;
     int64_t next_hw_pts = 0;
     int64_t last_hw_pts = AV_NOPTS_VALUE;
@@ -1391,6 +1517,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
                 target = duration > interval ? duration - interval : 0;
             }
             int64_t ts = av_rescale_q(target + v->origin_us, AV_TIME_BASE_Q, v->stream->time_base);
+            boost_playback_cpu(p);
             if (v->hardware_decoder) xreal_vdec_prepare_seek(v->hardware_decoder);
             if (av_seek_frame(v->format, v->stream->index, ts, AVSEEK_FLAG_BACKWARD) == 0) {
                 __atomic_store_n(&p->presenter.next_video_us, 0, __ATOMIC_RELAXED);
@@ -1444,16 +1571,16 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         }
         if (!p->have_frame) {
             /* Anchor playback clock after initial hardware decoder pre-buffering. */
-            int64_t anchor = now_us();
+            int64_t anchor = p->paused_at_us ? p->paused_at_us : now_us();
             p->clock_us = anchor - pts;
             p->progress_until = 0;
             if (max_secs > 0) p->end_us = anchor + max_secs * (int64_t)AV_TIME_BASE;
-            if (xreal_audio_set_volume(&p->audio, p->clock_us, 1, g_cfg.volume) != 0) return -1;
-            if (xreal_audio_update(&p->audio, p->clock_us, 1, -1) != 0) return -1;
+            if (xreal_audio_update(&p->audio, p->clock_us, !p->paused_at_us, -1) != 0) return -1;
         } else {
             int64_t now = now_us();
             if (now - p->clock_us - pts > 2 * interval &&
                 now - last_rendered_at < 2 * interval) {
+                boost_playback_cpu(p);
                 dropped++;
                 last_pts = pts;
                 continue;
@@ -1468,6 +1595,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         if (prepare_video(v, d, image) != 0) return -1;
         v->prepare_us += now_us() - prepare_start;
         if (p->have_frame && !paused_seek) {
+            tune_playback_cpu(p, p->clock_us + pts - g_lead_us, interval);
             result = wait_for_position(p, pts - g_lead_us);
             if (result < 0) return -1;
             if (result == 0) {
@@ -1490,6 +1618,8 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         }
         paused_seek = 0;
         int64_t submitted_at = now_us();
+        if (p->have_frame && !p->paused_at_us && submitted_at - (p->clock_us + pts - g_lead_us) > interval / 4)
+            boost_playback_cpu(p);
         if (!p->presenter.started) v->submit_us += submitted_at - submit_begin;
         if (last_rendered_at > 0) {
             int64_t dt = submitted_at - last_rendered_at;
@@ -1555,7 +1685,7 @@ int main(int argc, char **argv) {
     g_stretch = g_cfg.stretch;
     g_rgb565 = g_cfg.rgb565;
 
-    int stream_control = -1, stream_status = -1;
+    int stream_control = -1, stream_status = -1, audio_track = -1, start_paused = 0, report_tracks = 0;
     int64_t start_ms = -1;
     int native_yuv = 0, hardware_decode = 1, reorder_depth = 1, pause_pilot = 0;
     while (argc > 1) {
@@ -1569,13 +1699,17 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[1], "--rgb565") == 0) g_rgb565 = 1;
         else if (strcmp(argv[1], "--argb") == 0) g_rgb565 = 0;
         else if (strcmp(argv[1], "--pause-pilot") == 0) pause_pilot = 1;
+        else if (strcmp(argv[1], "--start-paused") == 0) start_paused = 1;
+        else if (strcmp(argv[1], "--report-audio") == 0) report_tracks = 1;
         else if (argc > 2 && (!strcmp(argv[1], "--control-fd") ||
-                 !strcmp(argv[1], "--status-fd") || !strcmp(argv[1], "--start-ms"))) {
+                 !strcmp(argv[1], "--status-fd") || !strcmp(argv[1], "--start-ms") ||
+                 !strcmp(argv[1], "--audio-track"))) {
             char *end;
             long value = strtol(argv[2], &end, 10);
             if (!argv[2][0] || *end || value < 0 || value > INT32_MAX) return 1;
             if (!strcmp(argv[1], "--control-fd")) stream_control = (int)value;
             else if (!strcmp(argv[1], "--status-fd")) stream_status = (int)value;
+            else if (!strcmp(argv[1], "--audio-track")) audio_track = (int)value;
             else start_ms = value;
             argc--;
             argv++;
@@ -1617,16 +1751,24 @@ int main(int argc, char **argv) {
     struct btn_state btn = {
         .fd = -1, .stream_control = stream_control,
         .seek_absolute_us = start_ms > 0 ? start_ms * 1000 : -1,
+        .paused = start_paused,
     };
     const char *basename = strrchr(argv[1], '/');
     struct playback playback = {
-        .buttons = &btn, .display = &display, .audio.control = -1,
+        .buttons = &btn, .display = &display, .audio = {.control = -1, .urgent = -1},
         .title = stream_control >= 0 ? "USB stream" : (basename ? basename + 1 : argv[1]),
         .stream_status = stream_status,
     };
     int status = 1;
+    wait_for_oled_boot(&btn);
+    if (g_quit) {
+        report_stream(&playback, STREAM_STOPPED, now_us());
+        return 0;
+    }
     char saved_freq[32] = {0};
-    int boosted = (set_cpu_max_freq("1584000\n", saved_freq, sizeof(saved_freq)) == 0);
+    int boosted = (set_cpu_max_freq(playback_frequencies[CPU_FAST], saved_freq, sizeof(saved_freq)) == 0);
+    playback.adaptive_cpu = boosted;
+    playback.cpu_step = CPU_FAST;
     pid_t pilot_pid = -1;
     if (pause_pilot) {
         pilot_pid = find_pilot_pid();
@@ -1639,7 +1781,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!demo && xreal_audio_start(&playback.audio, argv[1]) < 0) {
+    if (!demo && xreal_audio_start(&playback.audio, argv[1], audio_track) < 0) {
         puts("Cannot initialize the XREAL audio stream");
         goto cleanup;
     }
@@ -1654,13 +1796,15 @@ int main(int argc, char **argv) {
             fflush(stdout);
         }
     }
-    if (!demo && open_video(&video, argv[1], hardware_decode, reorder_depth, stream_control >= 0) != 0) {
+    if (!demo && open_video(&video, argv[1], hardware_decode, reorder_depth,
+                            report_tracks ? &playback.stream_retry : NULL) != 0) {
         printf("Cannot decode video from %s\n", playback.title);
         goto cleanup;
     }
+    if (!demo && report_tracks && stream_status >= 0) report_audio_tracks(video.format, stream_status);
     int req_w = (!demo && video.stream) ? video.stream->codecpar->width : OLED_WIDTH;
     int req_h = (!demo && video.stream) ? video.stream->codecpar->height : OLED_HEIGHT;
-    if (open_display(&display, native_yuv && !demo, req_w, req_h) != 0) goto cleanup;
+    if (open_display(&display, native_yuv && !demo, req_w, req_h, stream_control >= 0) != 0) goto cleanup;
 
     btn.fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
     if (btn.fd < 0 || ioctl(btn.fd, EVIOCGRAB_REQ, 1) != 0) {

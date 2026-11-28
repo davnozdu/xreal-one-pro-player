@@ -30,7 +30,8 @@ STUBS = [
         'av_read_frame', 'av_seek_frame', 'av_find_best_stream',
     ]),
     ('libavcodec.so.60', 'LIBAVCODEC_60', [
-        'avcodec_find_decoder', 'avcodec_alloc_context3', 'avcodec_parameters_to_context',
+        'avcodec_find_decoder', 'avcodec_find_decoder_by_name', 'avcodec_alloc_context3',
+        'avcodec_parameters_to_context',
         'avcodec_open2', 'avcodec_free_context', 'avcodec_send_packet',
         'avcodec_receive_frame', 'avcodec_flush_buffers', 'av_packet_alloc',
         'av_packet_free', 'av_packet_unref', 'avcodec_parameters_copy',
@@ -39,7 +40,7 @@ STUBS = [
     ]),
     ('libswscale.so.7', 'LIBSWSCALE_7', ['sws_getCachedContext', 'sws_scale', 'sws_freeContext']),
     ('libavutil.so.58', 'LIBAVUTIL_58', [
-        'av_frame_alloc', 'av_frame_free', 'av_dict_set', 'av_dict_free', 'av_rescale_q', 'av_rescale_rnd', 'av_fast_malloc', 'av_free',
+        'av_frame_alloc', 'av_frame_free', 'av_dict_get', 'av_dict_set', 'av_dict_free', 'av_rescale_q', 'av_rescale_rnd', 'av_fast_malloc', 'av_free',
     ]),
     ('libswresample.so.4', 'LIBSWRESAMPLE_4', [
         'swr_alloc_set_opts2', 'swr_init', 'swr_close', 'swr_free', 'swr_get_out_samples', 'swr_convert',

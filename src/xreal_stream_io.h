@@ -16,8 +16,15 @@ struct stream_status {
     int32_t phase, volume, width, height;
     int32_t seekable, reserved;
 };
+enum { STREAM_AUDIO_INFO = -1, STREAM_MAX_AUDIO_TRACKS = 32 };
+enum { STREAM_NEEDS_SCALE = 1, STREAM_NEEDS_CODEC = 2 };
+struct stream_audio_info {
+    char language[8], title[24];
+    int32_t ordinal, kind;
+};
 _Static_assert(sizeof(struct stream_command) == 16, "stream control ABI");
 _Static_assert(sizeof(struct stream_status) == 40, "stream status ABI");
+_Static_assert(sizeof(struct stream_audio_info) == sizeof(struct stream_status), "stream audio ABI");
 
 #ifdef XREAL_MEDIA_INPUT
 #include <string.h>

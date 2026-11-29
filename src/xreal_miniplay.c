@@ -1163,6 +1163,8 @@ static void clear_video_rect(struct display *d, int x, int y, int width, int hei
         memset(row, 0, (size_t)width * sizeof(*row));
 }
 
+static void compose_video(struct display *d, const struct video_image *image, int dx, int dy);
+
 static void compose_video_warp(struct display *d, const struct video_image *image) {
     double yaw = 0.0, pitch = 0.0;
     xreal_imu_get_angles(g_imu, &yaw, &pitch);

@@ -19,7 +19,7 @@ struct stream_status {
 enum { STREAM_AUDIO_INFO = -1, STREAM_MAX_AUDIO_TRACKS = 32 };
 enum { STREAM_AUDIO_MODE_SUPPORTED = 0x100, STREAM_WAITING_OLED = 0x200 };
 /* Audio mode: bit 0 routes to the phone, bits 1–2 select PCM gain. */
-enum { STREAM_NEEDS_SCALE = 1, STREAM_NEEDS_CODEC = 2 };
+enum { STREAM_NEEDS_SCALE = 1, STREAM_NEEDS_CODEC = 2, STREAM_NEEDS_SMALLER_FRAME = 3 };
 struct stream_audio_info {
     char language[8], title[24];
     int32_t ordinal, kind;

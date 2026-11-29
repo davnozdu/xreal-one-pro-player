@@ -1749,6 +1749,10 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         shown++;
     }
     if (result < 0) {
+        if (p->stream_status >= 0 && !p->have_frame && v->hardware_decoder &&
+            (v->stream->codecpar->width > 1024 || v->stream->codecpar->height > 576)) {
+            p->stream_retry = STREAM_NEEDS_SMALLER_FRAME;
+        }
         puts("Video decoder failed");
         return -1;
     }

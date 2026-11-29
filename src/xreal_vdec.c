@@ -558,7 +558,7 @@ int xreal_vdec_probe(void) {
     for (int i = 0; i < 256; i += 32) {
         printf("  %03x:", i);
         for (int j = 0; j < 32; j++) printf(" %02x", mod[i + j]);
-        printf("\n");
+        printf("%c", 10);
         fflush(stdout);
     }
     /* ищем max-размеры в структуре: значения 1024/576/1280/720/1920/1080 */

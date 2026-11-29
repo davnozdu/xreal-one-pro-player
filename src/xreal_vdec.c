@@ -542,3 +542,32 @@ int xreal_vdec_reset(struct xreal_vdec *d) {
     d->pending = d->eof = 0;
     return start_decoder(d);
 }
+
+int xreal_vdec_probe(void) {
+    void *lib = dlopen("/usr/lib/libmpi_vdec.so", RTLD_NOW | RTLD_GLOBAL);
+    if (!lib) { printf("probe: libmpi_vdec.so не загрузилась: %s\n", dlerror()); return 1; }
+    int (*get_mod)(void *) = dlsym(lib, "AR_MPI_VDEC_GetModParam");
+    int (*set_mod)(void *) = dlsym(lib, "AR_MPI_VDEC_SetModParam");
+    void (*sys_init)(void) = dlsym(lib, "AR_MPI_SYS_Init");
+    printf("probe: get_mod=%p set_mod=%p sys_init=%p\n", (void *)get_mod, (void *)set_mod, (void *)sys_init);
+    if (sys_init) { sys_init(); }
+    static unsigned char mod[1024];
+    for (int i = 0; i < (int)sizeof(mod); i++) mod[i] = 0;
+    int rc = get_mod ? get_mod(mod) : -999;
+    printf("probe: GetModParam rc=%d\n", rc);
+    for (int i = 0; i < 256; i += 32) {
+        printf("  %03x:", i);
+        for (int j = 0; j < 32; j++) printf(" %02x", mod[i + j]);
+        printf("\n");
+        fflush(stdout);
+    }
+    /* ищем max-размеры в структуре: значения 1024/576/1280/720/1920/1080 */
+    for (int i = 0; i + 8 <= 256; i += 4) {
+        unsigned a, b;
+        memcpy(&a, mod + i, 4); memcpy(&b, mod + i + 4, 4);
+        if (a == 1024 || a == 1280 || a == 1920 || a == 576 || a == 720)
+            printf("probe: offset %03x: %u, %u\n", i, a, b);
+    }
+    fflush(stdout);
+    return 0;
+}

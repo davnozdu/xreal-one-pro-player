@@ -1779,6 +1779,7 @@ int main(int argc, char **argv) {
     int64_t start_ms = -1;
     int native_yuv = 0, hardware_decode = 1, reorder_depth = 1, pause_pilot = 0;
     while (argc > 1) {
+        if (strcmp(argv[1], "--vdec-probe") == 0) return xreal_vdec_probe();
         if (strcmp(argv[1], "--yuv") == 0) native_yuv = 1;
         else if (strcmp(argv[1], "--hwdecode") == 0) hardware_decode = 1;
         else if (strcmp(argv[1], "--swdecode") == 0) hardware_decode = 0;

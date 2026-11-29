@@ -139,6 +139,15 @@ static void close_display(struct display *d) {
 }
 
 static int g_nocache = 0;
+static int g_no_audio = 0;
+
+/* Звук отдаёт телефон (в USB-гарнитуру очков); в очках аудио не трогаем. */
+static int audio_update(struct xreal_audio_worker *w, int64_t clock, int playing, int64_t seek) {
+    return g_no_audio ? 0 : xreal_audio_update(w, clock, playing, seek);
+}
+static int audio_volume(const struct xreal_audio_worker *w, int volume) {
+    return g_no_audio ? 0 : xreal_audio_set_volume(w, volume);
+}
 static int g_rgb565 = 1;
 
 #define CONFIG_PATH "/usrdata/xreal_miniplay.conf"
@@ -1413,14 +1422,14 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
                          p->buttons->paused != (p->paused_at_us != 0);
         if (p->buttons->vol_changed) {
             p->buttons->vol_changed = 0;
-            (void)xreal_audio_set_volume(&p->audio, g_cfg.volume);
+            (void)audio_volume(&p->audio, g_cfg.volume);
         }
         if (p->buttons->paused) {
             if (!p->paused_at_us) {
                 p->paused_at_us = now;
                 p->cpu_headroom_since = 0;
                 int64_t audio_seek = p->stream_seekable ? now - p->clock_us : -1;
-                if (xreal_audio_update(&p->audio, p->clock_us, 0, audio_seek) != 0) return -1;
+                if (audio_update(&p->audio, p->clock_us, 0, audio_seek) != 0) return -1;
             }
             if (ui_changed && p->adaptive_cpu) {
                 int tracking = g_imu && g_cfg.dof_mode != XREAL_DOF_OFF;
@@ -1438,7 +1447,7 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
             p->clock_us += now - p->paused_at_us;
             p->paused_at_us = 0;
             p->progress_until = now + 3 * (int64_t)AV_TIME_BASE;
-            if (xreal_audio_update(&p->audio, p->clock_us, 1, -1) != 0) return -1;
+            if (audio_update(&p->audio, p->clock_us, 1, -1) != 0) return -1;
         }
         if (presenter->started && ui_changed) {
             int64_t video_due = !p->paused_at_us && due_us != INT64_MAX ? p->clock_us + due_us : 0;
@@ -1477,7 +1486,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         (hls || !v->format->pb || (v->format->pb->seekable & AVIO_SEEKABLE_NORMAL));
     p->progress_until = 0;
     if (p->buttons->paused) p->paused_at_us = start;
-    if (xreal_audio_set_volume(&p->audio, g_cfg.volume) != 0) return -1;
+    if (audio_volume(&p->audio, g_cfg.volume) != 0) return -1;
     p->end_us = max_secs > 0 ? start + max_secs * (int64_t)AV_TIME_BASE : 0;
 
     AVRational fps = v->stream->avg_frame_rate;
@@ -1536,7 +1545,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
                 sync_stream_seek = p->stream_status >= 0;
                 p->progress_until = now_us() + 3 * (int64_t)AV_TIME_BASE;
                 p->clock_us = (p->paused_at_us ? p->paused_at_us : now_us()) - target;
-                if (xreal_audio_update(&p->audio, p->clock_us,
+                if (audio_update(&p->audio, p->clock_us,
                                        !p->paused_at_us && !sync_stream_seek, target) != 0) {
                     puts("Cannot send seek to the XREAL audio worker");
                     return -1;
@@ -1566,7 +1575,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         if (sync_stream_seek) {
             sync_stream_seek = 0;
             p->clock_us = (p->paused_at_us ? p->paused_at_us : now_us()) - pts;
-            if (p->have_frame && xreal_audio_update(&p->audio, p->clock_us, !p->paused_at_us, -1) != 0)
+            if (p->have_frame && audio_update(&p->audio, p->clock_us, !p->paused_at_us, -1) != 0)
                 return -1;
         }
         if (!p->have_frame) {
@@ -1575,7 +1584,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             p->clock_us = anchor - pts;
             p->progress_until = 0;
             if (max_secs > 0) p->end_us = anchor + max_secs * (int64_t)AV_TIME_BASE;
-            if (xreal_audio_update(&p->audio, p->clock_us, !p->paused_at_us, -1) != 0) return -1;
+            if (audio_update(&p->audio, p->clock_us, !p->paused_at_us, -1) != 0) return -1;
         } else {
             int64_t now = now_us();
             if (now - p->clock_us - pts > 2 * interval &&
@@ -1701,6 +1710,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[1], "--pause-pilot") == 0) pause_pilot = 1;
         else if (strcmp(argv[1], "--start-paused") == 0) start_paused = 1;
         else if (strcmp(argv[1], "--report-audio") == 0) report_tracks = 1;
+        else if (strcmp(argv[1], "--no-audio") == 0) g_no_audio = 1;
         else if (argc > 2 && (!strcmp(argv[1], "--control-fd") ||
                  !strcmp(argv[1], "--status-fd") || !strcmp(argv[1], "--start-ms") ||
                  !strcmp(argv[1], "--audio-track"))) {
@@ -1781,7 +1791,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!demo && xreal_audio_start(&playback.audio, argv[1], audio_track) < 0) {
+    if (!demo && !g_no_audio && xreal_audio_start(&playback.audio, argv[1], audio_track) < 0) {
         puts("Cannot initialize the XREAL audio stream");
         goto cleanup;
     }
@@ -1857,7 +1867,7 @@ cleanup:
     }
     if (btn.fd >= 0) close(btn.fd);
     close_display(&display);
-    xreal_audio_stop(&playback.audio);
+    if (!g_no_audio) xreal_audio_stop(&playback.audio);
     close_video(&video);
     if (pilot_pid > 0) {
         g_pilot_pid = -1;

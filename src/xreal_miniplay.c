@@ -16,6 +16,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stddef.h>
@@ -1411,6 +1412,30 @@ static void report_stream(struct playback *p, int phase, int64_t now) {
     (void)write(p->stream_status, &status, sizeof(status));
 }
 
+static void wait_for_paused_input(const struct playback *p, int64_t now) {
+    const struct btn_state *b = p->buttons;
+    struct pollfd inputs[] = {
+        { .fd = b->stream_control, .events = POLLIN },
+        { .fd = b->fd, .events = POLLIN },
+    };
+    int64_t deadline = now + 250000;
+    const int64_t deadlines[] = {
+        b->mode_taps ? b->mode_tap_deadline : 0,
+        b->alt_taps ? b->alt_tap_deadline : 0,
+        b->mode_down_us ? b->mode_down_us + 1200000 : 0,
+        b->alt_down_us ? b->alt_down_us + 1200000 : 0,
+        p->stream_status >= 0 ? p->stream_report_at : 0,
+        p->end_us,
+    };
+    for (size_t i = 0; i < sizeof(deadlines) / sizeof(deadlines[0]); i++)
+        if (deadlines[i] > 0 && deadlines[i] < deadline) deadline = deadlines[i];
+    int timeout_ms = deadline > now ? (int)((deadline - now + 999) / 1000) : 0;
+    if (poll(inputs, sizeof(inputs) / sizeof(inputs[0]), timeout_ms) > 0) {
+        if (inputs[0].revents & (POLLHUP | POLLERR | POLLNVAL)) g_quit = 1;
+        if (inputs[1].revents & (POLLHUP | POLLERR | POLLNVAL)) usleep(10000);
+    }
+}
+
 /* Return early for control requests, including seeks while paused. */
 static int wait_for_position(struct playback *p, int64_t due_us) {
     struct video_presenter *presenter = &p->presenter;
@@ -1418,8 +1443,9 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
         if (__atomic_load_n(&presenter->failed, __ATOMIC_ACQUIRE)) return -1;
         poll_buttons(p->buttons);
         int64_t now = now_us();
-        int ui_changed = p->buttons->ui_dirty || p->buttons->vol_changed ||
-                         p->buttons->paused != (p->paused_at_us != 0);
+        int phase_changed = p->buttons->paused != (p->paused_at_us != 0);
+        int ui_changed = p->buttons->ui_dirty || p->buttons->vol_changed || phase_changed;
+        if (phase_changed) p->stream_report_at = 0;
         if (p->buttons->vol_changed) {
             p->buttons->vol_changed = 0;
             (void)audio_volume(&p->audio, g_cfg.volume);
@@ -1471,7 +1497,7 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
             usleep(slp);
             continue;
         }
-        usleep(10000);
+        wait_for_paused_input(p, now_us());
     }
     return 0;
 }

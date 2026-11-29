@@ -188,9 +188,14 @@ static void process_one_bsp(const uint8_t *p) {
             g_acc_ref_deg = acc_pitch_deg;
             g_acc_ref_valid = 1;
         }
-        const double alpha = 1.0 - exp(-dt / 0.35);
-        const double drift = (acc_pitch_deg - g_acc_ref_deg) - g_head_pitch;
-        g_head_pitch += drift * alpha;
+        /* При движении акселерометр ловит ещё и линейное ускорение, поэтому
+         * коррекцию даём только когда модуль близок к 1 g. */
+        const double amag = sqrt(axf * axf + ayf * ayf + azf * azf);
+        if (fabs(amag - 1.0) < 0.15) {
+            const double alpha = 1.0 - exp(-dt / 0.35);
+            const double drift = (acc_pitch_deg - g_acc_ref_deg) - g_head_pitch;
+            g_head_pitch += drift * alpha;
+        }
     }
 
     double cy = ry - g_bias[1];
@@ -497,6 +502,17 @@ void xreal_imu_get_offset(struct xreal_imu *imu, int *out_dx, int *out_dy) {
     double decay_a = exp(-dt / smooth_tau);
     imu->filt_yaw   = dyaw   + (imu->filt_yaw   - dyaw)   * decay_a;
     imu->filt_pitch = dpitch + (imu->filt_pitch - dpitch) * decay_a;
+
+    {
+        static int64_t trace_ms = 0;
+        if (now / 1000 - trace_ms >= 1000) {
+            trace_ms = now / 1000;
+            printf("[trace] yaw=%.1f pitch=%.1f filt=(%.1f,%.1f) dx=%.0f dy=%.0f pkts=%llu\n",
+                   head_yaw, head_pitch, imu->filt_yaw, imu->filt_pitch,
+                   imu->smooth_dx, imu->smooth_dy, (unsigned long long)pkts);
+            fflush(stdout);
+        }
+    }
 
     *out_dx = (int)(imu->smooth_dx >= 0.0 ? imu->smooth_dx + 0.5 : imu->smooth_dx - 0.5);
     *out_dy = (int)(imu->smooth_dy >= 0.0 ? imu->smooth_dy + 0.5 : imu->smooth_dy - 0.5);

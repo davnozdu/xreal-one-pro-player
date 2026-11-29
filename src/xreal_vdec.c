@@ -544,6 +544,11 @@ int xreal_vdec_reset(struct xreal_vdec *d) {
 }
 
 int xreal_vdec_probe(void) {
+    /* Кодеко-библиотека сама тянет всю цепочку HAL/MPI с RTLD_GLOBAL —
+     * грузим её первой, чтобы символы разрешались в общем пространстве. */
+    void *codec = dlopen("/usrdata/pilot/bin/libxrlinux_codec.so", RTLD_NOW | RTLD_GLOBAL);
+    printf("probe: codec=%s\n", codec ? "ok" : dlerror());
+    fflush(stdout);
     static const char *chain[] = {
         "/usr/lib/libbinder_ipc.so", "/usr/lib/libhal_sys.so", "/usr/lib/libmpi_sys.so",
         "/usr/lib/libmpi_vb.so", "/usr/lib/libmpi_vdec.so",

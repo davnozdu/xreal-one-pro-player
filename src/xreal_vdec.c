@@ -544,6 +544,10 @@ int xreal_vdec_reset(struct xreal_vdec *d) {
 }
 
 int xreal_vdec_probe(void) {
+    void *hal = dlopen("/usr/lib/libhal_sys.so", RTLD_NOW | RTLD_GLOBAL);
+    printf("probe: hal=%p %s\n", hal, hal ? "ok" : dlerror());
+    void *vb = dlopen("/usr/lib/libmpi_vb.so", RTLD_NOW | RTLD_GLOBAL);
+    printf("probe: vb=%p %s\n", vb, vb ? "ok" : dlerror());
     void *lib = dlopen("/usr/lib/libmpi_vdec.so", RTLD_NOW | RTLD_GLOBAL);
     if (!lib) { printf("probe: libmpi_vdec.so не загрузилась: %s\n", dlerror()); return 1; }
     int (*get_mod)(void *) = dlsym(lib, "AR_MPI_VDEC_GetModParam");

@@ -15,6 +15,7 @@ STUBS = [
         'mkdtemp', 'snprintf', 'unlink', 'rmdir', 'pipe', 'poll', 'fork', 'getpid', 'getppid', 'prctl', 'waitpid',
         'fcntl', 'flock', 'kill', '_exit', 'execl', 'execv', 'alarm', 'opendir', 'readdir', 'closedir',
         'ioctl', 'signal', 'clock_gettime', '__errno_location', 'mmap', 'munmap',
+        'getenv', 'fopen', 'fwrite', 'fclose', 'fflush',
     ]),
     ('libdl.so.2', 'GLIBC_2.17', ['dlopen', 'dlsym', 'dlerror']),
     ('libm.so.6', 'GLIBC_2.17', ['exp', 'atan2', 'tan', 'cos', 'sin', 'lround', 'sqrt', 'pow']),

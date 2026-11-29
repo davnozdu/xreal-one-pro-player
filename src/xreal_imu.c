@@ -230,6 +230,31 @@ static void on_imu_batch_child(const void *data, int len) {
 
     if (shm->dbg_batch_len == 0) shm->dbg_batch_len = len;
 
+    /* Отладка формата: дамп первых кадров BSP в файл (XREAL_IMU_DUMP=/path). */
+    {
+        static FILE *dump = NULL;
+        static int dumped = 0;
+        static int tried = 0;
+        if (!tried) {
+            tried = 1;
+            const char *path = getenv("XREAL_IMU_DUMP");
+            if (path) dump = fopen(path, "wb");
+        }
+        if (dump && dumped < 400) {
+            const uint8_t *b = (const uint8_t *)data;
+            size_t frame = 128;
+            size_t off = (size_t)len >= 0x34 + 128 ? 0x34 : 0;
+            size_t room = (size_t)len - off;
+            while (dumped < 400 && room >= frame) {
+                fwrite(b + off, 1, frame, dump);
+                off += frame;
+                room -= frame;
+                dumped++;
+            }
+            if (dumped >= 400) { fflush(dump); fclose(dump); dump = NULL; }
+        }
+    }
+
     const uint8_t *buf = (const uint8_t *)data;
     if (len >= 0x34 + 128) {
         int count = (len - 0x34) / 128;

@@ -1419,7 +1419,8 @@ struct playback {
     struct video_presenter presenter;
     const char *title;
     int64_t duration, progress_until;
-    int have_frame, stream_status, stream_width, stream_height, stream_seekable, stream_retry;
+    int have_frame, decoder_start_failed;
+    int stream_status, stream_width, stream_height, stream_seekable, stream_retry;
     int64_t stream_report_at, stream_position;
     int adaptive_cpu, cpu_step, cpu_floor;
     int64_t cpu_headroom_since;
@@ -1749,10 +1750,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         shown++;
     }
     if (result < 0) {
-        if (p->stream_status >= 0 && !p->have_frame && v->hardware_decoder &&
-            (v->stream->codecpar->width > 1024 || v->stream->codecpar->height > 576)) {
-            p->stream_retry = STREAM_NEEDS_SMALLER_FRAME;
-        }
+        p->decoder_start_failed = v->hardware_decoder && !p->have_frame;
         puts("Video decoder failed");
         return -1;
     }
@@ -1956,7 +1954,22 @@ int main(int argc, char **argv) {
         printf("Playing %s (%dx%d -> %dx%d)\n", playback.title, video.stream->codecpar->width,
                video.stream->codecpar->height, OLED_WIDTH, OLED_HEIGHT);
         fflush(stdout);
-        if (play_video(&video, &display, &playback, max_secs) != 0) goto cleanup;
+        int64_t initial_seek = btn.seek_absolute_us;
+        int result = play_video(&video, &display, &playback, max_secs);
+        if (result != 0 && playback.decoder_start_failed && !g_quit) {
+            puts("Hardware decoder failed at startup; retrying with software at source resolution");
+            fflush(stdout);
+            close_video(&video);
+            memset(&video, 0, sizeof(video));
+            btn.seek_absolute_us = initial_seek;
+            playback.paused_at_us = 0;
+            playback.stream_report_at = 0;
+            playback.decoder_start_failed = 0;
+            if (open_video(&video, argv[1], 0, reorder_depth,
+                           report_tracks ? &playback.stream_retry : NULL) != 0) goto cleanup;
+            result = play_video(&video, &display, &playback, max_secs);
+        }
+        if (result != 0) goto cleanup;
     }
     status = 0;
 

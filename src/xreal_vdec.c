@@ -79,6 +79,12 @@ struct xreal_vdec {
     int (*invalid_cache_pa)(uint64_t, uint32_t);
 };
 
+static int vdbg_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("XREAL_VDEC_VERBOSE"); v = e && *e && *e != '0'; }
+    return v;
+}
+
 static int env_int(const char *name, int fallback) {
     const char *v = getenv(name);
     return v && *v ? (int)strtol(v, NULL, 10) : fallback;
@@ -93,8 +99,12 @@ static int start_decoder(struct xreal_vdec *d) {
     d->max_pending = env_int("XREAL_VDEC_PENDING", high_res ? 3 : 6);
     printf("[vdec] start profile=%d queue=%d refs=%d %dx%d br=%d fps=%d\n",
             profile, queued_frames, references, d->width, d->height, d->bitrate, d->fps);
-    if (d->start(d->handle, h264, profile, d->width, d->height,
-                 d->bitrate, d->fps, queued_frames, references) != 0) return -1;
+    {
+        int rc = d->start(d->handle, h264, profile, d->width, d->height,
+                          d->bitrate, d->fps, queued_frames, references);
+        if (vdbg_on()) { printf("[vdbg] start rc=%d %dx%d q=%d refs=%d\n", rc, d->width, d->height, queued_frames, references); fflush(stdout); }
+        if (rc != 0) return -1;
+    }
     d->active = 1;
     return 0;
 }
@@ -282,6 +292,10 @@ static int send_packet(struct xreal_vdec *d, AVFormatContext *format) {
         .pts = source->pts, .data = source->data, .size = (uint32_t)source->size,
     };
     int result = d->send(d->handle, &packet);
+    if (vdbg_on()) {
+        static int n;
+        if (n++ < 12) { printf("[vdbg] send #%d rc=%d size=%u pts=%ld\n", n, result, packet.size, (long)packet.pts); fflush(stdout); }
+    }
     av_packet_unref(source);
     d->ahead_head = (d->ahead_head + 1) % d->ahead_limit;
     d->ahead_count--;
@@ -321,8 +335,17 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
     }
     if (d->eof && d->pending <= 0) return 0;
     struct decoder_frame hw = {0};
-    if (d->receive(d->handle, &hw, 0) != 0 || !hw.metadata) {
-        return d->eof ? 0 : -1;
+    {
+        int rc = d->receive(d->handle, &hw, 0);
+        if (vdbg_on()) {
+            static int n;
+            if (n++ < 40 || rc != 0) {
+                printf("[vdbg] recv #%d rc=%d meta=%s pending=%d eof=%d\n",
+                       n, rc, hw.metadata ? "yes" : "no", d->pending, d->eof);
+                fflush(stdout);
+            }
+        }
+        if (rc != 0 || !hw.metadata) return d->eof ? 0 : -1;
     }
     d->pending--;
 

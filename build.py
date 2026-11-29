@@ -26,7 +26,7 @@ STUBS = [
         'pthread_condattr_setclock',
     ]),
     ('libavformat.so.60', 'LIBAVFORMAT_60', [
-        'avformat_open_input', 'avformat_find_stream_info', 'avformat_close_input',
+        'avformat_alloc_context', 'avformat_open_input', 'avformat_find_stream_info', 'avformat_close_input',
         'av_read_frame', 'av_seek_frame', 'av_find_best_stream',
     ]),
     ('libavcodec.so.60', 'LIBAVCODEC_60', [
@@ -117,7 +117,7 @@ def main():
         if args.launcher:
             sources = ['xreal_standalone.c', 'xreal_display_session.c']
         else:
-            sources = ['xreal_miniplay.c', 'xreal_audio.c', 'xreal_scale.c', 'xreal_vdec.c', 'xreal_imu.c']
+            sources = ['xreal_miniplay.c', 'xreal_audio.c', 'xreal_scale.c', 'xreal_vdec.c', 'xreal_imu.c', 'xreal_warp.c']
             for sub in ('libavcodec', 'libavformat', 'libavutil', 'libswscale', 'libswresample'):
                 src = next((d / sub for d in search_dirs if (d / sub).is_dir()), None)
                 if src is None:

@@ -40,6 +40,7 @@
 #define XREAL_MEDIA_INPUT
 #include "xreal_stream_io.h"
 #include "xreal_imu.h"
+#include "xreal_warp.h"
 #include "xreal_scale.h"
 #include "xreal_vdec.h"
 #include "font8x8_basic.h"
@@ -161,11 +162,15 @@ struct player_config {
     int rgb565;      /* 1 = 4-buffer RGB565 (default), 0 = ARGB8888 */
     int dof_mode;    /* 0 = OFF, 1 = FOLLOW (Smooth), 2 = ANCHOR */
     int screen_pct;  /* 75, 85, 95, 100 (used when dof_mode != OFF) */
+    int distance_cm; /* virtual screen distance: apparent size and keystone */
+    int screen_width_cm; /* physical width of the virtual screen */
+    int hfov_deg;    /* horizontal field of view of the display, for projection */
 };
 
 static struct player_config g_cfg = {
     .volume = 80, .seek_step = 10, .updown_mode = 1, .stretch = 0, .rgb565 = 1,
     .dof_mode = XREAL_DOF_FOLLOW, .screen_pct = 85,
+    .distance_cm = 250, .screen_width_cm = 140, .hfov_deg = 50,
 };
 
 static struct xreal_imu *g_imu = NULL;
@@ -229,12 +234,21 @@ static void load_config(void) {
         } else if (starts_with(line, "screen_pct=")) {
             int pct = (int)strtol(line + 11, NULL, 10);
             if (pct == 75 || pct == 85 || pct == 95 || pct == 100) g_cfg.screen_pct = pct;
+        } else if (starts_with(line, "distance=")) {
+            int cm = (int)strtol(line + 9, NULL, 10);
+            if (cm >= 50 && cm <= 800) g_cfg.distance_cm = cm;
+        } else if (starts_with(line, "screen_width=")) {
+            int cm = (int)strtol(line + 13, NULL, 10);
+            if (cm >= 40 && cm <= 400) g_cfg.screen_width_cm = cm;
+        } else if (starts_with(line, "hfov=")) {
+            int f = (int)strtol(line + 5, NULL, 10);
+            if (f >= 30 && f <= 70) g_cfg.hfov_deg = f;
         }
     }
 }
 
 static void save_config(void) {
-    char buf[320];
+    char buf[420];
     int len = snprintf(buf, sizeof(buf),
                        "# xreal_miniplay config\n"
                        "volume=%d\n"
@@ -243,13 +257,17 @@ static void save_config(void) {
                        "stretch=%d\n"
                        "rgb565=%d\n"
                        "dof_mode=%s\n"
-                       "screen_pct=%d\n",
+                       "screen_pct=%d\n"
+                       "distance=%d\n"
+                       "screen_width=%d\n"
+                       "hfov=%d\n",
                        g_cfg.volume, g_cfg.seek_step,
                        g_cfg.updown_mode ? "volume" : "seek",
                        g_cfg.stretch, g_cfg.rgb565,
                        g_cfg.dof_mode == XREAL_DOF_ANCHOR ? "anchor" :
                        (g_cfg.dof_mode == XREAL_DOF_FOLLOW ? "follow" : "off"),
-                       g_cfg.screen_pct);
+                       g_cfg.screen_pct, g_cfg.distance_cm,
+                       g_cfg.screen_width_cm, g_cfg.hfov_deg);
     if (len <= 0) return;
     int fd = open(CONFIG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return;
@@ -616,7 +634,7 @@ static void render_argb_demo(uint32_t *px, int w, int stride_px, int h, int fram
     }
 }
 
-enum { MENU_ITEMS = 8 };
+enum { MENU_ITEMS = 9 };
 
 struct btn_state {
     int fd;
@@ -679,16 +697,17 @@ static void draw_menu(struct display *d, const struct btn_state *b, const struct
     char lines[MENU_ITEMS][40];
     snprintf(lines[0], sizeof(lines[0]), "GYRO: %s", dof_mode_name(cfg->dof_mode));
     snprintf(lines[1], sizeof(lines[1]), "SCREEN SIZE: %d%%", cfg->screen_pct);
-    snprintf(lines[2], sizeof(lines[2]), "RECENTER SCREEN");
-    snprintf(lines[3], sizeof(lines[3]), "KEYS: %s", cfg->updown_mode ? "VOLUME" : "SEEK");
-    snprintf(lines[4], sizeof(lines[4]), "VOLUME: %3d%%", cfg->volume);
-    snprintf(lines[5], sizeof(lines[5]), "SEEK STEP: %ds", cfg->seek_step);
-    snprintf(lines[6], sizeof(lines[6]), "ASPECT: %s", cfg->stretch ? "STRETCH" : "FIT");
-    snprintf(lines[7], sizeof(lines[7]), "EXIT PLAYER");
+    snprintf(lines[2], sizeof(lines[2]), "DISTANCE: %.2f m", cfg->distance_cm / 100.0);
+    snprintf(lines[3], sizeof(lines[3]), "RECENTER SCREEN");
+    snprintf(lines[4], sizeof(lines[4]), "KEYS: %s", cfg->updown_mode ? "VOLUME" : "SEEK");
+    snprintf(lines[5], sizeof(lines[5]), "VOLUME: %3d%%", cfg->volume);
+    snprintf(lines[6], sizeof(lines[6]), "SEEK STEP: %ds", cfg->seek_step);
+    snprintf(lines[7], sizeof(lines[7]), "ASPECT: %s", cfg->stretch ? "STRETCH" : "FIT");
+    snprintf(lines[8], sizeof(lines[8]), "EXIT PLAYER");
 
     int row_y = y + 76;
     for (int i = 0; i < MENU_ITEMS; i++) {
-        int row_h = (i == 4) ? 74 : 46;
+        int row_h = (i == 5) ? 74 : 46;
         int selected = (i == b->menu_cursor);
         int editing = (selected && b->menu_edit_vol);
         if (selected) {
@@ -701,7 +720,7 @@ static void draw_menu(struct display *d, const struct btn_state *b, const struct
             snprintf(row, sizeof(row), "%c %s", selected ? '>' : ' ', lines[i]);
         draw_text(d, x + 36, row_y + 4, row, 32);
 
-        if (i == 4) {
+        if (i == 5) {
             /* Visual volume slider bar with thumb knob */
             int sx = x + 60, sy = row_y + 42, sw = w - 120, sh = 14;
             fill_panel(d, sx, sy, sw, sh, editing ? 60 : 45);
@@ -731,14 +750,14 @@ static void toggle_menu(struct btn_state *b, const char *button) {
 }
 
 static void handle_single_mode_tap(struct btn_state *b) {
-    if (b->menu_cursor == 2) {
+    if (b->menu_cursor == 3) {
         xreal_imu_recenter(g_imu);
         b->menu_open = 0;
         b->menu_edit_vol = 0;
         snprintf(b->hud_text, sizeof(b->hud_text), "RECENTERED");
         b->hud_until = now_us() + 1200000LL;
         puts("[menu] RECENTERED");
-    } else if (b->menu_cursor == 7) {
+    } else if (b->menu_cursor == 8) {
         b->menu_open = 0;
         b->menu_edit_vol = 0;
         g_quit = 1;
@@ -814,16 +833,20 @@ static void poll_buttons(struct btn_state *b) {
                         xreal_imu_set_mode(g_imu, g_cfg.dof_mode);
                     } else if (b->menu_cursor == 1) {
                         g_cfg.screen_pct = step_screen_pct(g_cfg.screen_pct, up ? 1 : -1);
-                    } else if (b->menu_cursor == 3) {
-                        g_cfg.updown_mode = !g_cfg.updown_mode;
+                    } else if (b->menu_cursor == 2) {
+                        g_cfg.distance_cm += up ? 25 : -25;
+                        if (g_cfg.distance_cm < 50) g_cfg.distance_cm = 50;
+                        if (g_cfg.distance_cm > 800) g_cfg.distance_cm = 800;
                     } else if (b->menu_cursor == 4) {
+                        g_cfg.updown_mode = !g_cfg.updown_mode;
+                    } else if (b->menu_cursor == 5) {
                         g_cfg.volume += up ? 5 : -5;
                         if (g_cfg.volume < 0) g_cfg.volume = 0;
                         if (g_cfg.volume > 100) g_cfg.volume = 100;
                         b->vol_changed = 1;
-                    } else if (b->menu_cursor == 5) {
-                        g_cfg.seek_step = step_seek_value(g_cfg.seek_step, up ? 1 : -1);
                     } else if (b->menu_cursor == 6) {
+                        g_cfg.seek_step = step_seek_value(g_cfg.seek_step, up ? 1 : -1);
+                    } else if (b->menu_cursor == 7) {
                         g_stretch = !g_stretch;
                         g_cfg.stretch = g_stretch;
                     }
@@ -1140,6 +1163,37 @@ static void clear_video_rect(struct display *d, int x, int y, int width, int hei
         memset(row, 0, (size_t)width * sizeof(*row));
 }
 
+static void compose_video_warp(struct display *d, const struct video_image *image) {
+    double yaw = 0.0, pitch = 0.0;
+    xreal_imu_get_angles(g_imu, &yaw, &pitch);
+
+    const double rad = 3.14159265358979323846 / 180.0;
+    const double focal = ((double)d->width * 0.5) / tan((double)g_cfg.hfov_deg * 0.5 * rad);
+    const double dist = (double)g_cfg.distance_cm / 100.0;
+    const double half_w = ((double)g_cfg.screen_width_cm / 100.0) * 0.5 * ((double)g_cfg.screen_pct / 100.0);
+    const double half_h = half_w * (double)image->height / (double)image->width;
+
+    const double cyw = cos(yaw * rad), syw = sin(yaw * rad);
+    const double cpt = cos(pitch * rad), spt = sin(pitch * rad);
+    const double xs[4] = {-half_w, half_w, half_w, -half_w};
+    const double ys[4] = {-half_h, -half_h, half_h, half_h};
+
+    double q[8];
+    for (int i = 0; i < 4; i++) {
+        const double x = xs[i], y = ys[i], z = dist;
+        const double x1 =  cyw * x + syw * z;
+        const double z1 = -syw * x + cyw * z;
+        const double y2 =  cpt * y - spt * z1;
+        const double z2 =  spt * y + cpt * z1;
+        const double zz = z2 > 0.05 ? z2 : 0.05;
+        q[i * 2]     = d->width * 0.5 + focal * x1 / zz;
+        q[i * 2 + 1] = d->height * 0.5 + focal * y2 / zz;
+    }
+
+    warp_quad(display_pixels(d), d->width, d->height, d->rgb565 ? 2 : 4,
+              image->pixels, image->width, image->height, image->stride, q);
+}
+
 static void compose_video(struct display *d, const struct video_image *image, int dx, int dy) {
     const int x = image->x + dx, y = image->y + dy;
     const int left = x < 0 ? 0 : x;
@@ -1221,7 +1275,8 @@ static void *present_video_thread(void *opaque) {
                 pthread_mutex_unlock(&p->lock);
 
                 d->current = (d->current + 1) % d->num_buffers;
-                compose_video(d, image, dx, dy);
+                if (tracking) compose_video_warp(d, image);
+                else compose_video(d, image, dx, dy);
                 if (progress) draw_progress(d, p->title, position, duration);
                 if (buttons.menu_open) draw_menu(d, &buttons, &config);
                 else if (hud) draw_hud(d, &buttons, config.volume);

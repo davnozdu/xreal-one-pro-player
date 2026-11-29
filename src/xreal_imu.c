@@ -31,6 +31,7 @@
 #define FOLLOW_GAIN      0.35
 #define FOLLOW_MAX_DEG   7.0
 #define FOLLOW_SMOOTH_S  0.10
+#define PREDICT_S        0.02   /* упреждение, как error_delay в конфиге Pilot */
 #define ANCHOR_MAX_DEG   60.0
 #define ANCHOR_SMOOTH_S  0.015
 
@@ -62,6 +63,9 @@ struct xreal_imu {
     double smooth_dy;
     double filtered_dx;
     double filtered_dy;
+    double filt_yaw, filt_pitch;   /* сглаженные углы от якоря, градусы */
+    double prev_yaw, prev_pitch;
+    int have_prev;
     int64_t last_render_us;
     int logged_first;
 };
@@ -74,6 +78,8 @@ static int g_still_streak = 0;
 static int g_bias_updates = 0;
 static double g_bias[3] = {0.0, 0.0, 0.0};
 static double g_head_yaw = 0.0;
+static double g_acc_ref_deg = 0.0;
+static int g_acc_ref_valid = 0;
 static double g_head_pitch = 0.0;
 static uint64_t g_packets = 0;
 
@@ -118,6 +124,10 @@ static void process_one_bsp(const uint8_t *p) {
     double rz =  gz;
 
     g_packets++;
+    const double axf = -((double)raw_ay) * ACC_SCALE_G;
+    const double ayf =  ((double)raw_ax) * ACC_SCALE_G;
+    const double azf =  ((double)raw_az) * ACC_SCALE_G;
+
     if (g_packets == 1 && g_child_shm) {
         double ax = (double)raw_ax * ACC_SCALE_G;
         double ay = (double)raw_ay * ACC_SCALE_G;
@@ -167,6 +177,19 @@ static void process_one_bsp(const uint8_t *p) {
         }
     } else {
         g_still_streak = 0;
+    }
+
+    /* Наклон по гравитации. Опорный вектор берём при первом пакете, поэтому
+     * наклон корпуса IMU на плате на результат не влияет: важна только дельта. */
+    if (dt > 0.0) {
+        const double acc_pitch_deg = atan2(axf, azf) * (180.0 / 3.14159265358979323846);
+        if (!g_acc_ref_valid) {
+            g_acc_ref_deg = acc_pitch_deg;
+            g_acc_ref_valid = 1;
+        }
+        const double alpha = 1.0 - exp(-dt / 0.35);
+        const double drift = (acc_pitch_deg - g_acc_ref_deg) - g_head_pitch;
+        g_head_pitch += drift * alpha;
     }
 
     double cy = ry - g_bias[1];
@@ -420,6 +443,23 @@ void xreal_imu_get_offset(struct xreal_imu *imu, int *out_dx, int *out_dy) {
 
     double dyaw = head_yaw - imu->anchor_yaw;
     double dpitch = head_pitch - imu->anchor_pitch;
+
+    /* Упреждение: сглаживание добавляет задержку, поэтому цель берём с
+     * небольшой добавкой по скорости поворота (Pilot делает то же через
+     * dp.error_delay = 20 ms). */
+    if (imu->have_prev && dt > 1e-4) {
+        double vy = (head_yaw - imu->prev_yaw) / dt;
+        double vp = (head_pitch - imu->prev_pitch) / dt;
+        if (vy >  300.0) vy =  300.0;
+        if (vy < -300.0) vy = -300.0;
+        if (vp >  300.0) vp =  300.0;
+        if (vp < -300.0) vp = -300.0;
+        dyaw   += vy * PREDICT_S;
+        dpitch += vp * PREDICT_S;
+    }
+    imu->prev_yaw = head_yaw;
+    imu->prev_pitch = head_pitch;
+    imu->have_prev = 1;
     double gain = 1.0;
     double smooth_tau = ANCHOR_SMOOTH_S;
 
@@ -452,8 +492,26 @@ void xreal_imu_get_offset(struct xreal_imu *imu, int *out_dx, int *out_dy) {
     imu->filtered_dx = target_dx + error_x * decay;
     imu->filtered_dy = target_dy + error_y * decay;
 
+    /* те же углы, но отдельным фильтром: по ним строится quad экрана */
+    double decay_a = exp(-dt / smooth_tau);
+    imu->filt_yaw   = dyaw   + (imu->filt_yaw   - dyaw)   * decay_a;
+    imu->filt_pitch = dpitch + (imu->filt_pitch - dpitch) * decay_a;
+
     *out_dx = (int)(imu->smooth_dx >= 0.0 ? imu->smooth_dx + 0.5 : imu->smooth_dx - 0.5);
     *out_dy = (int)(imu->smooth_dy >= 0.0 ? imu->smooth_dy + 0.5 : imu->smooth_dy - 0.5);
+    pthread_mutex_unlock(&imu->lock);
+}
+
+void xreal_imu_get_angles(struct xreal_imu *imu, double *yaw_deg, double *pitch_deg) {
+    if (!yaw_deg || !pitch_deg) return;
+    if (!imu) {
+        *yaw_deg = 0.0;
+        *pitch_deg = 0.0;
+        return;
+    }
+    pthread_mutex_lock(&imu->lock);
+    *yaw_deg = imu->filt_yaw;
+    *pitch_deg = imu->filt_pitch;
     pthread_mutex_unlock(&imu->lock);
 }
 

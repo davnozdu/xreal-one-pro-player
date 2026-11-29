@@ -26,6 +26,10 @@ void xreal_imu_recenter(struct xreal_imu *imu);
 
 /* Step filter to current time and output pixel offset (dx, dy) for a 1920x1080 display.
  * Positive dx shifts screen right, positive dy shifts screen down. */
+/* Сглаженные углы поворота головы от якоря, в градусах (+yaw = влево,
+ * +pitch = вниз). Нужны для перспективного квада экрана. */
+void xreal_imu_get_angles(struct xreal_imu *imu, double *yaw_deg, double *pitch_deg);
+
 void xreal_imu_get_offset(struct xreal_imu *imu, int *out_dx, int *out_dy);
 
 /* Diagnostic stats: total packets received, current head yaw/pitch in degrees. */

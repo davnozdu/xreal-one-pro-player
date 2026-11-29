@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 /* Pipe ABI used by the native XREAL launcher. Each record fits in PIPE_BUF. */
-enum { STREAM_PAUSE = 1, STREAM_RESUME, STREAM_SEEK, STREAM_VOLUME, STREAM_STOP };
+enum { STREAM_PAUSE = 1, STREAM_RESUME, STREAM_SEEK, STREAM_VOLUME, STREAM_STOP, STREAM_AUDIO_MODE };
 enum { STREAM_STARTING = 0, STREAM_PLAYING, STREAM_PAUSED, STREAM_ENDED, STREAM_STOPPED, STREAM_ERROR };
 struct stream_command {
     int64_t value;
@@ -17,6 +17,8 @@ struct stream_status {
     int32_t seekable, reserved;
 };
 enum { STREAM_AUDIO_INFO = -1, STREAM_MAX_AUDIO_TRACKS = 32 };
+enum { STREAM_AUDIO_MODE_SUPPORTED = 0x100, STREAM_WAITING_OLED = 0x200 };
+/* Audio mode: bit 0 routes to the phone, bits 1–2 select PCM gain. */
 enum { STREAM_NEEDS_SCALE = 1, STREAM_NEEDS_CODEC = 2 };
 struct stream_audio_info {
     char language[8], title[24];
@@ -29,10 +31,14 @@ _Static_assert(sizeof(struct stream_audio_info) == sizeof(struct stream_status),
 #ifdef XREAL_MEDIA_INPUT
 #include <string.h>
 #include <libavformat/avformat.h>
-static inline int xreal_open_media(AVFormatContext **format, const char *path) {
+static inline int xreal_open_media(AVFormatContext **format, const char *path, int audio) {
     AVDictionary *options = 0;
     if (!strncmp(path, "http://", 7) || !strncmp(path, "https://", 8)) {
-        av_dict_set(&options, "rw_timeout", "12000000", 0);
+        av_dict_set(&options, "rw_timeout", audio ? "6000000" : "12000000", 0);
+        av_dict_set(&options, "reconnect", "1", 0);
+        av_dict_set(&options, "reconnect_on_network_error", "1", 0);
+        av_dict_set(&options, "reconnect_on_http_error", "502,503,504", 0);
+        av_dict_set(&options, "reconnect_delay_max", "2", 0);
         av_dict_set(&options, "protocol_whitelist", "http,https,tcp,tls,crypto", 0);
     }
     int result = avformat_open_input(format, path, 0, &options);

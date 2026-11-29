@@ -572,6 +572,20 @@ int xreal_vdec_probe(void) {
     for (int i = 0; i < (int)sizeof(mod); i++) mod[i] = 0;
     int rc = get_mod ? get_mod(mod) : -999;
     printf("probe: GetModParam rc=%d\n", rc);
+    static unsigned char copy[1024];
+    for (int i = 0; i < (int)sizeof(copy); i++) copy[i] = mod[i];
+    int rc_set = set_mod ? set_mod(copy) : -999;
+    printf("probe: SetModParam(без изменений) rc=%d\n", rc_set);
+    int (*get_info)(int, void *) = dlsym(lib, "AR_MPI_VDEC_GetDecInfo");
+    static unsigned char info[512];
+    int rc_info = get_info ? get_info(0, info) : -999;
+    printf("probe: GetDecInfo(chn0) rc=%d\n", rc_info);
+    for (int i = 0; i < 64; i += 16) {
+        printf("  info %03x:", i);
+        for (int j = 0; j < 16; j++) printf(" %02x", info[i + j]);
+        printf("%c", 10);
+    }
+    fflush(stdout);
     for (int i = 0; i < 256; i += 32) {
         printf("  %03x:", i);
         for (int j = 0; j < 32; j++) printf(" %02x", mod[i + j]);

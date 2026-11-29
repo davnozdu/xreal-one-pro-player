@@ -2,9 +2,14 @@
  *
  * Pilot builds a quad at osd_quad_distance (0.98 m in its config) and warps the
  * picture onto it with DoQuadWarp; our player used to memcpy the rectangle, so
- * the picture could only slide, never turn. Here the rectangle is mapped onto a
- * quadrilateral with a true homography: the row is walked with incremental
- * numerators/denominator (one division per pixel, no per-pixel matrix math). */
+ * the picture could only slide, never turn.
+ *
+ * Inner loop, per destination row:
+ *   1) intersect the row with the four quad edges to get the span inside,
+ *   2) interpolate 1/w, u/w and v/w linearly along that span - for a plane these
+ *      are exact, so the keystone stays correct,
+ *   3) one reciprocal and one nearest sample per pixel.
+ * No per-pixel matrix math and no second scanning pass over the bounding box. */
 
 #include "xreal_warp.h"
 
@@ -24,8 +29,8 @@ static void square_to_quad(const double q[8], double m[3][3]) {
     const double sy = y0 - y1 + y2 - y3;
 
     double a13 = 0.0, a23 = 0.0;
-    const double den = dx1 * dy2 - dx2 * dy1;
     if (fabs(sx) > 1e-9 || fabs(sy) > 1e-9) {
+        const double den = dx1 * dy2 - dx2 * dy1;
         if (fabs(den) > 1e-12) {
             a13 = (sx * dy2 - dx2 * sy) / den;
             a23 = (dx1 * sy - sx * dy1) / den;
@@ -67,6 +72,26 @@ static int invert3(const double in[3][3], double out[3][3]) {
     return 0;
 }
 
+/* Span of the row y inside the convex quad: min and max x of the crossings. */
+static int row_span(const double q[8], double y, double *x_min, double *x_max) {
+    double lo = 1e30, hi = -1e30;
+    for (int i = 0; i < 4; i++) {
+        const double ax = q[i * 2], ay = q[i * 2 + 1];
+        const int j = (i + 1) & 3;
+        const double bx = q[j * 2], by = q[j * 2 + 1];
+        if ((ay <= y && by > y) || (by <= y && ay > y)) {
+            const double t = (y - ay) / (by - ay);
+            const double x = ax + (bx - ax) * t;
+            if (x < lo) lo = x;
+            if (x > hi) hi = x;
+        }
+    }
+    if (hi < lo) return 0;
+    *x_min = lo;
+    *x_max = hi;
+    return 1;
+}
+
 void warp_quad(uint8_t *dst, int dst_w, int dst_h, int bpp,
                const uint8_t *src, int src_w, int src_h, int src_stride,
                const double q[8]) {
@@ -79,60 +104,59 @@ void warp_quad(uint8_t *dst, int dst_w, int dst_h, int bpp,
     double inv[3][3];
     if (invert3(m, inv) != 0) return;
 
-    /* dest -> (u,v) numerators: u = (A*x + B*y + C) / (G*x + H*y + I) */
+    /* dest -> (u,v): u = (A*x + B*y + C) / (G*x + H*y + I) */
     const double A = inv[0][0], B = inv[0][1], C = inv[0][2];
     const double D = inv[1][0], E = inv[1][1], F = inv[1][2];
     const double G = inv[2][0], H = inv[2][1], I = inv[2][2];
 
-    int bb_top = dst_h, bb_bottom = -1, bb_left = dst_w, bb_right = -1;
-    for (int i = 0; i < 4; i++) {
-        int x = (int)lround(q[i * 2]), y = (int)lround(q[i * 2 + 1]);
-        if (y < bb_top) bb_top = y;
-        if (y > bb_bottom) bb_bottom = y;
-        if (x < bb_left) bb_left = x;
-        if (x > bb_right) bb_right = x;
+    double top = q[1], bottom = q[1];
+    for (int i = 1; i < 4; i++) {
+        if (q[i * 2 + 1] < top) top = q[i * 2 + 1];
+        if (q[i * 2 + 1] > bottom) bottom = q[i * 2 + 1];
     }
-    if (bb_top < 0) bb_top = 0;
-    if (bb_left < 0) bb_left = 0;
-    if (bb_bottom >= dst_h) bb_bottom = dst_h - 1;
-    if (bb_right >= dst_w) bb_right = dst_w - 1;
-    if (bb_top > bb_bottom || bb_left > bb_right) return;
+    int y_start = (int)ceil(top);
+    int y_end = (int)floor(bottom);
+    if (y_start < 0) y_start = 0;
+    if (y_end > dst_h - 1) y_end = dst_h - 1;
 
-    const int row_bytes = dst_w * bpp;
+    const size_t row_bytes = (size_t)dst_w * (size_t)bpp;
+    const double sw = (double)src_w, sh = (double)src_h;
 
-    for (int y = bb_top; y <= bb_bottom; y++) {
+    for (int y = y_start; y <= y_end; y++) {
         const double yf = (double)y + 0.5;
-        double num_u = B * yf + C + A * ((double)bb_left + 0.5);
-        double num_v = E * yf + F + D * ((double)bb_left + 0.5);
-        double den   = H * yf + I + G * ((double)bb_left + 0.5);
+        double lo = 0.0, hi = 0.0;
+        if (!row_span(q, yf, &lo, &hi)) continue;
 
-        int first = -1, last = -1;
-        for (int x = bb_left; x <= bb_right; x++) {
-            if (fabs(den) > 1e-9) {
-                const double u = num_u / den;
-                const double v = num_v / den;
-                if (u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0) {
-                    if (first < 0) first = x;
-                    last = x;
-                }
-            }
-            num_u += A;
-            num_v += D;
-            den += G;
-        }
-        if (first < 0) continue;
+        int xa = (int)ceil(lo - 0.5);
+        int xb = (int)floor(hi - 0.5);
+        if (xa < 0) xa = 0;
+        if (xb > dst_w - 1) xb = dst_w - 1;
+        if (xa > xb) continue;
 
-        /* second pass over the inside span only */
-        const double x0f = (double)first + 0.5;
-        num_u = A * x0f + B * yf + C;
-        num_v = D * x0f + E * yf + F;
-        den   = G * x0f + H * yf + I;
+        /* For a plane 1/w, u/w and v/w are linear along the row. */
+        const double xaf = (double)xa + 0.5, xbf = (double)xb + 0.5;
+        const double wa = G * xaf + H * yf + I;
+        const double wb = G * xbf + H * yf + I;
+        if (fabs(wa) < 1e-6 || fabs(wb) < 1e-6) continue;
 
-        uint8_t *drow = dst + (size_t)y * (size_t)row_bytes;
-        for (int x = first; x <= last; x++) {
-            const double invden = 1.0 / den;
-            int sx = (int)(num_u * invden * (double)src_w);
-            int sy = (int)(num_v * invden * (double)src_h);
+        const double iwa = 1.0 / wa, iwb = 1.0 / wb;
+        const double uwa = (A * xaf + B * yf + C) * iwa;
+        const double uwb = (A * xbf + B * yf + C) * iwb;
+        const double vwa = (D * xaf + E * yf + F) * iwa;
+        const double vwb = (D * xbf + E * yf + F) * iwb;
+
+        const double n = (double)(xb - xa);
+        const double step_iw = n > 0.0 ? (iwb - iwa) / n : 0.0;
+        const double step_uw = n > 0.0 ? (uwb - uwa) / n : 0.0;
+        const double step_vw = n > 0.0 ? (vwb - vwa) / n : 0.0;
+
+        uint8_t *drow = dst + (size_t)y * row_bytes;
+        double iw = iwa, uw = uwa, vw = vwa;
+        for (int x = xa; x <= xb; x++) {
+            const double u = uw / iw;
+            const double v = vw / iw;
+            int sx = (int)(u * sw);
+            int sy = (int)(v * sh);
             if (sx < 0) sx = 0;
             if (sx >= src_w) sx = src_w - 1;
             if (sy < 0) sy = 0;
@@ -148,9 +172,9 @@ void warp_quad(uint8_t *dst, int dst_w, int dst_h, int bpp,
                 d[2] = s[2];
                 d[3] = s[3];
             }
-            num_u += A;
-            num_v += D;
-            den += G;
+            iw += step_iw;
+            uw += step_uw;
+            vw += step_vw;
         }
     }
 }

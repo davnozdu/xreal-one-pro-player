@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <stdlib.h>
 
 #include <libavcodec/bsf.h>
 
@@ -78,12 +79,20 @@ struct xreal_vdec {
     int (*invalid_cache_pa)(uint64_t, uint32_t);
 };
 
+static int env_int(const char *name, int fallback) {
+    const char *v = getenv(name);
+    return v && *v ? (int)strtol(v, NULL, 10) : fallback;
+}
+
 static int start_decoder(struct xreal_vdec *d) {
-    const int h264 = 1, profile = 3;
+    const int h264 = 1;
+    int profile = env_int("XREAL_VDEC_PROFILE", 3);
     int high_res = (d->width * d->height) > (1280 * 720);
-    int queued_frames = high_res ? 4 : 10;
-    int references = high_res ? 2 : 4;
-    d->max_pending = high_res ? 3 : 6;
+    int queued_frames = env_int("XREAL_VDEC_QUEUE", high_res ? 4 : 10);
+    int references = env_int("XREAL_VDEC_REFS", high_res ? 2 : 4);
+    d->max_pending = env_int("XREAL_VDEC_PENDING", high_res ? 3 : 6);
+    fprintf(stderr, "[vdec] start profile=%d queue=%d refs=%d %dx%d br=%d fps=%d\n",
+            profile, queued_frames, references, d->width, d->height, d->bitrate, d->fps);
     if (d->start(d->handle, h264, profile, d->width, d->height,
                  d->bitrate, d->fps, queued_frames, references) != 0) return -1;
     d->active = 1;

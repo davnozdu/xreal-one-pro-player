@@ -91,7 +91,7 @@ static int start_decoder(struct xreal_vdec *d) {
     int queued_frames = env_int("XREAL_VDEC_QUEUE", high_res ? 4 : 10);
     int references = env_int("XREAL_VDEC_REFS", high_res ? 2 : 4);
     d->max_pending = env_int("XREAL_VDEC_PENDING", high_res ? 3 : 6);
-    fprintf(stderr, "[vdec] start profile=%d queue=%d refs=%d %dx%d br=%d fps=%d\n",
+    printf("[vdec] start profile=%d queue=%d refs=%d %dx%d br=%d fps=%d\n",
             profile, queued_frames, references, d->width, d->height, d->bitrate, d->fps);
     if (d->start(d->handle, h264, profile, d->width, d->height,
                  d->bitrate, d->fps, queued_frames, references) != 0) return -1;

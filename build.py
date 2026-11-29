@@ -17,7 +17,7 @@ STUBS = [
         'ioctl', 'signal', 'clock_gettime', '__errno_location', 'mmap', 'munmap',
     ]),
     ('libdl.so.2', 'GLIBC_2.17', ['dlopen', 'dlsym', 'dlerror']),
-    ('libm.so.6', 'GLIBC_2.17', ['exp']),
+    ('libm.so.6', 'GLIBC_2.17', ['exp', 'atan2', 'tan', 'cos', 'sin', 'lround', 'sqrt', 'pow']),
     ('libpthread.so.0', 'GLIBC_2.17', [
         'pthread_create', 'pthread_join',
         'pthread_mutex_init', 'pthread_mutex_destroy', 'pthread_mutex_lock', 'pthread_mutex_unlock',

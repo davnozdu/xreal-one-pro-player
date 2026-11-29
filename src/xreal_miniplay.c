@@ -1190,6 +1190,25 @@ static void compose_video_warp(struct display *d, const struct video_image *imag
         q[i * 2 + 1] = d->height * 0.5 + focal * y2 / zz;
     }
 
+    /* Пока голова стоит, квад почти не двигается — варп на 1080p стоит ~50 мс,
+     * а обычный memcpy того же кадра в разы дешевле. Варпуем только при движении. */
+    static double last_q[8];
+    static int have_last;
+    double worst = 0.0;
+    if (have_last) {
+        for (int i = 0; i < 8; i++) {
+            double dd = q[i] - last_q[i];
+            if (dd < 0) dd = -dd;
+            if (dd > worst) worst = dd;
+        }
+    }
+    if (have_last && worst < 0.75) {
+        compose_video(d, image, 0, 0);
+        return;
+    }
+    for (int i = 0; i < 8; i++) last_q[i] = q[i];
+    have_last = 1;
+
     warp_quad((uint8_t *)display_pixels(d), d->width, d->height, d->rgb565 ? 2 : 4,
               image->pixels, image->width, image->height, image->stride, q);
 }

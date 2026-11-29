@@ -550,8 +550,9 @@ int xreal_vdec_probe(void) {
     printf("probe: codec=%s\n", codec ? "ok" : dlerror());
     fflush(stdout);
     static const char *chain[] = {
-        "/usr/lib/libbinder_ipc.so", "/usr/lib/libhal_sys.so", "/usr/lib/libmpi_sys.so",
-        "/usr/lib/libmpi_vb.so", "/usr/lib/libmpi_vdec.so",
+        "/usr/lib/libmpp_service.so", "/usr/lib/libhal_proc.so", "/usr/lib/libhal_vb.so",
+        "/usr/lib/libhal_sysctl.so", "/usr/lib/libbinder_ipc.so", "/usr/lib/libhal_sys.so",
+        "/usr/lib/libmpi_sys.so", "/usr/lib/libmpi_vb.so", "/usr/lib/libmpi_vdec.so",
     };
     void *lib = NULL;
     for (unsigned ci = 0; ci < sizeof(chain) / sizeof(chain[0]); ci++) {

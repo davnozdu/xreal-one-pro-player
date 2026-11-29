@@ -968,7 +968,7 @@ struct video {
 
 static int open_video(struct video *v, const char *path, int prefer_hardware, int reorder_depth,
                       int *stream_retry) {
-    if (xreal_open_media(&v->format, path) < 0 ||
+    if (xreal_open_media(&v->format, path, 0) < 0 ||
         avformat_find_stream_info(v->format, NULL) < 0) return -1;
     const AVCodec *decoder = NULL;
     int index = av_find_best_stream(v->format, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
@@ -1190,7 +1190,7 @@ static void compose_video_warp(struct display *d, const struct video_image *imag
         q[i * 2 + 1] = d->height * 0.5 + focal * y2 / zz;
     }
 
-    warp_quad(display_pixels(d), d->width, d->height, d->rgb565 ? 2 : 4,
+    warp_quad((uint8_t *)display_pixels(d), d->width, d->height, d->rgb565 ? 2 : 4,
               image->pixels, image->width, image->height, image->stride, q);
 }
 

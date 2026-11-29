@@ -126,6 +126,7 @@ static void process_one_bsp(const uint8_t *p) {
     g_packets++;
     const double axf = -((double)raw_ay) * ACC_SCALE_G;
     const double ayf =  ((double)raw_ax) * ACC_SCALE_G;
+    (void)ayf;
     const double azf =  ((double)raw_az) * ACC_SCALE_G;
 
     if (g_packets == 1 && g_child_shm) {

@@ -40,6 +40,7 @@ struct imu_shm {
     volatile int stop;
     volatile int ready;
     volatile int tracking;
+    volatile int recenter;   /* 1 = пересчитать опорный вектор гравитации */
     volatile uint64_t packets;
     volatile double head_yaw;
     volatile double head_pitch;
@@ -182,6 +183,14 @@ static void process_one_bsp(const uint8_t *p) {
 
     /* Наклон по гравитации. Опорный вектор берём при первом пакете, поэтому
      * наклон корпуса IMU на плате на результат не влияет: важна только дельта. */
+    if (__atomic_load_n(&g_child_shm->recenter, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&g_child_shm->recenter, 0, __ATOMIC_RELEASE);
+        g_acc_ref_valid = 0;
+        g_head_pitch = 0.0;
+        g_head_yaw = 0.0;
+        g_last_ts_ns = 0;
+    }
+
     if (dt > 0.0) {
         const double acc_pitch_deg = atan2(axf, azf) * (180.0 / 3.14159265358979323846);
         if (!g_acc_ref_valid) {
@@ -390,6 +399,7 @@ void xreal_imu_set_mode(struct xreal_imu *imu, int mode) {
         imu->smooth_dy = 0.0;
     }
     recenter_locked(imu);
+    __atomic_store_n(&imu->shm->recenter, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&imu->shm->tracking, mode != XREAL_DOF_OFF, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&imu->lock);
 }
@@ -398,6 +408,7 @@ void xreal_imu_recenter(struct xreal_imu *imu) {
     if (!imu) return;
     pthread_mutex_lock(&imu->lock);
     recenter_locked(imu);
+    __atomic_store_n(&imu->shm->recenter, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&imu->lock);
 }
 
@@ -470,7 +481,20 @@ void xreal_imu_get_offset(struct xreal_imu *imu, int *out_dx, int *out_dy) {
     double smooth_tau = ANCHOR_SMOOTH_S;
 
     if (imu->mode == XREAL_DOF_FOLLOW) {
-        double decay = exp(-dt / FOLLOW_TAU_S);
+        /* Следуем за головой только пока она реально поворачивается: на месте
+         * якорь заморожен, и картинка остаётся там, куда её увели. */
+        static double prev_raw_yaw = 0.0, prev_raw_pitch = 0.0;
+        static int have_raw = 0;
+        double speed = 0.0;
+        if (have_raw && dt > 1e-4) {
+            double vy = (head_yaw - prev_raw_yaw) / dt;
+            double vp = (head_pitch - prev_raw_pitch) / dt;
+            speed = sqrt(vy * vy + vp * vp);
+        }
+        prev_raw_yaw = head_yaw;
+        prev_raw_pitch = head_pitch;
+        have_raw = 1;
+        double decay = speed > 4.0 ? exp(-dt / FOLLOW_TAU_S) : 0.0;
         imu->anchor_yaw = head_yaw - dyaw * decay;
         imu->anchor_pitch = head_pitch - dpitch * decay;
         dyaw   = limit_follow(dyaw * decay);

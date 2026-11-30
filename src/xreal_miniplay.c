@@ -1020,6 +1020,11 @@ static int open_video(struct video *v, const char *path, int prefer_hardware, in
     int index = av_find_best_stream(v->format, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     if (index < 0) return -1;
     v->stream = v->format->streams[index];
+    /* HLS opens every variant and audio rendition; without this the glasses kept
+     * downloading all of them (4 video variants + audio, 4.0 Mbit/s for a 1.5 Mbit/s
+     * stream) and opened five segments in a row at every boundary on this thread. */
+    for (unsigned i = 0; i < v->format->nb_streams; i++)
+        if ((int)i != index) v->format->streams[i]->discard = AVDISCARD_ALL;
     AVCodecParameters *params = v->stream->codecpar;
     if (stream_retry && (params->width > OLED_WIDTH || params->height > OLED_HEIGHT)) {
         *stream_retry = STREAM_NEEDS_SCALE;

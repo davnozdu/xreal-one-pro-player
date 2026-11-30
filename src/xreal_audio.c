@@ -129,6 +129,10 @@ static int open_source(struct xreal_audio *a, const char *path, int track) {
     a->stream = a->format->streams[index];
     int video_index = av_find_best_stream(a->format, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     a->seek_stream = video_index >= 0 ? a->format->streams[video_index] : a->stream;
+    /* The video has its own demuxer; here HLS would fetch every variant as well. */
+    if (hls)
+        for (unsigned i = 0; i < a->format->nb_streams; i++)
+            if ((int)i != index) a->format->streams[i]->discard = AVDISCARD_ALL;
     a->origin_us = a->format->start_time == AV_NOPTS_VALUE ? 0 : a->format->start_time;
     if (a->stream->start_time != AV_NOPTS_VALUE) {
         a->next_us = av_rescale_q(a->stream->start_time, a->stream->time_base, AV_TIME_BASE_Q) - a->origin_us;

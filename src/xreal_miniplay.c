@@ -1992,6 +1992,7 @@ int main(int argc, char **argv) {
     int64_t start_ms = -1;
     int native_yuv = 0, hardware_decode = 1, reorder_depth = 1, pause_pilot = 0;
     g_live = getenv("XREAL_LIVE") && getenv("XREAL_LIVE")[0] == '1';
+    g_airmouse = g_live;   /* before the IMU starts: it must keep the gyro running */
     while (argc > 1) {
         if (strcmp(argv[1], "--vdec-probe") == 0) return xreal_vdec_probe();
         if (strcmp(argv[1], "--yuv") == 0) native_yuv = 1;
@@ -2103,10 +2104,7 @@ int main(int argc, char **argv) {
             fflush(stdout);
         }
     }
-    if (g_live) {
-        g_airmouse = 1;
-        airmouse_setup(argv[1]);
-    }
+    if (g_live) airmouse_setup(argv[1]);
     if (!demo && open_video(&video, argv[1], hardware_decode, reorder_depth,
                             report_tracks ? &playback.stream_retry : NULL) != 0) {
         printf("Cannot decode video from %s\n", playback.title);

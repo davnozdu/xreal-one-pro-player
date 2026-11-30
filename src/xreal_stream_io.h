@@ -51,6 +51,9 @@ static inline int xreal_open_media(AVFormatContext **format, const char *path, i
         av_dict_set(&options, "probesize", "262144", 0);
         av_dict_set(&options, "analyzeduration", "300000", 0);
         av_dict_set(&options, "framerate", "60", 0);
+        /* A still app screen sends no frames for minutes; the 12 s read timeout ended the
+         * player. The phone closes the stream when the session ends. */
+        av_dict_set(&options, "rw_timeout", "0", 0);
     }
     int result = avformat_open_input(format, path, input, &options);
     av_dict_free(&options);

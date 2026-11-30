@@ -366,7 +366,22 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
             .width = (uint32_t)d->width, .height = (uint32_t)d->height, .format = osd_fmt,
             .stride = (uint32_t)d->width, .size = d->frame_bytes, .pool = (uint32_t)d->pool,
         };
-        if (allocate(frame) != 0) {
+        int allocated = allocate(frame);
+        if (allocated != 0 && !d->pool_owned) {
+            /* The borrowed pool had no free block: give back what we took and use our own. */
+            for (int j = 0; j < d->allocated; j++) d->free_frame(&d->frames[j]);
+            d->allocated = 0;
+            d->pool = create_pool(&config);
+            d->pool_owned = 1;
+            printf("Borrowed VB pool is full; own display pool %d\n", d->pool);
+            if (d->pool < 0) {
+                puts("Cannot create the display buffer pool");
+                return -1;
+            }
+            i = -1;
+            continue;
+        }
+        if (allocated != 0) {
             puts("Cannot allocate a display frame");
             return -1;
         }

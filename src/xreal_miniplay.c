@@ -530,6 +530,7 @@ static int g_airmouse;
 static double g_cursor_x = 5000, g_cursor_y = 5000; /* 0..10000 across the picture */
 static double g_cursor_yaw, g_cursor_pitch;
 static int g_cursor_ready;
+static int64_t g_cursor_at;
 static uint32_t g_input_addr; /* network order */
 static uint16_t g_input_port; /* network order */
 static char g_input_path[192];
@@ -739,6 +740,14 @@ static int airmouse_update(void) {
     g_cursor_pitch = pitch;
     if (dyaw > 180) dyaw -= 360;
     if (dyaw < -180) dyaw += 360;
+    /* Gyro drift is slow and steady: ignore motion below ~1.5 deg/s, so the cursor stays put
+     * while the head is still and still follows any deliberate turn. */
+    int64_t now = now_us();
+    double dt = g_cursor_at ? (now - g_cursor_at) / 1e6 : 0.016;
+    g_cursor_at = now;
+    if (dt <= 0 || dt > 0.25) dt = 0.016;
+    if (dyaw < 1.5 * dt && dyaw > -1.5 * dt) dyaw = 0;
+    if (dpitch < 1.5 * dt && dpitch > -1.5 * dt) dpitch = 0;
     /* ~40 px per degree on the 1920x1080 picture: the cursor follows the gaze. +yaw = left,
      * +pitch = down (xreal_imu.h). */
     double old_x = g_cursor_x, old_y = g_cursor_y;
@@ -1000,7 +1009,14 @@ static void poll_buttons(struct btn_state *b) {
                     if (b->mode_taps >= 3) {
                         b->mode_taps = 0;
                         b->mode_tap_deadline = 0;
-                        if (!b->menu_open) {
+                        if (!b->menu_open && g_airmouse) {
+                            /* AirMouse: put the cursor back in the middle */
+                            g_cursor_x = g_cursor_y = 5000;
+                            g_cursor_ready = 0;
+                            b->ui_dirty = 1;
+                            puts("[airmouse] cursor centred");
+                            fflush(stdout);
+                        } else if (!b->menu_open) {
                             xreal_imu_recenter(g_imu);
                             snprintf(b->hud_text, sizeof(b->hud_text), "RECENTERED");
                             b->hud_until = now + 1200000LL;

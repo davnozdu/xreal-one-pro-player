@@ -45,9 +45,9 @@ static inline int xreal_open_media(AVFormatContext **format, const char *path, i
     const AVInputFormat *input = 0;
     const char *live = getenv("XREAL_LIVE");
     if (live && *live == '1' && !audio) {
-        /* Raw Annex-B H.264 (scrcpy raw_stream) over tcp://: no buffering, short probe. */
+        /* Raw Annex-B H.264 (scrcpy raw_stream) over tcp://: short probe. No 'nobuffer':
+         * it drops the probed packets, and with them SPS/PPS and the first IDR. */
         input = av_find_input_format("h264");
-        av_dict_set(&options, "fflags", "nobuffer", 0);
         av_dict_set(&options, "probesize", "262144", 0);
         av_dict_set(&options, "analyzeduration", "300000", 0);
         av_dict_set(&options, "framerate", "60", 0);

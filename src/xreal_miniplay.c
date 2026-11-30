@@ -1866,6 +1866,14 @@ static int play_zero_copy(struct video *v, struct display *d, struct playback *p
     p->have_frame = 1;
     puts("[zerocopy] decoder buffers go straight to the VO layers (YUV420P)");
     fflush(stdout);
+    /* The VO takes a VB block, not just an address: find the decoder buffer's own block. */
+    void *vb = dlopen("/usr/lib/libmpi_vb.so", RTLD_NOW | RTLD_GLOBAL);
+    uint32_t (*phys2handle)(uint64_t) = vb ? (uint32_t (*)(uint64_t))dlsym(vb, "AR_MPI_VB_PhysAddr2Handle") : NULL;
+    int32_t (*handle2pool)(uint32_t) = vb ? (int32_t (*)(uint32_t))dlsym(vb, "AR_MPI_VB_Handle2PoolId") : NULL;
+    printf("[zerocopy] template block=%u pool=%u, PhysAddr2Handle %s\n", d->frames[0].block, d->frames[0].pool,
+           phys2handle && handle2pool ? "found" : "missing");
+    fflush(stdout);
+    int logged_block = 0;
     while (!g_quit) {
         poll_buttons(p->buttons);
         struct xreal_raw_frame *f = &frames[cur];
@@ -1881,7 +1889,20 @@ static int play_zero_copy(struct video *v, struct display *d, struct playback *p
         out.height = (uint32_t)f->height;
         out.format = OLED_YUV_FORMAT;
         out.stride = f->stride[0];
-        out.size = f->stride[0] * (uint32_t)f->height * 3u / 2u;
+        out.size = (uint32_t)(f->phys[2] - f->phys[0]) + f->stride[2] * (uint32_t)((f->height + 1) / 2);
+        if (phys2handle && handle2pool) {
+            uint32_t block = phys2handle(f->phys[0]);
+            int32_t pool = block != 0xffffffffu ? handle2pool(block) : -1;
+            if (logged_block++ < 3) {
+                printf("[zerocopy] pa=0x%llx -> block=0x%x pool=%d size=%u\n",
+                       (unsigned long long)f->phys[0], block, pool, out.size);
+                fflush(stdout);
+            }
+            if (block != 0xffffffffu && pool >= 0) {
+                out.block = block;
+                out.pool = (uint32_t)pool;
+            }
+        }
         uint8_t *raw = (uint8_t *)&out;
         memcpy(raw + 0x5c, f->stride, sizeof(f->stride));   /* Y, U, V strides */
         memcpy(raw + 0xf0, f->phys, sizeof(f->phys));       /* Y, U, V physical addresses */

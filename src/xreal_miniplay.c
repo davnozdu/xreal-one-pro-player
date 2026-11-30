@@ -348,6 +348,11 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
         config.block_count = 2;
         d->pool = create_pool(&config);
     }
+    if (d->pool < 0 && d->num_buffers > 1) {
+        d->num_buffers = 1;
+        config.block_count = 1;
+        d->pool = create_pool(&config);
+    }
     if (d->pool < 0) {
         puts("Cannot create the display buffer pool");
         return -1;
@@ -372,8 +377,15 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
             for (int j = 0; j < d->allocated; j++) d->free_frame(&d->frames[j]);
             d->allocated = 0;
             d->pool = create_pool(&config);
+            if (d->pool < 0 && d->num_buffers > 1) {
+                /* No contiguous room for two 1080p buffers next to a 1080p decoder:
+                 * a single buffer still shows the video. */
+                d->num_buffers = 1;
+                config.block_count = 1;
+                d->pool = create_pool(&config);
+            }
             d->pool_owned = 1;
-            printf("Borrowed VB pool is full; own display pool %d\n", d->pool);
+            printf("Borrowed VB pool is full; own display pool %d (buffers=%d)\n", d->pool, d->num_buffers);
             if (d->pool < 0) {
                 puts("Cannot create the display buffer pool");
                 return -1;

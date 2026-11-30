@@ -1057,7 +1057,17 @@ static void poll_buttons(struct btn_state *b) {
                         b->mode_taps = 0;
                         b->mode_tap_deadline = 0;
                         if (!b->menu_open && g_airmouse) {
-                            airmouse_center(b);
+                            /* triple tap: hide / show the cursor (hold centres it) */
+                            if (g_cursor_hidden) {
+                                airmouse_show(b);
+                            } else {
+                                g_cursor_hidden = 1;
+                                b->ui_dirty = 1;
+                            }
+                            snprintf(b->hud_text, sizeof(b->hud_text), g_cursor_hidden ? "CURSOR HIDDEN" : "CURSOR SHOWN");
+                            b->hud_until = now + 1000000LL;
+                            printf("[airmouse] cursor %s (triple tap)\n", g_cursor_hidden ? "hidden" : "shown");
+                            fflush(stdout);
                         } else if (!b->menu_open) {
                             xreal_imu_recenter(g_imu);
                             snprintf(b->hud_text, sizeof(b->hud_text), "RECENTERED");

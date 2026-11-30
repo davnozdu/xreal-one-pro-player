@@ -520,6 +520,7 @@ static void flush_display_frame(struct display *d) {
 static volatile sig_atomic_t g_quit = 0;
 static volatile pid_t g_pilot_pid = -1;
 static int64_t g_lead_us;
+static int g_live; /* XREAL_LIVE=1: raw H.264 screen stream, present on decode */
 static int g_stretch = 0;
 static int64_t g_guard_us = 8200;
 static void on_sig(int sig) { (void)sig; g_quit = 1; }
@@ -1716,6 +1717,9 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             p->progress_until = 0;
             if (max_secs > 0) p->end_us = anchor + max_secs * (int64_t)AV_TIME_BASE;
             if (audio_update(&p->audio, p->clock_us, !p->paused_at_us, -1) != 0) return -1;
+        } else if (g_live) {
+            /* Live screen stream: show every frame as soon as it is decoded. */
+            p->clock_us = now_us() - pts;
         } else {
             int64_t now = now_us();
             if (now - p->clock_us - pts > 2 * interval &&
@@ -1829,6 +1833,7 @@ int main(int argc, char **argv) {
     int stream_control = -1, stream_status = -1, audio_track = -1, start_paused = 0, report_tracks = 0;
     int64_t start_ms = -1;
     int native_yuv = 0, hardware_decode = 1, reorder_depth = 1, pause_pilot = 0;
+    g_live = getenv("XREAL_LIVE") && getenv("XREAL_LIVE")[0] == '1';
     while (argc > 1) {
         if (strcmp(argv[1], "--vdec-probe") == 0) return xreal_vdec_probe();
         if (strcmp(argv[1], "--yuv") == 0) native_yuv = 1;

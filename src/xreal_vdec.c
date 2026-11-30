@@ -63,7 +63,7 @@ struct xreal_vdec {
     int queue[VDEC_SLOTS];
     int ready_q[VDEC_READY_CAP];
     int q_count, reorder_depth, ready_head, ready_tail, ready_count, current_slot;
-    int active, fps, width, height, bitrate, pending, max_pending, eof, pts_logged;
+    int active, fps, width, height, bitrate, pending, max_pending, eof, pts_logged, live;
     pthread_mutex_t lock;
     pthread_cond_t cond;
     pthread_t thread;
@@ -100,7 +100,7 @@ static int start_decoder(struct xreal_vdec *d) {
      * needs several packets before the first picture leaves the decoder. With 3
      * in flight a 1080p start failed on the first poll; 8 starts and plays it
      * (compressed packets only - the frame pool size is fixed by the library). */
-    d->max_pending = env_int("XREAL_VDEC_PENDING", 8);
+    d->max_pending = env_int("XREAL_VDEC_PENDING", d->live ? 1 : 8);
     printf("[vdec] start profile=%d queue=%d refs=%d %dx%d br=%d fps=%d\n",
             profile, queued_frames, references, d->width, d->height, d->bitrate, d->fps);
     {
@@ -195,7 +195,8 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
     d->stream = stream;
     d->width = params->width;
     d->height = params->height;
-    d->ahead_limit = params->video_delay > 0 ? VDEC_LOOKAHEAD : 4;
+    d->live = env_int("XREAL_LIVE", 0);
+    d->ahead_limit = d->live ? 1 : params->video_delay > 0 ? VDEC_LOOKAHEAD : 4;
     for (int i = 0; i < d->ahead_limit; i++) {
         d->ahead[i] = av_packet_alloc();
         if (!d->ahead[i]) goto fail;
@@ -341,6 +342,17 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
     struct decoder_frame hw = {0};
     {
         int rc = d->receive(d->handle, &hw, 0);
+        /* Live: a screen stream has no B-frames, so wait briefly for the picture of the
+         * packet just sent instead of queueing more input (each queued packet is a frame
+         * of latency); feed another packet only if the decoder really needs one. */
+        for (int waited = 0; d->live && (rc != 0 || !hw.metadata) && !d->eof && waited < 2000; waited++) {
+            if (waited % 20 == 19 && d->pending < 8) {
+                if (send_packet(d, format) < 0) return -1;
+            } else {
+                usleep(1000);
+            }
+            rc = d->receive(d->handle, &hw, 0);
+        }
         if (vdbg_on()) {
             static int n;
             if (n++ < 40 || rc != 0) {

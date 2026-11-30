@@ -29,6 +29,7 @@ _Static_assert(sizeof(struct stream_status) == 40, "stream status ABI");
 _Static_assert(sizeof(struct stream_audio_info) == sizeof(struct stream_status), "stream audio ABI");
 
 #ifdef XREAL_MEDIA_INPUT
+#include <stdlib.h>
 #include <string.h>
 #include <libavformat/avformat.h>
 static inline int xreal_open_media(AVFormatContext **format, const char *path, int audio) {
@@ -41,7 +42,17 @@ static inline int xreal_open_media(AVFormatContext **format, const char *path, i
         av_dict_set(&options, "reconnect_delay_max", "2", 0);
         av_dict_set(&options, "protocol_whitelist", "http,https,tcp,tls,crypto", 0);
     }
-    int result = avformat_open_input(format, path, 0, &options);
+    const AVInputFormat *input = 0;
+    const char *live = getenv("XREAL_LIVE");
+    if (live && *live == '1' && !audio) {
+        /* Raw Annex-B H.264 (scrcpy raw_stream) over tcp://: no buffering, short probe. */
+        input = av_find_input_format("h264");
+        av_dict_set(&options, "fflags", "nobuffer", 0);
+        av_dict_set(&options, "probesize", "262144", 0);
+        av_dict_set(&options, "analyzeduration", "300000", 0);
+        av_dict_set(&options, "framerate", "60", 0);
+    }
+    int result = avformat_open_input(format, path, input, &options);
     av_dict_free(&options);
     return result;
 }

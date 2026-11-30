@@ -777,6 +777,8 @@ static void draw_menu(struct display *d, const struct btn_state *b, const struct
 }
 
 static void toggle_pause(struct btn_state *b) {
+    /* A mirrored app has no pause: stopping the reads would back the phone's stream up. */
+    if (g_live) return;
     b->paused = !b->paused;
     printf("[btn] %s\n", b->paused ? "PAUSED" : "RESUMED");
     fflush(stdout);
@@ -816,10 +818,10 @@ static void poll_buttons(struct btn_state *b) {
     while (b->stream_control >= 0 &&
            read(b->stream_control, &command, sizeof(command)) == (ssize_t)sizeof(command)) {
         switch (command.operation) {
-        case STREAM_PAUSE: b->paused = 1; break;
+        case STREAM_PAUSE: if (!g_live) b->paused = 1; break;
         case STREAM_RESUME: b->paused = 0; break;
         case STREAM_SEEK:
-            if (command.value >= 0 && command.value <= INT64_MAX / 1000) {
+            if (!g_live && command.value >= 0 && command.value <= INT64_MAX / 1000) {
                 b->seek_absolute_us = command.value * 1000;
                 b->seek_delta = 0;
             }
@@ -909,7 +911,7 @@ static void poll_buttons(struct btn_state *b) {
                 save_config();
                 printf("[btn] volume %d%%\n", g_cfg.volume);
                 fflush(stdout);
-            } else {
+            } else if (!g_live) {
                 int step = g_cfg.seek_step;
                 b->seek_delta += up ? step : -step;
                 printf("[btn] seek %+ds\n", up ? step : -step);
@@ -952,7 +954,7 @@ static void poll_buttons(struct btn_state *b) {
             toggle_pause(b);
         } else if (taps == 2) {
             toggle_menu(b, "ALT");
-        } else if (taps == 3) {
+        } else if (taps == 3 && !g_live) {
             /* Give the standalone watcher a chance to see a continued five-tap gesture. */
             puts("[btn] alt triple-click quit");
             fflush(stdout);

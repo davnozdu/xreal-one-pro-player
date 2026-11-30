@@ -774,13 +774,6 @@ static int airmouse_update(void) {
     return moved;
 }
 
-static void airmouse_show(struct btn_state *b) {
-    g_cursor_hidden = 0;
-    g_cursor_activity = now_us();
-    g_cursor_ready = 0;
-    b->ui_dirty = 1;
-}
-
 /* Arrow cursor, white with a dark edge, tip at the cursor position inside the picture. */
 static void draw_cursor(struct display *d, int left, int top, int width, int height) {
     int tip_x = left + (int)(g_cursor_x * width / 10000.0);
@@ -949,6 +942,13 @@ static void draw_menu(struct display *d, const struct btn_state *b, const struct
         }
         row_y += row_h + 6;
     }
+}
+
+static void airmouse_show(struct btn_state *b) {
+    g_cursor_hidden = 0;
+    g_cursor_activity = now_us();
+    g_cursor_ready = 0;
+    b->ui_dirty = 1;
 }
 
 static void airmouse_center(struct btn_state *b) {

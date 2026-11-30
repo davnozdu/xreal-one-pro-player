@@ -27,13 +27,7 @@
 #define GYRO_SCALE_DPS   (4000.0 / 8388608.0)
 #define ACC_SCALE_G      (32.0   / 8388608.0)
 #define PX_PER_DEG       41.2   /* 1101.5 px / tan(25 deg): 50 deg across the 1920x1080 diagonal */
-#define FOLLOW_TAU_S     0.32
-#define FOLLOW_GAIN      0.35
-#define FOLLOW_MAX_DEG   7.0
-#define FOLLOW_SMOOTH_S  0.10
-#define PREDICT_S        0.02   /* упреждение, как error_delay в конфиге Pilot */
 #define ANCHOR_MAX_DEG   60.0
-#define ANCHOR_SMOOTH_S  0.015
 
 struct imu_shm {
     volatile uint32_t seq;
@@ -44,6 +38,8 @@ struct imu_shm {
     volatile uint64_t packets;
     volatile double head_yaw;
     volatile double head_pitch;
+    volatile double yaw_rate, pitch_rate;   /* deg/s, low-passed at 1 kHz */
+    volatile int64_t sample_us;             /* CLOCK_MONOTONIC when the angles were published */
     volatile int32_t dbg_raw[3];
     volatile double dbg_dps[3];
     volatile double dbg_acc[3];
@@ -78,6 +74,7 @@ static double g_bias[3] = {0.0, 0.0, 0.0};      /* dps, FLU body axes */
 static int g_bias_valid = 0;
 static double g_head_yaw = 0.0;                 /* deg, + = left */
 static double g_head_pitch = 0.0;               /* deg, + = down */
+static double g_yaw_rate = 0.0, g_pitch_rate = 0.0;
 static uint64_t g_packets = 0;
 /* Orientation world<-body (FLU world, Z up) and the filtered sensors. */
 static double g_q[4] = {1.0, 0.0, 0.0, 0.0};
@@ -190,10 +187,10 @@ static void process_one_bsp(const uint8_t *p) {
         g_child_shm->dbg_ts = ts_ns;
     }
 
-    if (__atomic_load_n(&g_child_shm->recenter, __ATOMIC_ACQUIRE)) {
+    /* Recenter moves the player's anchor to the current angles; the angles themselves
+     * must not jump, or the anchor taken a moment earlier would be stale. */
+    if (__atomic_load_n(&g_child_shm->recenter, __ATOMIC_ACQUIRE))
         __atomic_store_n(&g_child_shm->recenter, 0, __ATOMIC_RELEASE);
-        g_ref_valid = 0;
-    }
 
     double dt = 0.0;
     if (g_last_ts_ns > 0 && ts_ns > g_last_ts_ns) {
@@ -224,19 +221,19 @@ static void process_one_bsp(const uint8_t *p) {
     }
     if (++g_win_count >= STATIC_WINDOW) {
         /* A steady turn also has a flat rate: the window mean must be near the bias too
-         * (bias itself is clamped to +-2.5 dps). */
+         * (bias itself is clamped to +-5 dps; this unit reads ~2.9 dps at rest). */
         int still = 1;
         for (int i = 0; i < 3; i++) {
             double mean = g_win_sum[i] / STATIC_WINDOW;
             if (g_win_max[i] - g_win_min[i] > STATIC_PTP_DPS ||
-                dabs(mean - (g_bias_valid ? g_bias[i] : 0.0)) > (g_bias_valid ? 1.0 : 2.5)) still = 0;
+                dabs(mean - (g_bias_valid ? g_bias[i] : 0.0)) > (g_bias_valid ? 1.0 : 5.0)) still = 0;
         }
         if (still) {
             const double window_s = dt > 0.0 ? dt * STATIC_WINDOW : 0.1;
             const double k = g_bias_valid ? 1.0 - exp(-window_s / BIAS_TAU_S) : 1.0;
             for (int i = 0; i < 3; i++) {
                 double mean = g_win_sum[i] / STATIC_WINDOW;
-                g_bias[i] = dclamp(g_bias[i] + (mean - g_bias[i]) * k, -2.5, 2.5);
+                g_bias[i] = dclamp(g_bias[i] + (mean - g_bias[i]) * k, -5.0, 5.0);
             }
             g_bias_valid = 1;
             if (g_child_shm)
@@ -303,8 +300,19 @@ static void process_one_bsp(const uint8_t *p) {
     double dyaw = yaw - g_ref_yaw;
     while (dyaw > 180.0) dyaw -= 360.0;
     while (dyaw < -180.0) dyaw += 360.0;
+    const double new_pitch = -(elev - g_ref_elev);
+    if (dt > 0.0) {
+        /* Rates for extrapolating to the display time: the angles reach the player in
+         * batches of ~10 samples, so their age varies by 0-10 ms. */
+        double ry = dyaw - g_head_yaw;
+        if (ry > 180.0) ry -= 360.0;
+        if (ry < -180.0) ry += 360.0;
+        const double k = 1.0 - exp(-2.0 * 3.14159265358979323846 * 30.0 * dt);
+        g_yaw_rate += (ry / dt - g_yaw_rate) * k;
+        g_pitch_rate += ((new_pitch - g_head_pitch) / dt - g_pitch_rate) * k;
+    }
     g_head_yaw = dyaw;
-    g_head_pitch = -(elev - g_ref_elev);
+    g_head_pitch = new_pitch;
 }
 
 static void on_imu_batch_child(const void *data, int len) {
@@ -350,6 +358,9 @@ static void on_imu_batch_child(const void *data, int len) {
     shm->packets = g_packets;
     shm->head_yaw = g_head_yaw;
     shm->head_pitch = g_head_pitch;
+    shm->yaw_rate = g_yaw_rate;
+    shm->pitch_rate = g_pitch_rate;
+    shm->sample_us = imu_now_us();
     __atomic_store_n(&shm->seq, s + 2, __ATOMIC_RELEASE);
 }
 
@@ -388,26 +399,29 @@ static void run_imu_child(struct imu_shm *shm) {
     _exit(0);
 }
 
-static void read_shm_snapshot(struct xreal_imu *imu, uint64_t *packets,
-                              double *yaw, double *pitch) {
+static void read_shm_full(struct xreal_imu *imu, uint64_t *packets, double *yaw, double *pitch,
+                          double *yaw_rate, double *pitch_rate, int64_t *sample_us) {
     struct imu_shm *shm = imu->shm;
     for (int tries = 0; tries < 8; tries++) {
         uint32_t s0 = __atomic_load_n(&shm->seq, __ATOMIC_ACQUIRE);
         if (s0 & 1u) continue;
         uint64_t p = shm->packets;
-        double y = shm->head_yaw;
-        double pt = shm->head_pitch;
+        double y = shm->head_yaw, pt = shm->head_pitch, yr = shm->yaw_rate, pr = shm->pitch_rate;
+        int64_t t = shm->sample_us;
         uint32_t s1 = __atomic_load_n(&shm->seq, __ATOMIC_ACQUIRE);
         if (s0 == s1) {
-            *packets = p;
-            *yaw = y;
-            *pitch = pt;
+            *packets = p; *yaw = y; *pitch = pt; *yaw_rate = yr; *pitch_rate = pr; *sample_us = t;
             return;
         }
     }
-    *packets = shm->packets;
-    *yaw = shm->head_yaw;
-    *pitch = shm->head_pitch;
+    *packets = shm->packets; *yaw = shm->head_yaw; *pitch = shm->head_pitch;
+    *yaw_rate = shm->yaw_rate; *pitch_rate = shm->pitch_rate; *sample_us = shm->sample_us;
+}
+
+static void read_shm_snapshot(struct xreal_imu *imu, uint64_t *packets, double *yaw, double *pitch) {
+    double yr, pr;
+    int64_t t;
+    read_shm_full(imu, packets, yaw, pitch, &yr, &pr, &t);
 }
 
 struct xreal_imu *xreal_imu_start(void) {
@@ -516,14 +530,14 @@ void xreal_imu_recenter(struct xreal_imu *imu) {
     pthread_mutex_unlock(&imu->lock);
 }
 
-/* Keep small offsets linear and ease into the limit with a continuous slope. */
-static double limit_follow(double angle) {
-    double knee = FOLLOW_MAX_DEG / 2.0;
-    double excess = dabs(angle) - knee;
-    if (excess <= 0.0) return angle;
-    double limited = FOLLOW_MAX_DEG - knee * (knee / (knee + excess));
-    return angle < 0.0 ? -limited : limited;
-}
+/* Pilot: osd.follow_rotation_degree_threshold = 5 degrees. Inside it the screen stays
+ * put in the world; beyond it the screen is pulled along so the offset settles back to
+ * the threshold. No speed threshold: the old one switched following on and off on slow,
+ * noisy turns, which showed as shaking. */
+#define FOLLOW_THRESHOLD_DEG 5.0
+#define FOLLOW_PULL_S        0.25
+/* Display latency the pose is predicted over (scan-out of the next 60 Hz frame). */
+#define POSE_LEAD_S          0.012
 
 void xreal_imu_get_offset(struct xreal_imu *imu, int *out_dx, int *out_dy) {
     if (!imu) {
@@ -534,11 +548,13 @@ void xreal_imu_get_offset(struct xreal_imu *imu, int *out_dx, int *out_dy) {
     pthread_mutex_lock(&imu->lock);
     int64_t now = imu_now_us();
     double dt = (double)(now - imu->last_render_us) * 1e-6;
+    if (dt < 0.0 || dt > 0.25) dt = 0.0;
     imu->last_render_us = now;
 
     uint64_t pkts = 0;
-    double head_yaw = 0.0, head_pitch = 0.0;
-    read_shm_snapshot(imu, &pkts, &head_yaw, &head_pitch);
+    double head_yaw = 0.0, head_pitch = 0.0, yaw_rate = 0.0, pitch_rate = 0.0;
+    int64_t sample_us = 0;
+    read_shm_full(imu, &pkts, &head_yaw, &head_pitch, &yaw_rate, &pitch_rate, &sample_us);
 
     if (!imu->logged_first && pkts > 0) {
         imu->logged_first = 1;
@@ -552,92 +568,56 @@ void xreal_imu_get_offset(struct xreal_imu *imu, int *out_dx, int *out_dy) {
     }
 
     if (imu->mode == XREAL_DOF_OFF || pkts == 0) {
-        imu->smooth_dx = 0.0;
-        imu->smooth_dy = 0.0;
-        imu->filtered_dx = 0.0;
-        imu->filtered_dy = 0.0;
+        imu->smooth_dx = imu->smooth_dy = 0.0;
         *out_dx = 0;
         *out_dy = 0;
         pthread_mutex_unlock(&imu->lock);
         return;
     }
 
-    double dyaw = head_yaw - imu->anchor_yaw;
-    double dpitch = head_pitch - imu->anchor_pitch;
+    /* Angles as of the display time, not as of the last batch. */
+    double lead = sample_us > 0 ? (double)(now - sample_us) * 1e-6 : 0.0;
+    if (lead < 0.0) lead = 0.0;
+    if (lead > 0.05) lead = 0.05;
+    lead += POSE_LEAD_S;
+    const double yaw_now = head_yaw + yaw_rate * lead;
+    const double pitch_now = head_pitch + pitch_rate * lead;
 
-    /* Упреждение: сглаживание добавляет задержку, поэтому цель берём с
-     * небольшой добавкой по скорости поворота (Pilot делает то же через
-     * dp.error_delay = 20 ms). */
-    if (imu->have_prev && dt > 1e-4) {
-        double vy = (head_yaw - imu->prev_yaw) / dt;
-        double vp = (head_pitch - imu->prev_pitch) / dt;
-        if (vy >  300.0) vy =  300.0;
-        if (vy < -300.0) vy = -300.0;
-        if (vp >  300.0) vp =  300.0;
-        if (vp < -300.0) vp = -300.0;
-        dyaw   += vy * PREDICT_S;
-        dpitch += vp * PREDICT_S;
-    }
-    imu->prev_yaw = head_yaw;
-    imu->prev_pitch = head_pitch;
-    imu->have_prev = 1;
-    double gain = 1.0;
-    double smooth_tau = ANCHOR_SMOOTH_S;
+    double dyaw = yaw_now - imu->anchor_yaw;
+    double dpitch = pitch_now - imu->anchor_pitch;
+    while (dyaw > 180.0) dyaw -= 360.0;
+    while (dyaw < -180.0) dyaw += 360.0;
 
     if (imu->mode == XREAL_DOF_FOLLOW) {
-        /* Следуем за головой только пока она реально поворачивается: на месте
-         * якорь заморожен, и картинка остаётся там, куда её увели. */
-        static double prev_raw_yaw = 0.0, prev_raw_pitch = 0.0;
-        static int have_raw = 0;
-        double speed = 0.0;
-        if (have_raw && dt > 1e-4) {
-            double vy = (head_yaw - prev_raw_yaw) / dt;
-            double vp = (head_pitch - prev_raw_pitch) / dt;
-            speed = sqrt(vy * vy + vp * vp);
+        const double mag = sqrt(dyaw * dyaw + dpitch * dpitch);
+        if (mag > FOLLOW_THRESHOLD_DEG && dt > 0.0) {
+            const double excess = mag - FOLLOW_THRESHOLD_DEG;
+            const double pull = excess * (1.0 - exp(-dt / FOLLOW_PULL_S));
+            imu->anchor_yaw += dyaw / mag * pull;
+            imu->anchor_pitch += dpitch / mag * pull;
+            dyaw = yaw_now - imu->anchor_yaw;
+            dpitch = pitch_now - imu->anchor_pitch;
         }
-        prev_raw_yaw = head_yaw;
-        prev_raw_pitch = head_pitch;
-        have_raw = 1;
-        double decay = speed > 4.0 ? exp(-dt / FOLLOW_TAU_S) : 0.0;
-        imu->anchor_yaw = head_yaw - dyaw * decay;
-        imu->anchor_pitch = head_pitch - dpitch * decay;
-        dyaw   = limit_follow(dyaw * decay);
-        dpitch = limit_follow(dpitch * decay);
-        gain = FOLLOW_GAIN;
-        smooth_tau = FOLLOW_SMOOTH_S;
     } else {
-        dyaw   = dclamp(dyaw, -ANCHOR_MAX_DEG, ANCHOR_MAX_DEG);
+        dyaw = dclamp(dyaw, -ANCHOR_MAX_DEG, ANCHOR_MAX_DEG);
         dpitch = dclamp(dpitch, -ANCHOR_MAX_DEG, ANCHOR_MAX_DEG);
     }
 
-    /* FLU frame: turning head left (+dyaw) shifts anchored image right (+dx);
-     * nodding head down (+dpitch) shifts anchored image up (-dy). */
-    double target_dx =  dyaw * PX_PER_DEG * gain;
-    double target_dy = -dpitch * PX_PER_DEG * gain;
-
-    /* Exact step of two cascaded low-pass stages for a held target. */
-    double elapsed = dt / smooth_tau;
-    double decay = exp(-elapsed);
-    double cross = elapsed * decay;
-    double error_x = imu->filtered_dx - target_dx;
-    double error_y = imu->filtered_dy - target_dy;
-    imu->smooth_dx = target_dx + (imu->smooth_dx - target_dx) * decay + error_x * cross;
-    imu->smooth_dy = target_dy + (imu->smooth_dy - target_dy) * decay + error_y * cross;
-    imu->filtered_dx = target_dx + error_x * decay;
-    imu->filtered_dy = target_dy + error_y * decay;
-
-    /* те же углы, но отдельным фильтром: по ним строится quad экрана */
-    double decay_a = exp(-dt / smooth_tau);
-    imu->filt_yaw   = dyaw   + (imu->filt_yaw   - dyaw)   * decay_a;
-    imu->filt_pitch = dpitch + (imu->filt_pitch - dpitch) * decay_a;
+    /* FLU frame: turning head left (+dyaw) shifts the world-fixed image right (+dx);
+     * nodding head down (+dpitch) shifts it up (-dy). */
+    imu->smooth_dx = dyaw * PX_PER_DEG;
+    imu->smooth_dy = -dpitch * PX_PER_DEG;
+    imu->filt_yaw = dyaw;
+    imu->filt_pitch = dpitch;
 
     {
         static int64_t trace_ms = 0;
         if (now / 1000 - trace_ms >= 1000) {
             trace_ms = now / 1000;
-            printf("[trace] yaw=%.1f pitch=%.1f filt=(%.1f,%.1f) dx=%.0f dy=%.0f pkts=%llu\n",
-                   head_yaw, head_pitch, imu->filt_yaw, imu->filt_pitch,
-                   imu->smooth_dx, imu->smooth_dy, (unsigned long long)pkts);
+            printf("[trace] yaw=%.1f pitch=%.1f rate=(%.1f,%.1f) age=%.1fms dx=%.0f dy=%.0f bias=(%.2f,%.2f,%.2f) pkts=%llu\n",
+                   head_yaw, head_pitch, yaw_rate, pitch_rate, (lead - POSE_LEAD_S) * 1000.0,
+                   imu->smooth_dx, imu->smooth_dy, imu->shm->dbg_bias[0], imu->shm->dbg_bias[1],
+                   imu->shm->dbg_bias[2], (unsigned long long)pkts);
             fflush(stdout);
         }
     }

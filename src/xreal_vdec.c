@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 #include <stdlib.h>
 
 #include <libavcodec/bsf.h>
@@ -512,6 +513,22 @@ static void *vdec_worker(void *opaque) {
         pthread_mutex_unlock(&d->lock);
     }
     return NULL;
+}
+
+int xreal_vdec_wait(struct xreal_vdec *d, int timeout_ms) {
+    if (!d->thread_running) return 1;   /* xreal_vdec_next starts the worker */
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);   /* d->cond uses the default clock */
+    until.tv_nsec += (long)timeout_ms * 1000000L;
+    until.tv_sec += until.tv_nsec / 1000000000L;
+    until.tv_nsec %= 1000000000L;
+    pthread_mutex_lock(&d->lock);
+    while (d->ready_count == 0 && !d->thread_eof && !d->thread_err) {
+        if (pthread_cond_timedwait(&d->cond, &d->lock, &until) != 0) break;
+    }
+    int ready = d->ready_count > 0 || d->thread_eof || d->thread_err;
+    pthread_mutex_unlock(&d->lock);
+    return ready;
 }
 
 int xreal_vdec_next(struct xreal_vdec *d, AVFormatContext *format, AVFrame *frame) {

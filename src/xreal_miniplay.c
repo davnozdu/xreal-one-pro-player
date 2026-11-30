@@ -1858,6 +1858,15 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             }
         }
 
+        /* Live: a still app screen sends no frames for a long time. Keep the temple keys,
+         * the menu and quitting alive meanwhile instead of blocking on the next picture
+         * (single clicks and the long press were lost while the screen did not change). */
+        if (g_live && p->have_frame && v->hardware_decoder && !v->prefetched) {
+            while (!g_quit && !xreal_vdec_wait(v->hardware_decoder, 30)) {
+                if (wait_for_position(p, now_us() - p->clock_us + 1) < 0) return -1;
+            }
+            if (g_quit) break;
+        }
         int64_t decode_start = now_us();
         result = decode_video(v);
         v->decode_us += now_us() - decode_start;

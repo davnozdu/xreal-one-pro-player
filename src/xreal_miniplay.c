@@ -97,6 +97,10 @@ _Static_assert(sizeof(struct display_pool_config) == 40, "display pool ABI");
 
 enum { OSD_MAX_BUFFERS = 4 };
 
+/* XREAL_ZEROCOPY=1 (live only, experimental): the decoder's YUV420P buffer goes straight to
+ * the VO layers by physical address, no CPU conversion or copy. */
+static int g_zerocopy;
+
 struct display {
     struct display_frame frames[OSD_MAX_BUFFERS];
     uint32_t *cached_pixels[OSD_MAX_BUFFERS];
@@ -526,9 +530,6 @@ static int64_t g_lead_us;
 static int g_live; /* XREAL_LIVE=1: raw H.264 screen stream, present on decode */
 /* AirMouse (live only): head motion moves a cursor drawn over the picture; the temple keys
  * tap / go back / scroll at the cursor, sent to the phone as GET <media url>/input/... */
-/* XREAL_ZEROCOPY=1 (live only, experimental): the decoder's YUV420P buffer goes straight to
- * the VO layers by physical address, no CPU conversion or copy. */
-static int g_zerocopy;
 static int g_airmouse;   /* 0 off, 1 always shown, 2 auto: hides after AIRMOUSE_IDLE_US */
 #define AIRMOUSE_IDLE_US 7000000LL
 static volatile int g_cursor_hidden;

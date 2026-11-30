@@ -523,6 +523,14 @@ void xreal_imu_set_mode(struct xreal_imu *imu, int mode) {
     pthread_mutex_unlock(&imu->lock);
 }
 
+void xreal_imu_get_rates(struct xreal_imu *imu, double *yaw_rate, double *pitch_rate) {
+    uint64_t packets;
+    double yaw, pitch;
+    int64_t sample_us;
+    *yaw_rate = *pitch_rate = 0;
+    if (imu) read_shm_full(imu, &packets, &yaw, &pitch, yaw_rate, pitch_rate, &sample_us);
+}
+
 void xreal_imu_keep_tracking(struct xreal_imu *imu, int on) {
     if (!imu) return;
     pthread_mutex_lock(&imu->lock);

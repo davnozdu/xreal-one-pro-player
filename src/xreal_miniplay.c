@@ -528,7 +528,6 @@ static int g_live; /* XREAL_LIVE=1: raw H.264 screen stream, present on decode *
  * tap / go back / scroll at the cursor, sent to the phone as GET <media url>/input/... */
 static int g_airmouse;
 static double g_cursor_x = 5000, g_cursor_y = 5000; /* 0..10000 across the picture */
-static double g_cursor_yaw, g_cursor_pitch;
 static int g_cursor_ready;
 static int64_t g_cursor_at;
 static uint32_t g_input_addr; /* network order */
@@ -724,35 +723,35 @@ static void airmouse_at(const char *action, const char *extra) {
     airmouse_send(what);
 }
 
-/* Head motion -> cursor. Returns 1 when the cursor moved by at least one pixel. */
+/* Head motion -> cursor. Returns 1 when the cursor moved by at least one pixel.
+ * Uses the helper's smoothed rates, not angle differences: per-frame angle noise random-walked
+ * the cursor. A slow EMA tracks the residual gyro bias while the head is nearly still (the
+ * cursor kept sliding left), and rates under 1.5 deg/s after that are ignored. */
+static double g_bias_yaw, g_bias_pitch;
+
 static int airmouse_update(void) {
     if (!g_airmouse || !g_imu) return 0;
-    float yaw = 0, pitch = 0;
-    xreal_imu_get_stats(g_imu, NULL, &yaw, &pitch);
+    double yaw_rate = 0, pitch_rate = 0;
+    xreal_imu_get_rates(g_imu, &yaw_rate, &pitch_rate);
+    int64_t now = now_us();
+    double dt = g_cursor_at ? (now - g_cursor_at) / 1e6 : 0;
+    g_cursor_at = now;
     if (!g_cursor_ready) {
-        g_cursor_yaw = yaw;
-        g_cursor_pitch = pitch;
         g_cursor_ready = 1;
         return 1;
     }
-    double dyaw = yaw - g_cursor_yaw, dpitch = pitch - g_cursor_pitch;
-    g_cursor_yaw = yaw;
-    g_cursor_pitch = pitch;
-    if (dyaw > 180) dyaw -= 360;
-    if (dyaw < -180) dyaw += 360;
-    /* Gyro drift is slow and steady: ignore motion below ~1.5 deg/s, so the cursor stays put
-     * while the head is still and still follows any deliberate turn. */
-    int64_t now = now_us();
-    double dt = g_cursor_at ? (now - g_cursor_at) / 1e6 : 0.016;
-    g_cursor_at = now;
-    if (dt <= 0 || dt > 0.25) dt = 0.016;
-    if (dyaw < 1.5 * dt && dyaw > -1.5 * dt) dyaw = 0;
-    if (dpitch < 1.5 * dt && dpitch > -1.5 * dt) dpitch = 0;
-    /* ~40 px per degree on the 1920x1080 picture: the cursor follows the gaze. +yaw = left,
-     * +pitch = down (xreal_imu.h). */
+    if (dt <= 0 || dt > 0.25) return 0;
+    double ry = yaw_rate - g_bias_yaw, rp = pitch_rate - g_bias_pitch;
+    double k = dt / 2.0;   /* ~2 s time constant */
+    if (k > 1) k = 1;
+    if (ry < 4 && ry > -4) g_bias_yaw += ry * k;
+    if (rp < 4 && rp > -4) g_bias_pitch += rp * k;
+    if (ry < 1.5 && ry > -1.5) ry = 0;
+    if (rp < 1.5 && rp > -1.5) rp = 0;
     double old_x = g_cursor_x, old_y = g_cursor_y;
-    g_cursor_x -= dyaw * 40.0 * 10000.0 / 1920.0;
-    g_cursor_y += dpitch * 40.0 * 10000.0 / 1080.0;
+    /* ~40 px per degree on the 1920x1080 picture: the cursor follows the gaze. */
+    g_cursor_x -= ry * dt * 40.0 * 10000.0 / 1920.0;
+    g_cursor_y += rp * dt * 40.0 * 10000.0 / 1080.0;
     if (g_cursor_x < 0) g_cursor_x = 0;
     if (g_cursor_x > 10000) g_cursor_x = 10000;
     if (g_cursor_y < 0) g_cursor_y = 0;

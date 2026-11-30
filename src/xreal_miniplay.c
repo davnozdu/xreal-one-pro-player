@@ -1919,7 +1919,10 @@ int main(int argc, char **argv) {
     if (!demo && report_tracks && stream_status >= 0) report_audio_tracks(video.format, stream_status);
     int req_w = (!demo && video.stream) ? video.stream->codecpar->width : OLED_WIDTH;
     int req_h = (!demo && video.stream) ? video.stream->codecpar->height : OLED_HEIGHT;
-    if (open_display(&display, native_yuv && !demo, req_w, req_h, stream_control >= 0) != 0) goto cleanup;
+    /* The hardware decoder allocates its frames from the same MMZ only after the
+     * first packets: four 1080p display buffers left too little even for 576p. */
+    int reserve_mmz = stream_control >= 0 || (!demo && video.hardware_decoder);
+    if (open_display(&display, native_yuv && !demo, req_w, req_h, reserve_mmz) != 0) goto cleanup;
 
     btn.fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
     if (btn.fd < 0 || ioctl(btn.fd, EVIOCGRAB_REQ, 1) != 0) {

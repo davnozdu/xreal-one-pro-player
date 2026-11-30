@@ -26,7 +26,7 @@
 
 #define GYRO_SCALE_DPS   (4000.0 / 8388608.0)
 #define ACC_SCALE_G      (32.0   / 8388608.0)
-#define PX_PER_DEG       36.0
+#define PX_PER_DEG       41.2   /* 1101.5 px / tan(25 deg): 50 deg across the 1920x1080 diagonal */
 #define FOLLOW_TAU_S     0.32
 #define FOLLOW_GAIN      0.35
 #define FOLLOW_MAX_DEG   7.0

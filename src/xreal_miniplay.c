@@ -161,16 +161,16 @@ struct player_config {
     int stretch;     /* 0 = fit aspect, 1 = stretch */
     int rgb565;      /* 1 = 4-buffer RGB565 (default), 0 = ARGB8888 */
     int dof_mode;    /* 0 = OFF, 1 = FOLLOW (Smooth), 2 = ANCHOR */
-    int screen_pct;  /* 75, 85, 95, 100 (used when dof_mode != OFF) */
-    int distance_cm; /* virtual screen distance: apparent size and keystone */
+    int screen_pct;  /* 80, 90, 95, 100: Pilot canvas size factor, every 3DoF mode */
+    int distance_cm; /* virtual screen depth, 100-1000 cm (Pilot 1-10 m, default 4 m) */
     int screen_width_cm; /* physical width of the virtual screen */
     int hfov_deg;    /* horizontal field of view of the display, for projection */
 };
 
 static struct player_config g_cfg = {
     .volume = 80, .seek_step = 10, .updown_mode = 1, .stretch = 0, .rgb565 = 1,
-    .dof_mode = XREAL_DOF_FOLLOW, .screen_pct = 85,
-    .distance_cm = 250, .screen_width_cm = 140, .hfov_deg = 50,
+    .dof_mode = XREAL_DOF_FOLLOW, .screen_pct = 100,
+    .distance_cm = 400, .screen_width_cm = 140, .hfov_deg = 50,
 };
 
 static struct xreal_imu *g_imu = NULL;
@@ -182,9 +182,9 @@ static const char *dof_mode_name(int mode) {
 }
 
 static int step_screen_pct(int cur, int dir) {
-    static const int sizes[] = {75, 85, 95, 100};
+    static const int sizes[] = {80, 90, 95, 100}; /* Pilot canvas_diagonal_fov_factor_array */
     int n = (int)(sizeof(sizes) / sizeof(sizes[0]));
-    int idx = 1;
+    int idx = n - 1;
     for (int i = 0; i < n; i++) {
         if (sizes[i] == cur) { idx = i; break; }
     }
@@ -233,10 +233,13 @@ static void load_config(void) {
             else g_cfg.dof_mode = XREAL_DOF_OFF;
         } else if (starts_with(line, "screen_pct=")) {
             int pct = (int)strtol(line + 11, NULL, 10);
-            if (pct == 75 || pct == 85 || pct == 95 || pct == 100) g_cfg.screen_pct = pct;
+            /* old steps 75/85 map to Pilot's 80/90 */
+            if (pct == 75) pct = 80;
+            if (pct == 85) pct = 90;
+            if (pct == 80 || pct == 90 || pct == 95 || pct == 100) g_cfg.screen_pct = pct;
         } else if (starts_with(line, "distance=")) {
             int cm = (int)strtol(line + 9, NULL, 10);
-            if (cm >= 50 && cm <= 800) g_cfg.distance_cm = cm;
+            if (cm >= 50 && cm <= 1000) g_cfg.distance_cm = cm < 100 ? 100 : cm;
         } else if (starts_with(line, "screen_width=")) {
             int cm = (int)strtol(line + 13, NULL, 10);
             if (cm >= 40 && cm <= 400) g_cfg.screen_width_cm = cm;
@@ -871,9 +874,11 @@ static void poll_buttons(struct btn_state *b) {
                     } else if (b->menu_cursor == 1) {
                         g_cfg.screen_pct = step_screen_pct(g_cfg.screen_pct, up ? 1 : -1);
                     } else if (b->menu_cursor == 2) {
-                        g_cfg.distance_cm += up ? 25 : -25;
-                        if (g_cfg.distance_cm < 50) g_cfg.distance_cm = 50;
-                        if (g_cfg.distance_cm > 800) g_cfg.distance_cm = 800;
+                        /* Pilot: 1-10 m; half-metre steps */
+                        g_cfg.distance_cm += up ? 50 : -50;
+                        if (g_cfg.distance_cm < 100) g_cfg.distance_cm = 100;
+                        if (g_cfg.distance_cm > 1000) g_cfg.distance_cm = 1000;
+                        b->ui_dirty = 1;
                     } else if (b->menu_cursor == 4) {
                         g_cfg.updown_mode = !g_cfg.updown_mode;
                     } else if (b->menu_cursor == 5) {
@@ -1131,6 +1136,28 @@ static void compute_fit_rect(int src_w, int src_h, int dst_w, int dst_h, int str
     *out_y = ((dst_h - fit_h) / 2) & ~1;
 }
 
+/* Virtual screen as in Pilot (pilot_default_config.json, flinger.normal): a canvas whose
+ * size is a factor of the 50-degree diagonal FOV at the default 4 m depth; moving it
+ * farther keeps its physical size, so it looks smaller (maintain_fov_on_depth_change =
+ * false). The panel shows 50 degrees across its diagonal; closer than fills the panel is
+ * clamped to full screen. Applies in every 3DoF mode, OFF included. */
+static void screen_size(const struct display *d, int *w, int *h) {
+    const double rad = 3.14159265358979323846 / 180.0;
+    const double half_fov = 25.0 * rad;
+    double factor = g_cfg.screen_pct / 100.0;
+    if (factor < 0.5 || factor > 1.0) factor = 1.0;
+    double depth = g_cfg.distance_cm / 100.0;
+    if (depth < 1.0) depth = 1.0;
+    double scale = (4.0 / depth) * tan(half_fov * factor) / tan(half_fov);
+    if (scale > 1.0) scale = 1.0;
+    *w = ((int)(d->width * scale) + 8) & ~15;
+    *h = ((int)(d->height * scale) + 1) & ~1;
+    if (*w < 64) *w = 64;
+    if (*h < 36) *h = 36;
+    if (*w > d->width) *w = d->width;
+    if (*h > d->height) *h = d->height;
+}
+
 static int prepare_video(struct video *v, struct display *d, struct video_image *image) {
     AVFrame *f = v->frame;
     if (d->planar) {
@@ -1150,14 +1177,7 @@ static int prepare_video(struct video *v, struct display *d, struct video_image 
     }
 
     int virt_w = d->width, virt_h = d->height;
-    if (g_imu && g_cfg.dof_mode != XREAL_DOF_OFF) {
-        int pct = g_cfg.screen_pct;
-        if (pct < 75 || pct > 100) pct = 85;
-        virt_w = ((d->width * pct / 100) + 8) & ~15;
-        virt_h = ((d->height * pct / 100) + 1) & ~1;
-        if (virt_w > d->width) virt_w = d->width;
-        if (virt_h > d->height) virt_h = d->height;
-    }
+    screen_size(d, &virt_w, &virt_h);
     compute_fit_rect(f->width, f->height, virt_w, virt_h, g_stretch,
                      &image->x, &image->y, &image->width, &image->height);
     image->x += (d->width - virt_w) / 2;
@@ -1211,55 +1231,6 @@ static void clear_video_rect(struct display *d, int x, int y, int width, int hei
 
 static void compose_video(struct display *d, const struct video_image *image, int dx, int dy);
 
-static void compose_video_warp(struct display *d, const struct video_image *image) {
-    double yaw = 0.0, pitch = 0.0;
-    xreal_imu_get_angles(g_imu, &yaw, &pitch);
-
-    const double rad = 3.14159265358979323846 / 180.0;
-    const double focal = ((double)d->width * 0.5) / tan((double)g_cfg.hfov_deg * 0.5 * rad);
-    const double dist = (double)g_cfg.distance_cm / 100.0;
-    const double half_w = ((double)g_cfg.screen_width_cm / 100.0) * 0.5 * ((double)g_cfg.screen_pct / 100.0);
-    const double half_h = half_w * (double)image->height / (double)image->width;
-
-    const double cyw = cos(yaw * rad), syw = sin(yaw * rad);
-    const double cpt = cos(pitch * rad), spt = sin(pitch * rad);
-    const double xs[4] = {-half_w, half_w, half_w, -half_w};
-    const double ys[4] = {-half_h, -half_h, half_h, half_h};
-
-    double q[8];
-    for (int i = 0; i < 4; i++) {
-        const double x = xs[i], y = ys[i], z = dist;
-        const double x1 =  cyw * x + syw * z;
-        const double z1 = -syw * x + cyw * z;
-        const double y2 =  cpt * y - spt * z1;
-        const double z2 =  spt * y + cpt * z1;
-        const double zz = z2 > 0.05 ? z2 : 0.05;
-        q[i * 2]     = d->width * 0.5 + focal * x1 / zz;
-        q[i * 2 + 1] = d->height * 0.5 + focal * y2 / zz;
-    }
-
-    /* Пока голова стоит, квад почти не двигается — варп на 1080p стоит ~50 мс,
-     * а обычный memcpy того же кадра в разы дешевле. Варпуем только при движении. */
-    static double last_q[8];
-    static int have_last;
-    double worst = 0.0;
-    if (have_last) {
-        for (int i = 0; i < 8; i++) {
-            double dd = q[i] - last_q[i];
-            if (dd < 0) dd = -dd;
-            if (dd > worst) worst = dd;
-        }
-    }
-    if (have_last && worst < 0.75) {
-        compose_video(d, image, 0, 0);
-        return;
-    }
-    for (int i = 0; i < 8; i++) last_q[i] = q[i];
-    have_last = 1;
-
-    warp_quad((uint8_t *)display_pixels(d), d->width, d->height, d->rgb565 ? 2 : 4,
-              image->pixels, image->width, image->height, image->stride, q);
-}
 
 static void compose_video(struct display *d, const struct video_image *image, int dx, int dy) {
     const int x = image->x + dx, y = image->y + dy;
@@ -1342,8 +1313,9 @@ static void *present_video_thread(void *opaque) {
                 pthread_mutex_unlock(&p->lock);
 
                 d->current = (d->current + 1) % d->num_buffers;
-                if (tracking) compose_video_warp(d, image);
-                else compose_video(d, image, dx, dy);
+                /* Head motion shifts the prepared picture: a row copy, a few ms, instead of a
+                 * per-pixel perspective warp (~50 ms per 1080p frame, ~20 Hz pose). */
+                compose_video(d, image, dx, dy);
                 if (progress) draw_progress(d, p->title, position, duration);
                 if (buttons.menu_open) draw_menu(d, &buttons, &config);
                 else if (hud) draw_hud(d, &buttons, config.volume);

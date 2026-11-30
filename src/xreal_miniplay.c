@@ -991,6 +991,7 @@ struct video {
     int64_t decode_us, prepare_us, submit_us;
     int decoded, draining;
     int64_t origin_us;
+    int prefetched; /* result of a decode_video() call made before the display was opened */
 };
 
 static int open_video(struct video *v, const char *path, int prefer_hardware, int reorder_depth,
@@ -1066,6 +1067,11 @@ static void close_video(struct video *v) {
 }
 
 static int decode_video(struct video *v) {
+    if (v->prefetched) {
+        int result = v->prefetched;
+        v->prefetched = 0;
+        return result;
+    }
     if (v->hardware_decoder) return xreal_vdec_next(v->hardware_decoder, v->format, v->frame);
     while (1) {
         int result = avcodec_receive_frame(v->codec, v->frame);
@@ -1661,6 +1667,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             }
             int64_t ts = av_rescale_q(target + v->origin_us, AV_TIME_BASE_Q, v->stream->time_base);
             boost_playback_cpu(p);
+            v->prefetched = 0;
             if (v->hardware_decoder) xreal_vdec_prepare_seek(v->hardware_decoder);
             if (av_seek_frame(v->format, v->stream->index, ts, AVSEEK_FLAG_BACKWARD) == 0) {
                 __atomic_store_n(&p->presenter.next_video_us, 0, __ATOMIC_RELAXED);
@@ -1950,6 +1957,12 @@ int main(int argc, char **argv) {
     if (!demo && report_tracks && stream_status >= 0) report_audio_tracks(video.format, stream_status);
     int req_w = (!demo && video.stream) ? video.stream->codecpar->width : OLED_WIDTH;
     int req_h = (!demo && video.stream) ? video.stream->codecpar->height : OLED_HEIGHT;
+    /* The hardware decoder allocates the rest of its MMZ (an 11.5 MB task buffer among
+     * others) only when the first picture is decoded. Opening the display first put
+     * its 8 MB pool into the free hole that task buffer needed, and 1080p High failed
+     * with AR_ERR_VDEC_NOMEM at 64 MB free. Decode the first picture before the display
+     * pool exists; the display then fits into what is left. play_video() shows it first. */
+    if (!demo && video.hardware_decoder) video.prefetched = decode_video(&video);
     /* The hardware decoder allocates its frames from the same MMZ only after the
      * first packets: four 1080p display buffers left too little even for 576p. */
     int reserve_mmz = stream_control >= 0 || (!demo && video.hardware_decoder);

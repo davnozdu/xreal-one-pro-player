@@ -515,6 +515,66 @@ static void *vdec_worker(void *opaque) {
     return NULL;
 }
 
+int xreal_vdec_next_raw(struct xreal_vdec *d, AVFormatContext *format, struct xreal_raw_frame *out) {
+    memset(out, 0, sizeof(*out));
+    while (!d->eof && d->pending < d->max_pending) {
+        if (send_packet(d, format) < 0) return -1;
+    }
+    if (d->eof && d->pending <= 0) return 0;
+    struct decoder_frame hw = {0};
+    int rc = d->receive(d->handle, &hw, 0);
+    int idle = 0;
+    while ((rc != 0 || !hw.metadata) && !d->eof) {
+        if (d->pending < 8 && ++idle >= 2) {   /* zero-copy is live only: keep latency low */
+            idle = 0;
+            if (send_packet(d, format) < 0) return -1;
+        } else {
+            usleep(1000);
+        }
+        rc = d->receive(d->handle, &hw, 0);
+    }
+    if (rc != 0 || !hw.metadata) return d->eof ? 0 : -1;
+    d->pending--;
+    (void)picture_timestamp(d, hw.pts);   /* keep the timestamp window from filling up */
+    const struct frame_metadata *m = hw.metadata;
+    if (!m->planes[0] || !m->planes[1] || !m->planes[2] || !hw.physical_address) {
+        d->release_frame(d->handle, &hw);
+        return -1;
+    }
+    _Static_assert(sizeof(out->hw) == sizeof(hw), "raw frame size");
+    memcpy(out->hw, &hw, sizeof(hw));
+    /* physical_address is the start of the contiguous buffer; the planes sit at the same
+     * offsets as in the virtual mapping. */
+    uint8_t *base = hw.contiguous ? hw.contiguous : m->planes[0];
+    for (int i = 0; i < 3; i++) {
+        out->virt[i] = m->planes[i];
+        out->phys[i] = hw.physical_address + (uint64_t)(m->planes[i] - base);
+    }
+    out->stride[0] = m->stride_y;
+    out->stride[1] = out->stride[2] = m->stride_uv;
+    out->width = (int)m->width;
+    out->height = (int)m->height;
+    out->format = (int)m->format;
+    out->valid = 1;
+    static int logged;
+    if (logged++ < 2) {
+        printf("[zerocopy] %ux%u fmt=%u stride=%u/%u pa=0x%llx size=%llu base=%p planes=%p %p %p\n",
+               m->width, m->height, m->format, m->stride_y, m->stride_uv,
+               (unsigned long long)hw.physical_address, (unsigned long long)hw.size,
+               (void *)base, (void *)m->planes[0], (void *)m->planes[1], (void *)m->planes[2]);
+        fflush(stdout);
+    }
+    return 1;
+}
+
+void xreal_vdec_release_raw(struct xreal_vdec *d, struct xreal_raw_frame *f) {
+    if (!f->valid) return;
+    struct decoder_frame hw;
+    memcpy(&hw, f->hw, sizeof(hw));
+    d->release_frame(d->handle, &hw);
+    f->valid = 0;
+}
+
 int xreal_vdec_wait(struct xreal_vdec *d, int timeout_ms) {
     if (!d->thread_running) return 1;   /* xreal_vdec_next starts the worker */
     struct timespec until;

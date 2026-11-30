@@ -66,7 +66,7 @@ struct input_event_64 {
 #define KEY_ALT_CODE  431
 #define EVIOCGRAB_REQ 0x40044590UL
 
-enum { OLED_WIDTH = 1920, OLED_HEIGHT = 1080, OLED_FORMAT = 11, OLED_RGB565_FORMAT = 2 };
+enum { OLED_WIDTH = 1920, OLED_HEIGHT = 1080, OLED_FORMAT = 11, OLED_RGB565_FORMAT = 2, OLED_YUV_FORMAT = 23 };
 enum { OLED_PIXELS = OLED_WIDTH * OLED_HEIGHT, OLED_BYTES = OLED_PIXELS * 4 };
 enum { PLANAR_BYTES = OLED_PIXELS * 3 / 2 };
 
@@ -329,14 +329,14 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
     int can_vo_scale = (set_layer_attr && set_layer_pos && enable_layer && set_chn_attr && enable_chn);
     d->width = OLED_WIDTH;
     d->height = OLED_HEIGHT;
-    d->rgb565 = (g_rgb565 && can_vo_scale) ? 1 : 0;
-    uint32_t osd_fmt = d->rgb565 ? OLED_RGB565_FORMAT : OLED_FORMAT;
+    d->rgb565 = (g_rgb565 && can_vo_scale && !g_zerocopy) ? 1 : 0;
+    uint32_t osd_fmt = g_zerocopy ? OLED_YUV_FORMAT : d->rgb565 ? OLED_RGB565_FORMAT : OLED_FORMAT;
     uint32_t bpp = d->rgb565 ? 2u : 4u;
-    d->frame_bytes = (uint32_t)d->width * (uint32_t)d->height * bpp;
+    d->frame_bytes = g_zerocopy ? PLANAR_BYTES : (uint32_t)d->width * (uint32_t)d->height * bpp;
 
     /* Keep MMZ available for the reference frames of streamed H.264 profiles. */
     int reserve_decoder_memory = phone_stream || (int64_t)req_w * req_h > 1280 * 720;
-    d->num_buffers = d->rgb565 && !reserve_decoder_memory ? OSD_MAX_BUFFERS : 2;
+    d->num_buffers = g_zerocopy ? 1 : d->rgb565 && !reserve_decoder_memory ? OSD_MAX_BUFFERS : 2;
     struct display_pool_config config = {.block_size = d->frame_bytes, .block_count = (uint32_t)d->num_buffers};
     /* XREAL_DISPLAY_POOL borrows blocks from an existing firmware VB pool (e.g. the idle
      * DP-input pool 4, 6.6 MB blocks) instead of creating our own 8 MB pool. */
@@ -432,7 +432,7 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
              * layer with 60 fps frames repeats frames unevenly (11/22 ms) and
              * shows up as judder. Measured scanout on this panel is 121.9 Hz. */
             float fps = 120.0f;
-            uint32_t stride = ((disp_w * bpp) + 127u) & ~127u;
+            uint32_t stride = g_zerocopy ? disp_w : ((disp_w * bpp) + 127u) & ~127u;
             uint32_t one = 1;
             memcpy(attr + 0x08, &disp_w, 4);
             memcpy(attr + 0x0c, &disp_h, 4);
@@ -526,6 +526,9 @@ static int64_t g_lead_us;
 static int g_live; /* XREAL_LIVE=1: raw H.264 screen stream, present on decode */
 /* AirMouse (live only): head motion moves a cursor drawn over the picture; the temple keys
  * tap / go back / scroll at the cursor, sent to the phone as GET <media url>/input/... */
+/* XREAL_ZEROCOPY=1 (live only, experimental): the decoder's YUV420P buffer goes straight to
+ * the VO layers by physical address, no CPU conversion or copy. */
+static int g_zerocopy;
 static int g_airmouse;   /* 0 off, 1 always shown, 2 auto: hides after AIRMOUSE_IDLE_US */
 #define AIRMOUSE_IDLE_US 7000000LL
 static volatile int g_cursor_hidden;
@@ -1851,6 +1854,69 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
     return 0;
 }
 
+static int play_zero_copy(struct video *v, struct display *d, struct playback *p) {
+    struct xreal_raw_frame frames[2];
+    memset(frames, 0, sizeof(frames));
+    int cur = 0, result = 0;
+    long shown = 0, period = 0;
+    int64_t stat_at = now_us(), send_us = 0, last = 0, gap_max = 0;
+    p->stream_width = v->stream->codecpar->width;
+    p->stream_height = v->stream->codecpar->height;
+    p->have_frame = 1;
+    puts("[zerocopy] decoder buffers go straight to the VO layers (YUV420P)");
+    fflush(stdout);
+    while (!g_quit) {
+        poll_buttons(p->buttons);
+        struct xreal_raw_frame *f = &frames[cur];
+        /* frames[cur] was sent two pictures ago and is no longer scanned out */
+        xreal_vdec_release_raw(v->hardware_decoder, f);
+        int r = xreal_vdec_next_raw(v->hardware_decoder, v->format, f);
+        if (r <= 0) {
+            result = r < 0 ? -1 : 0;
+            break;
+        }
+        struct display_frame out = d->frames[0];
+        out.width = (uint32_t)f->width;
+        out.height = (uint32_t)f->height;
+        out.format = OLED_YUV_FORMAT;
+        out.stride = f->stride[0];
+        out.size = f->stride[0] * (uint32_t)f->height * 3u / 2u;
+        uint8_t *raw = (uint8_t *)&out;
+        memcpy(raw + 0x5c, f->stride, sizeof(f->stride));   /* Y, U, V strides */
+        memcpy(raw + 0xf0, f->phys, sizeof(f->phys));       /* Y, U, V physical addresses */
+        out.pixels = (uint32_t *)(void *)f->virt[0];
+        memcpy(raw + 0x128, &f->virt[1], 2 * sizeof(f->virt[1]));
+        int64_t t0 = now_us();
+        if (d->send(0, &out) != 0 || d->send(1, &out) != 0) {
+            puts("[zerocopy] VO rejected the decoder frame");
+            fflush(stdout);
+            result = -1;
+            break;
+        }
+        int64_t t1 = now_us();
+        send_us += t1 - t0;
+        if (last && t1 - last > gap_max) gap_max = t1 - last;
+        last = t1;
+        shown++;
+        period++;
+        cur ^= 1;
+        report_stream(p, STREAM_PLAYING, t1);
+        if (t1 - stat_at >= 5000000) {
+            printf("[zerocopy] %.1f fps, send %.2f ms, max gap %.1f ms\n",
+                   period * 1e6 / (double)(t1 - stat_at), period ? send_us / 1000.0 / period : 0.0,
+                   gap_max / 1000.0);
+            fflush(stdout);
+            stat_at = t1;
+            period = 0;
+            send_us = 0;
+            gap_max = 0;
+        }
+    }
+    for (int i = 0; i < 2; i++) xreal_vdec_release_raw(v->hardware_decoder, &frames[i]);
+    printf("Shown %ld frames (zero-copy).\n", shown);
+    return result;
+}
+
 static int play_video(struct video *v, struct display *d, struct playback *p, int max_secs) {
     int64_t duration = v->format->duration;
     int64_t start = now_us();
@@ -2086,7 +2152,9 @@ int main(int argc, char **argv) {
     int64_t start_ms = -1;
     int native_yuv = 0, hardware_decode = 1, reorder_depth = 1, pause_pilot = 0;
     g_live = getenv("XREAL_LIVE") && getenv("XREAL_LIVE")[0] == '1';
-    g_airmouse = g_live ? 2 : 0;   /* before the IMU starts: it must keep the gyro running */
+    g_airmouse = g_live ? 2 : 0;
+    g_zerocopy = g_live && ((getenv("XREAL_ZEROCOPY") && getenv("XREAL_ZEROCOPY")[0] == '1') ||
+                            access("/usrdata/opt/var/zerocopy", F_OK) == 0);   /* before the IMU starts: it must keep the gyro running */
     while (argc > 1) {
         if (strcmp(argv[1], "--vdec-probe") == 0) return xreal_vdec_probe();
         if (strcmp(argv[1], "--yuv") == 0) native_yuv = 1;
@@ -2212,7 +2280,8 @@ int main(int argc, char **argv) {
      * its 8 MB pool into the free hole that task buffer needed, and 1080p High failed
      * with AR_ERR_VDEC_NOMEM at 64 MB free. Decode the first picture before the display
      * pool exists; the display then fits into what is left. play_video() shows it first. */
-    if (!demo && video.hardware_decoder) video.prefetched = decode_video(&video);
+    if (g_zerocopy && !video.hardware_decoder) g_zerocopy = 0;
+    if (!demo && video.hardware_decoder && !g_zerocopy) video.prefetched = decode_video(&video);
     /* The hardware decoder allocates its frames from the same MMZ only after the
      * first packets: four 1080p display buffers left too little even for 576p. */
     int reserve_mmz = stream_control >= 0 || (!demo && video.hardware_decoder);
@@ -2223,7 +2292,7 @@ int main(int argc, char **argv) {
         puts("Cannot grab the temple buttons on /dev/input/event0");
         goto cleanup;
     }
-    if (!demo && !display.planar &&
+    if (!demo && !display.planar && !g_zerocopy &&
         start_presenter(&playback.presenter, &display, playback.title) != 0) {
         puts("Cannot start the OLED presenter");
         goto cleanup;
@@ -2252,7 +2321,8 @@ int main(int argc, char **argv) {
                video.stream->codecpar->height, OLED_WIDTH, OLED_HEIGHT);
         fflush(stdout);
         int64_t initial_seek = btn.seek_absolute_us;
-        int result = play_video(&video, &display, &playback, max_secs);
+        int result = g_zerocopy ? play_zero_copy(&video, &display, &playback)
+                                : play_video(&video, &display, &playback, max_secs);
         if (result != 0 && playback.decoder_start_failed && !g_quit) {
             puts("Hardware decoder failed at startup; retrying with software at source resolution");
             fflush(stdout);

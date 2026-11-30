@@ -1,5 +1,6 @@
 #ifndef XREAL_VDEC_H
 #define XREAL_VDEC_H
+#include <stdint.h>
 
 #include <libavformat/avformat.h>
 
@@ -7,6 +8,16 @@ struct xreal_vdec;
 
 struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth);
 int xreal_vdec_probe(void);
+/* Zero-copy (XREAL_ZEROCOPY): the decoder's own output buffer, held until released. */
+struct xreal_raw_frame {
+    uint8_t hw[56];            /* struct decoder_frame, opaque here */
+    uint64_t phys[3];
+    uint8_t *virt[3];
+    uint32_t stride[3];
+    int width, height, format, valid;
+};
+int xreal_vdec_next_raw(struct xreal_vdec *decoder, AVFormatContext *format, struct xreal_raw_frame *out);
+void xreal_vdec_release_raw(struct xreal_vdec *decoder, struct xreal_raw_frame *frame);
 /* 1 when a picture (or the end) is ready, 0 after timeout_ms without one. */
 int xreal_vdec_wait(struct xreal_vdec *decoder, int timeout_ms);
 int xreal_vdec_next(struct xreal_vdec *decoder, AVFormatContext *format, AVFrame *frame);

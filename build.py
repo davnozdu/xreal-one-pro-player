@@ -27,7 +27,7 @@ STUBS = [
         'pthread_condattr_setclock',
     ]),
     ('libavformat.so.60', 'LIBAVFORMAT_60', [
-        'avformat_alloc_context', 'avformat_open_input', 'avformat_find_stream_info', 'avformat_close_input',
+        'avformat_alloc_context', 'avformat_open_input', 'av_find_input_format', 'avformat_find_stream_info', 'avformat_close_input',
         'av_read_frame', 'av_seek_frame', 'av_find_best_stream',
     ]),
     ('libavcodec.so.60', 'LIBAVCODEC_60', [

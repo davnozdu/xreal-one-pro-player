@@ -294,7 +294,7 @@ static void process_one_bsp(const uint8_t *p) {
     quat_rotate(g_q, fwd_body, f);
     const double deg = 180.0 / 3.14159265358979323846;
     const double yaw = atan2(f[1], f[0]) * deg;
-    const double elev = asin(dclamp(f[2], -1.0, 1.0)) * deg;
+    const double elev = atan2(f[2], sqrt(f[0] * f[0] + f[1] * f[1])) * deg; /* asin is not in the libm stubs */
     if (!g_ref_valid) {
         g_ref_yaw = yaw;
         g_ref_elev = elev;

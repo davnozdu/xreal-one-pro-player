@@ -764,7 +764,15 @@ static int airmouse_update(void) {
     if (g_cursor_y < 0) g_cursor_y = 0;
     if (g_cursor_y > 10000) g_cursor_y = 10000;
     int moved = (int)(old_x * 0.192) != (int)(g_cursor_x * 0.192) || (int)(old_y * 0.108) != (int)(g_cursor_y * 0.108);
-    if (moved || !g_cursor_activity) g_cursor_activity = now;
+    /* Idle = no keys and no real move: the head always trembles a little, so only a move of
+     * ~80 px (about 2 degrees) away from where the last activity was resets the timer. */
+    static double anchor_x = -1, anchor_y = -1;
+    double away_x = (g_cursor_x - anchor_x) * 0.192, away_y = (g_cursor_y - anchor_y) * 0.108;
+    if (!g_cursor_activity || anchor_x < 0 || away_x * away_x + away_y * away_y > 80.0 * 80.0) {
+        g_cursor_activity = now;
+        anchor_x = g_cursor_x;
+        anchor_y = g_cursor_y;
+    }
     if (g_airmouse == 2 && now - g_cursor_activity > AIRMOUSE_IDLE_US) {
         g_cursor_hidden = 1;   /* centre key brings it back */
         puts("[airmouse] cursor hidden (idle)");

@@ -928,6 +928,16 @@ static void draw_menu(struct display *d, const struct btn_state *b, const struct
     }
 }
 
+static void airmouse_center(struct btn_state *b) {
+    g_cursor_x = g_cursor_y = 5000;
+    g_cursor_ready = 0;
+    snprintf(b->hud_text, sizeof(b->hud_text), "CURSOR CENTRED");
+    b->hud_until = now_us() + 1000000LL;
+    b->ui_dirty = 1;
+    puts("[airmouse] cursor centred");
+    fflush(stdout);
+}
+
 static void toggle_pause(struct btn_state *b) {
     /* A mirrored app has no pause: stopping the reads would back the phone's stream up. */
     if (g_live) return;
@@ -999,7 +1009,12 @@ static void poll_buttons(struct btn_state *b) {
             } else if (ev.value == 0 && b->mode_down_us > 0) {
                 int64_t held = now - b->mode_down_us;
                 b->mode_down_us = 0;
-                if (held >= 1200000LL) {
+                if (g_airmouse && !b->menu_open && held >= 500000LL) {
+                    /* AirMouse: hold the centre key to bring the cursor back. Quitting is
+                     * ALT-hold only, so a slow click can never end the stream. */
+                    b->mode_taps = 0;
+                    airmouse_center(b);
+                } else if (held >= 1200000LL && !g_airmouse) {
                     b->mode_taps = 0;
                     g_quit = 1;
                 } else {
@@ -1009,12 +1024,7 @@ static void poll_buttons(struct btn_state *b) {
                         b->mode_taps = 0;
                         b->mode_tap_deadline = 0;
                         if (!b->menu_open && g_airmouse) {
-                            /* AirMouse: put the cursor back in the middle */
-                            g_cursor_x = g_cursor_y = 5000;
-                            g_cursor_ready = 0;
-                            b->ui_dirty = 1;
-                            puts("[airmouse] cursor centred");
-                            fflush(stdout);
+                            airmouse_center(b);
                         } else if (!b->menu_open) {
                             xreal_imu_recenter(g_imu);
                             snprintf(b->hud_text, sizeof(b->hud_text), "RECENTERED");

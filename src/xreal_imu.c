@@ -74,15 +74,22 @@ struct xreal_imu {
 /* Child-process-only state */
 static struct imu_shm *g_child_shm = NULL;
 static uint64_t g_last_ts_ns = 0;
-static double g_prev_g[3] = {0.0, 0.0, 0.0};
-static int g_still_streak = 0;
-static int g_bias_updates = 0;
-static double g_bias[3] = {0.0, 0.0, 0.0};
-static double g_head_yaw = 0.0;
-static double g_acc_ref_deg = 0.0;
-static int g_acc_ref_valid = 0;
-static double g_head_pitch = 0.0;
+static double g_bias[3] = {0.0, 0.0, 0.0};      /* dps, FLU body axes */
+static int g_bias_valid = 0;
+static double g_head_yaw = 0.0;                 /* deg, + = left */
+static double g_head_pitch = 0.0;               /* deg, + = down */
 static uint64_t g_packets = 0;
+/* Orientation world<-body (FLU world, Z up) and the filtered sensors. */
+static double g_q[4] = {1.0, 0.0, 0.0, 0.0};
+static int g_q_valid = 0;
+static double g_gyro_lp[3], g_acc_lp[3];
+static int g_lp_valid = 0;
+static double g_ref_yaw = 0.0, g_ref_elev = 0.0;
+static int g_ref_valid = 0;
+/* Stationary window for gyro bias (Pilot AbsoluteStaticPeakPeakThreshold). */
+#define STATIC_WINDOW 100
+static double g_win_min[3], g_win_max[3], g_win_sum[3];
+static int g_win_count = 0;
 
 static int64_t imu_now_us(void) {
     struct timespec ts;
@@ -94,6 +101,54 @@ static inline double dabs(double x) { return x < 0.0 ? -x : x; }
 
 static inline double dclamp(double x, double lo, double hi) {
     return x < lo ? lo : (x > hi ? hi : x);
+}
+
+/*
+ * Orientation filter with the constants of Pilot's 3DoF sensor fusion (libnr_perception
+ * "SensorFusion", 1 kHz variant; see docs/pilot-3dof.md):
+ *   - gyro and accelerometer low-pass at 50 Hz (Gyroscope/AccelerometerLowPassCutOffFrequencyHz);
+ *   - no dead zone: every rate is integrated, in a quaternion, so yaw and pitch do not couple;
+ *   - gyro bias is learned only in windows whose peak-to-peak rate is under 0.03 rad/s
+ *     (AbsoluteStaticPeakPeakThreshold), slowly (InitialStateCovarianceGyroBias is tiny);
+ *   - gravity corrects tilt only while |a| stays within 0.2 m/s^2 of 1 g (MaxAccelNormChange),
+ *     weakly (EkfUpdateAccVariance_1/_2 >> gyro process noise), and not at all in fast motion.
+ * Pilot runs an EKF; this is the same behaviour as a complementary filter.
+ */
+#define LPF_HZ             50.0
+#define STATIC_PTP_DPS     (0.03 * 180.0 / 3.14159265358979323846)
+#define GRAVITY_STILL_G    (0.2 / 9.81)
+#define GRAVITY_MOVING_G   (0.5 / 9.81)
+#define GRAVITY_TAU_STILL  1.0
+#define GRAVITY_TAU_MOVING 4.0
+#define BIAS_TAU_S         2.0
+
+static void quat_normalize(double *q) {
+    double n = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if (n <= 0.0) { q[0] = 1.0; q[1] = q[2] = q[3] = 0.0; return; }
+    for (int i = 0; i < 4; i++) q[i] /= n;
+}
+
+/* v_world = R(q) * v_body */
+static void quat_rotate(const double *q, const double *v, double *out) {
+    const double w = q[0], x = q[1], y = q[2], z = q[3];
+    out[0] = (1 - 2 * (y * y + z * z)) * v[0] + 2 * (x * y - w * z) * v[1] + 2 * (x * z + w * y) * v[2];
+    out[1] = 2 * (x * y + w * z) * v[0] + (1 - 2 * (x * x + z * z)) * v[1] + 2 * (y * z - w * x) * v[2];
+    out[2] = 2 * (x * z - w * y) * v[0] + 2 * (y * z + w * x) * v[1] + (1 - 2 * (x * x + y * y)) * v[2];
+}
+
+/* Quaternion that turns the measured gravity direction (body) into world +Z. */
+static void quat_from_gravity(const double *acc, double *q) {
+    double n = sqrt(acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]);
+    if (n < 1e-6) { q[0] = 1.0; q[1] = q[2] = q[3] = 0.0; return; }
+    const double a[3] = {acc[0] / n, acc[1] / n, acc[2] / n};
+    /* rotation a -> (0,0,1): axis a x z, angle acos(a.z) */
+    double ax = a[1], ay = -a[0];
+    double c = a[2];
+    double half = sqrt((1.0 + c) * 0.5);
+    if (half < 1e-6) { q[0] = 0.0; q[1] = 1.0; q[2] = q[3] = 0.0; return; }
+    double k = 1.0 / (2.0 * half);
+    q[0] = half; q[1] = ax * k; q[2] = ay * k; q[3] = 0.0;
+    quat_normalize(q);
 }
 
 static void process_one_bsp(const uint8_t *p) {
@@ -115,35 +170,29 @@ static void process_one_bsp(const uint8_t *p) {
     if ((flags & 0x0b) != 0x0b) return;
     if (ts_ns == g_last_ts_ns) return;
 
-    double gx = (double)raw_gx * GYRO_SCALE_DPS;
-    double gy = (double)raw_gy * GYRO_SCALE_DPS;
-    double gz = (double)raw_gz * GYRO_SCALE_DPS;
-
-    /* info_anglvel_matrix = [0,-1,0; 1,0,0; 0,0,1] */
-    double rx = -gy;
-    double ry =  gx;
-    double rz =  gz;
+    /* info_anglvel_matrix = [0,-1,0; 1,0,0; 0,0,1] -> FLU body (+X fwd, +Y left, +Z up). */
+    const double gyro[3] = {
+        -(double)raw_gy * GYRO_SCALE_DPS, (double)raw_gx * GYRO_SCALE_DPS, (double)raw_gz * GYRO_SCALE_DPS,
+    };
+    const double acc[3] = {
+        -(double)raw_ay * ACC_SCALE_G, (double)raw_ax * ACC_SCALE_G, (double)raw_az * ACC_SCALE_G,
+    };
 
     g_packets++;
-    const double axf = -((double)raw_ay) * ACC_SCALE_G;
-    const double ayf =  ((double)raw_ax) * ACC_SCALE_G;
-    (void)ayf;
-    const double azf =  ((double)raw_az) * ACC_SCALE_G;
-
     if (g_packets == 1 && g_child_shm) {
-        double ax = (double)raw_ax * ACC_SCALE_G;
-        double ay = (double)raw_ay * ACC_SCALE_G;
-        double az = (double)raw_az * ACC_SCALE_G;
         g_child_shm->dbg_raw[0] = raw_gx;
         g_child_shm->dbg_raw[1] = raw_gy;
         g_child_shm->dbg_raw[2] = raw_gz;
-        g_child_shm->dbg_dps[0] = rx;
-        g_child_shm->dbg_dps[1] = ry;
-        g_child_shm->dbg_dps[2] = rz;
-        g_child_shm->dbg_acc[0] = -ay;
-        g_child_shm->dbg_acc[1] =  ax;
-        g_child_shm->dbg_acc[2] =  az;
+        for (int i = 0; i < 3; i++) {
+            g_child_shm->dbg_dps[i] = gyro[i];
+            g_child_shm->dbg_acc[i] = acc[i];
+        }
         g_child_shm->dbg_ts = ts_ns;
+    }
+
+    if (__atomic_load_n(&g_child_shm->recenter, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&g_child_shm->recenter, 0, __ATOMIC_RELEASE);
+        g_ref_valid = 0;
     }
 
     double dt = 0.0;
@@ -153,74 +202,109 @@ static void process_one_bsp(const uint8_t *p) {
     }
     g_last_ts_ns = ts_ns;
 
-    /* Strict stationary detection: only track gyro bias when truly still
-     * (angular rate < 2.0 dps and sample-to-sample delta < 0.4 dps for >=40 samples). */
-    double dg0 = dabs(rx - g_prev_g[0]);
-    double dg1 = dabs(ry - g_prev_g[1]);
-    double dg2 = dabs(rz - g_prev_g[2]);
-    g_prev_g[0] = rx;
-    g_prev_g[1] = ry;
-    g_prev_g[2] = rz;
+    if (!g_lp_valid) {
+        for (int i = 0; i < 3; i++) { g_gyro_lp[i] = gyro[i]; g_acc_lp[i] = acc[i]; }
+        g_lp_valid = 1;
+    } else if (dt > 0.0) {
+        const double k = 1.0 - exp(-2.0 * 3.14159265358979323846 * LPF_HZ * dt);
+        for (int i = 0; i < 3; i++) {
+            g_gyro_lp[i] += (gyro[i] - g_gyro_lp[i]) * k;
+            g_acc_lp[i] += (acc[i] - g_acc_lp[i]) * k;
+        }
+    }
 
-    if (dabs(rx) < 2.0 && dabs(ry) < 2.0 && dabs(rz) < 2.0 &&
-        dg0 < 0.4 && dg1 < 0.4 && dg2 < 0.4) {
-        g_still_streak++;
-        if (g_still_streak >= 40) {
-            double k = g_bias_updates < 100 ? 0.02 : 0.001;
-            g_bias[0] = dclamp(g_bias[0] + (rx - g_bias[0]) * k, -2.5, 2.5);
-            g_bias[1] = dclamp(g_bias[1] + (ry - g_bias[1]) * k, -2.5, 2.5);
-            g_bias[2] = dclamp(g_bias[2] + (rz - g_bias[2]) * k, -2.5, 2.5);
-            g_bias_updates++;
-            if (g_child_shm) {
-                g_child_shm->dbg_bias[0] = g_bias[0];
-                g_child_shm->dbg_bias[1] = g_bias[1];
-                g_child_shm->dbg_bias[2] = g_bias[2];
+    /* Gyro bias from stationary windows. */
+    if (g_win_count == 0) {
+        for (int i = 0; i < 3; i++) g_win_min[i] = g_win_max[i] = g_win_sum[i] = 0.0;
+    }
+    for (int i = 0; i < 3; i++) {
+        if (g_win_count == 0 || g_gyro_lp[i] < g_win_min[i]) g_win_min[i] = g_gyro_lp[i];
+        if (g_win_count == 0 || g_gyro_lp[i] > g_win_max[i]) g_win_max[i] = g_gyro_lp[i];
+        g_win_sum[i] += g_gyro_lp[i];
+    }
+    if (++g_win_count >= STATIC_WINDOW) {
+        /* A steady turn also has a flat rate: the window mean must be near the bias too
+         * (bias itself is clamped to +-2.5 dps). */
+        int still = 1;
+        for (int i = 0; i < 3; i++) {
+            double mean = g_win_sum[i] / STATIC_WINDOW;
+            if (g_win_max[i] - g_win_min[i] > STATIC_PTP_DPS ||
+                dabs(mean - (g_bias_valid ? g_bias[i] : 0.0)) > (g_bias_valid ? 1.0 : 2.5)) still = 0;
+        }
+        if (still) {
+            const double window_s = dt > 0.0 ? dt * STATIC_WINDOW : 0.1;
+            const double k = g_bias_valid ? 1.0 - exp(-window_s / BIAS_TAU_S) : 1.0;
+            for (int i = 0; i < 3; i++) {
+                double mean = g_win_sum[i] / STATIC_WINDOW;
+                g_bias[i] = dclamp(g_bias[i] + (mean - g_bias[i]) * k, -2.5, 2.5);
             }
+            g_bias_valid = 1;
+            if (g_child_shm)
+                for (int i = 0; i < 3; i++) g_child_shm->dbg_bias[i] = g_bias[i];
         }
-    } else {
-        g_still_streak = 0;
+        g_win_count = 0;
     }
 
-    /* Наклон по гравитации. Опорный вектор берём при первом пакете, поэтому
-     * наклон корпуса IMU на плате на результат не влияет: важна только дельта. */
-    if (__atomic_load_n(&g_child_shm->recenter, __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&g_child_shm->recenter, 0, __ATOMIC_RELEASE);
-        g_acc_ref_valid = 0;
-        g_head_pitch = 0.0;
-        g_head_yaw = 0.0;
-        g_last_ts_ns = 0;
+    if (!g_q_valid) {
+        quat_from_gravity(g_acc_lp, g_q);
+        g_q_valid = 1;
     }
 
     if (dt > 0.0) {
-        const double acc_pitch_deg = atan2(axf, azf) * (180.0 / 3.14159265358979323846);
-        if (!g_acc_ref_valid) {
-            g_acc_ref_deg = acc_pitch_deg;
-            g_acc_ref_valid = 1;
+        const double rad = 3.14159265358979323846 / 180.0;
+        double w[3] = {
+            (g_gyro_lp[0] - g_bias[0]) * rad, (g_gyro_lp[1] - g_bias[1]) * rad, (g_gyro_lp[2] - g_bias[2]) * rad,
+        };
+
+        /* Gravity correction: compare measured "up" (body) with the up predicted by q. */
+        const double an = sqrt(g_acc_lp[0] * g_acc_lp[0] + g_acc_lp[1] * g_acc_lp[1] + g_acc_lp[2] * g_acc_lp[2]);
+        const double norm_err = dabs(an - 1.0);
+        double tau = norm_err < GRAVITY_STILL_G ? GRAVITY_TAU_STILL :
+                     norm_err < GRAVITY_MOVING_G ? GRAVITY_TAU_MOVING : 0.0;
+        if (tau > 0.0 && an > 1e-6) {
+            const double qc[4] = {g_q[0], -g_q[1], -g_q[2], -g_q[3]};
+            const double up_world[3] = {0.0, 0.0, 1.0};
+            double up_pred[3];
+            quat_rotate(qc, up_world, up_pred);           /* world up in body frame */
+            const double m[3] = {g_acc_lp[0] / an, g_acc_lp[1] / an, g_acc_lp[2] / an};
+            /* error = m x up_pred: the rotation that brings the prediction onto the measurement */
+            const double e[3] = {
+                m[1] * up_pred[2] - m[2] * up_pred[1],
+                m[2] * up_pred[0] - m[0] * up_pred[2],
+                m[0] * up_pred[1] - m[1] * up_pred[0],
+            };
+            const double kp = 1.0 / tau;
+            for (int i = 0; i < 3; i++) w[i] += kp * e[i];
         }
-        /* При движении акселерометр ловит ещё и линейное ускорение, поэтому
-         * коррекцию даём только когда модуль близок к 1 g. */
-        const double amag = sqrt(axf * axf + ayf * ayf + azf * azf);
-        if (fabs(amag - 1.0) < 0.15) {
-            const double alpha = 1.0 - exp(-dt / 0.35);
-            const double drift = (acc_pitch_deg - g_acc_ref_deg) - g_head_pitch;
-            g_head_pitch += drift * alpha;
-        }
+
+        /* q <- q * exp(w dt / 2) */
+        const double hx = 0.5 * w[0] * dt, hy = 0.5 * w[1] * dt, hz = 0.5 * w[2] * dt;
+        const double q0 = g_q[0], q1 = g_q[1], q2 = g_q[2], q3 = g_q[3];
+        g_q[0] = q0 - q1 * hx - q2 * hy - q3 * hz;
+        g_q[1] = q1 + q0 * hx + q2 * hz - q3 * hy;
+        g_q[2] = q2 + q0 * hy - q1 * hz + q3 * hx;
+        g_q[3] = q3 + q0 * hz + q1 * hy - q2 * hx;
+        quat_normalize(g_q);
     }
 
-    double cy = ry - g_bias[1];
-    double cz = rz - g_bias[2];
-
-    /* Micro-jitter deadzone */
-    if (dabs(cy) < 0.18) cy = 0.0;
-    if (dabs(cz) < 0.18) cz = 0.0;
-
-    /* Measured gravity acc=(+0.52, 0.00, +0.81)g -> FLU frame (+X fwd, +Y left, +Z up):
-     *   +cz = yaw left  (CCW from above)
-     *   +cy = pitch down */
-    if (dt > 0.0) {
-        g_head_pitch += cy * dt;
-        g_head_yaw   += cz * dt;
+    /* Heading and elevation of the body forward axis. The IMU is mounted tilted, so
+     * both are taken relative to the recenter pose: only changes matter. */
+    const double fwd_body[3] = {1.0, 0.0, 0.0};
+    double f[3];
+    quat_rotate(g_q, fwd_body, f);
+    const double deg = 180.0 / 3.14159265358979323846;
+    const double yaw = atan2(f[1], f[0]) * deg;
+    const double elev = asin(dclamp(f[2], -1.0, 1.0)) * deg;
+    if (!g_ref_valid) {
+        g_ref_yaw = yaw;
+        g_ref_elev = elev;
+        g_ref_valid = 1;
     }
+    double dyaw = yaw - g_ref_yaw;
+    while (dyaw > 180.0) dyaw -= 360.0;
+    while (dyaw < -180.0) dyaw += 360.0;
+    g_head_yaw = dyaw;
+    g_head_pitch = -(elev - g_ref_elev);
 }
 
 static void on_imu_batch_child(const void *data, int len) {

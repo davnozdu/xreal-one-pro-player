@@ -53,6 +53,7 @@ struct xreal_imu {
     pid_t child;
     pthread_mutex_t lock;
     int mode;
+    int keep_tracking;
 
     double anchor_yaw;
     double anchor_pitch;
@@ -518,7 +519,15 @@ void xreal_imu_set_mode(struct xreal_imu *imu, int mode) {
     }
     recenter_locked(imu);
     __atomic_store_n(&imu->shm->recenter, 1, __ATOMIC_RELEASE);
-    __atomic_store_n(&imu->shm->tracking, mode != XREAL_DOF_OFF, __ATOMIC_RELEASE);
+    __atomic_store_n(&imu->shm->tracking, imu->keep_tracking || mode != XREAL_DOF_OFF, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&imu->lock);
+}
+
+void xreal_imu_keep_tracking(struct xreal_imu *imu, int on) {
+    if (!imu) return;
+    pthread_mutex_lock(&imu->lock);
+    imu->keep_tracking = on;
+    __atomic_store_n(&imu->shm->tracking, on || imu->mode != XREAL_DOF_OFF, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&imu->lock);
 }
 

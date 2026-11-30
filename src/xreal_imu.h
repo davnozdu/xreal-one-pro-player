@@ -21,6 +21,8 @@ void xreal_imu_stop(struct xreal_imu *imu);
 /* Set 3DoF mode (OFF / FOLLOW / ANCHOR). Automatically recenters on mode change. */
 void xreal_imu_set_mode(struct xreal_imu *imu, int mode);
 
+/* Keep reading the gyro even with 3DoF OFF (AirMouse needs the head angles). */
+void xreal_imu_keep_tracking(struct xreal_imu *imu, int on);
 /* Recenter the virtual screen to current head orientation. */
 void xreal_imu_recenter(struct xreal_imu *imu);
 

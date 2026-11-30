@@ -1036,6 +1036,7 @@ static void poll_buttons(struct btn_state *b) {
                     } else if (b->menu_cursor == 6 && g_live) {
                         g_airmouse = !g_airmouse;
                         g_cursor_ready = 0;
+                        xreal_imu_keep_tracking(g_imu, g_airmouse);
                     } else if (b->menu_cursor == 6) {
                         g_cfg.seek_step = step_seek_value(g_cfg.seek_step, up ? 1 : -1);
                     } else if (b->menu_cursor == 7) {
@@ -2096,6 +2097,7 @@ int main(int argc, char **argv) {
         g_imu = xreal_imu_start();
         if (g_imu) {
             xreal_imu_set_mode(g_imu, g_cfg.dof_mode);
+            if (g_airmouse) xreal_imu_keep_tracking(g_imu, 1);
             printf("3DoF active: mode=%s screen=%d%%\n",
                    dof_mode_name(g_cfg.dof_mode), g_cfg.screen_pct);
             fflush(stdout);

@@ -526,7 +526,10 @@ static int64_t g_lead_us;
 static int g_live; /* XREAL_LIVE=1: raw H.264 screen stream, present on decode */
 /* AirMouse (live only): head motion moves a cursor drawn over the picture; the temple keys
  * tap / go back / scroll at the cursor, sent to the phone as GET <media url>/input/... */
-static int g_airmouse;
+static int g_airmouse;   /* 0 off, 1 always shown, 2 auto: hides after AIRMOUSE_IDLE_US */
+#define AIRMOUSE_IDLE_US 7000000LL
+static volatile int g_cursor_hidden;
+static volatile int64_t g_cursor_activity;
 static double g_cursor_x = 5000, g_cursor_y = 5000; /* 0..10000 across the picture */
 static int g_cursor_ready;
 static int64_t g_cursor_at;
@@ -731,6 +734,10 @@ static double g_bias_yaw, g_bias_pitch;
 
 static int airmouse_update(void) {
     if (!g_airmouse || !g_imu) return 0;
+    if (g_cursor_hidden) {
+        g_cursor_at = 0;   /* frozen while hidden (a game moves the head a lot) */
+        return 0;
+    }
     double yaw_rate = 0, pitch_rate = 0;
     xreal_imu_get_rates(g_imu, &yaw_rate, &pitch_rate);
     int64_t now = now_us();
@@ -756,7 +763,22 @@ static int airmouse_update(void) {
     if (g_cursor_x > 10000) g_cursor_x = 10000;
     if (g_cursor_y < 0) g_cursor_y = 0;
     if (g_cursor_y > 10000) g_cursor_y = 10000;
-    return (int)(old_x * 0.192) != (int)(g_cursor_x * 0.192) || (int)(old_y * 0.108) != (int)(g_cursor_y * 0.108);
+    int moved = (int)(old_x * 0.192) != (int)(g_cursor_x * 0.192) || (int)(old_y * 0.108) != (int)(g_cursor_y * 0.108);
+    if (moved || !g_cursor_activity) g_cursor_activity = now;
+    if (g_airmouse == 2 && now - g_cursor_activity > AIRMOUSE_IDLE_US) {
+        g_cursor_hidden = 1;   /* centre key brings it back */
+        puts("[airmouse] cursor hidden (idle)");
+        fflush(stdout);
+        return 1;              /* redraw without it */
+    }
+    return moved;
+}
+
+static void airmouse_show(struct btn_state *b) {
+    g_cursor_hidden = 0;
+    g_cursor_activity = now_us();
+    g_cursor_ready = 0;
+    b->ui_dirty = 1;
 }
 
 /* Arrow cursor, white with a dark edge, tip at the cursor position inside the picture. */
@@ -893,7 +915,8 @@ static void draw_menu(struct display *d, const struct btn_state *b, const struct
     snprintf(lines[3], sizeof(lines[3]), "RECENTER SCREEN");
     snprintf(lines[4], sizeof(lines[4]), "KEYS: %s", cfg->updown_mode ? "VOLUME" : "SEEK");
     snprintf(lines[5], sizeof(lines[5]), "VOLUME: %3d%%", cfg->volume);
-    if (g_live) snprintf(lines[6], sizeof(lines[6]), "AIRMOUSE: %s", g_airmouse ? "ON" : "OFF");
+    if (g_live) snprintf(lines[6], sizeof(lines[6]), "AIRMOUSE: %s",
+                         g_airmouse == 2 ? "AUTO-HIDE" : g_airmouse ? "ON" : "OFF");
     else snprintf(lines[6], sizeof(lines[6]), "SEEK STEP: %ds", cfg->seek_step);
     snprintf(lines[7], sizeof(lines[7]), "ASPECT: %s", cfg->stretch ? "STRETCH" : "FIT");
     snprintf(lines[8], sizeof(lines[8]), "EXIT PLAYER");
@@ -929,6 +952,8 @@ static void draw_menu(struct display *d, const struct btn_state *b, const struct
 }
 
 static void airmouse_center(struct btn_state *b) {
+    g_cursor_hidden = 0;
+    g_cursor_activity = now_us();
     g_cursor_x = g_cursor_y = 5000;
     g_cursor_ready = 0;
     snprintf(b->hud_text, sizeof(b->hud_text), "CURSOR CENTRED");
@@ -1059,9 +1084,11 @@ static void poll_buttons(struct btn_state *b) {
                         if (g_cfg.volume > 100) g_cfg.volume = 100;
                         b->vol_changed = 1;
                     } else if (b->menu_cursor == 6 && g_live) {
-                        g_airmouse = !g_airmouse;
+                        g_airmouse = (g_airmouse + 2) % 3;   /* AUTO -> ON -> OFF -> AUTO */
+                        g_cursor_hidden = 0;
+                        g_cursor_activity = 0;
                         g_cursor_ready = 0;
-                        xreal_imu_keep_tracking(g_imu, g_airmouse);
+                        xreal_imu_keep_tracking(g_imu, g_airmouse != 0);
                     } else if (b->menu_cursor == 6) {
                         g_cfg.seek_step = step_seek_value(g_cfg.seek_step, up ? 1 : -1);
                     } else if (b->menu_cursor == 7) {
@@ -1116,7 +1143,11 @@ static void poll_buttons(struct btn_state *b) {
         b->mode_tap_deadline = 0;
         if (taps == 1) {
             if (b->menu_open) handle_single_mode_tap(b);
-            else if (g_airmouse) airmouse_at("tap", "");
+            else if (g_airmouse && g_cursor_hidden) airmouse_show(b);   /* show, do not click */
+            else if (g_airmouse) {
+                g_cursor_activity = now_us();
+                airmouse_at("tap", "");
+            }
             else toggle_pause(b);
         } else if (taps == 2) {
             toggle_menu(b, "X");
@@ -1506,7 +1537,7 @@ static void *present_video_thread(void *opaque) {
                 if (progress) draw_progress(d, p->title, position, duration);
                 if (buttons.menu_open) draw_menu(d, &buttons, &config);
                 else if (hud) draw_hud(d, &buttons, config.volume);
-                if (g_airmouse && !buttons.menu_open)
+                if (g_airmouse && !g_cursor_hidden && !buttons.menu_open)
                     draw_cursor(d, image->x, image->y, image->width, image->height);
                 flush_display_frame(d);
                 int rc = show_frame(d);
@@ -2026,7 +2057,7 @@ int main(int argc, char **argv) {
     int64_t start_ms = -1;
     int native_yuv = 0, hardware_decode = 1, reorder_depth = 1, pause_pilot = 0;
     g_live = getenv("XREAL_LIVE") && getenv("XREAL_LIVE")[0] == '1';
-    g_airmouse = g_live;   /* before the IMU starts: it must keep the gyro running */
+    g_airmouse = g_live ? 2 : 0;   /* before the IMU starts: it must keep the gyro running */
     while (argc > 1) {
         if (strcmp(argv[1], "--vdec-probe") == 0) return xreal_vdec_probe();
         if (strcmp(argv[1], "--yuv") == 0) native_yuv = 1;

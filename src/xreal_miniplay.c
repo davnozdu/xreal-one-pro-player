@@ -532,6 +532,7 @@ static volatile int g_cursor_hidden;
 static volatile int64_t g_cursor_activity;
 static double g_cursor_x = 5000, g_cursor_y = 5000; /* 0..10000 across the picture */
 static int g_cursor_ready;
+static double g_draw_x = 5000, g_draw_y = 5000;   /* drawn cursor, eases toward g_cursor_* */
 static int64_t g_cursor_at;
 static uint32_t g_input_addr; /* network order */
 static uint16_t g_input_port; /* network order */
@@ -753,17 +754,26 @@ static int airmouse_update(void) {
     if (k > 1) k = 1;
     if (ry < 4 && ry > -4) g_bias_yaw += ry * k;
     if (rp < 4 && rp > -4) g_bias_pitch += rp * k;
-    if (ry < 1.5 && ry > -1.5) ry = 0;
-    if (rp < 1.5 && rp > -1.5) rp = 0;
-    double old_x = g_cursor_x, old_y = g_cursor_y;
-    /* ~40 px per degree on the 1920x1080 picture: the cursor follows the gaze. */
-    g_cursor_x -= ry * dt * 40.0 * 10000.0 / 1920.0;
-    g_cursor_y += rp * dt * 40.0 * 10000.0 / 1080.0;
+    /* Soft dead zone: subtract it instead of cutting at it, so starting a move has no jump. */
+    ry = ry > 1.5 ? ry - 1.5 : ry < -1.5 ? ry + 1.5 : 0;
+    rp = rp > 1.5 ? rp - 1.5 : rp < -1.5 ? rp + 1.5 : 0;
+    /* Mouse-like acceleration: 60 % speed for slow, precise moves, full speed from 30 deg/s. */
+    double speed = sqrt(ry * ry + rp * rp);
+    double gain = 0.6 + 0.4 * (speed > 30 ? 1.0 : speed / 30.0);
+    /* ~40 px per degree on the 1920x1080 picture at full gain. */
+    g_cursor_x -= ry * gain * dt * 40.0 * 10000.0 / 1920.0;
+    g_cursor_y += rp * gain * dt * 40.0 * 10000.0 / 1080.0;
     if (g_cursor_x < 0) g_cursor_x = 0;
     if (g_cursor_x > 10000) g_cursor_x = 10000;
     if (g_cursor_y < 0) g_cursor_y = 0;
     if (g_cursor_y > 10000) g_cursor_y = 10000;
-    int moved = (int)(old_x * 0.192) != (int)(g_cursor_x * 0.192) || (int)(old_y * 0.108) != (int)(g_cursor_y * 0.108);
+    /* The drawn cursor eases toward the target (~50 ms): smooths sensor jitter without a
+     * visible lag. Clicks use the target. */
+    double old_x = g_draw_x, old_y = g_draw_y;
+    double ease = 1.0 - exp(-dt / 0.05);
+    g_draw_x += (g_cursor_x - g_draw_x) * ease;
+    g_draw_y += (g_cursor_y - g_draw_y) * ease;
+    int moved = (int)(old_x * 0.192) != (int)(g_draw_x * 0.192) || (int)(old_y * 0.108) != (int)(g_draw_y * 0.108);
     /* Idle = no keys and no real move: the head always trembles a little, so only a move of
      * ~80 px (about 2 degrees) away from where the last activity was resets the timer. */
     static double anchor_x = -1, anchor_y = -1;
@@ -784,8 +794,8 @@ static int airmouse_update(void) {
 
 /* Arrow cursor, white with a dark edge, tip at the cursor position inside the picture. */
 static void draw_cursor(struct display *d, int left, int top, int width, int height) {
-    int tip_x = left + (int)(g_cursor_x * width / 10000.0);
-    int tip_y = top + (int)(g_cursor_y * height / 10000.0);
+    int tip_x = left + (int)(g_draw_x * width / 10000.0);
+    int tip_y = top + (int)(g_draw_y * height / 10000.0);
     for (int row = 0; row < 30; row++) {
         int span = row < 22 ? row * 2 / 3 + 1 : (30 - row);
         int y = tip_y + row;
@@ -963,6 +973,7 @@ static void airmouse_center(struct btn_state *b) {
     g_cursor_hidden = 0;
     g_cursor_activity = now_us();
     g_cursor_x = g_cursor_y = 5000;
+    g_draw_x = g_draw_y = 5000;
     g_cursor_ready = 0;
     snprintf(b->hud_text, sizeof(b->hud_text), "CURSOR CENTRED");
     b->hud_until = now_us() + 1000000LL;

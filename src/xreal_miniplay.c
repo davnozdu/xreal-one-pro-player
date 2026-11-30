@@ -710,7 +710,7 @@ static void airmouse_send(const char *what) {
     if (g_input_started && g_input_count < 8) {
         snprintf(g_input_queue[(g_input_head + g_input_count) % 8], 48, "%s", what);
         g_input_count++;
-        pthread_cond_signal(&g_input_wake);
+        pthread_cond_broadcast(&g_input_wake);
     }
     pthread_mutex_unlock(&g_input_lock);
     printf("[airmouse] %s\n", what);

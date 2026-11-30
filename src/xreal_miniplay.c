@@ -25,6 +25,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -521,6 +524,15 @@ static volatile sig_atomic_t g_quit = 0;
 static volatile pid_t g_pilot_pid = -1;
 static int64_t g_lead_us;
 static int g_live; /* XREAL_LIVE=1: raw H.264 screen stream, present on decode */
+/* AirMouse (live only): head motion moves a cursor drawn over the picture; the temple keys
+ * tap / go back / scroll at the cursor, sent to the phone as GET <media url>/input/... */
+static int g_airmouse;
+static double g_cursor_x = 5000, g_cursor_y = 5000; /* 0..10000 across the picture */
+static double g_cursor_yaw, g_cursor_pitch;
+static int g_cursor_ready;
+static uint32_t g_input_addr; /* network order */
+static uint16_t g_input_port; /* network order */
+static char g_input_path[192];
 static int g_stretch = 0;
 static int64_t g_guard_us = 8200;
 static void on_sig(int sig) { (void)sig; g_quit = 1; }
@@ -623,6 +635,137 @@ static void draw_text(struct display *d, int x, int y, const char *text, int max
                 }
             }
         }
+    }
+}
+
+/* ---- AirMouse ---------------------------------------------------------------------- */
+
+static void airmouse_setup(const char *url) {
+    /* http://A.B.C.D:PORT/path - the launcher always hands the player the phone's address */
+    unsigned octets[4], port = 80;
+    if (strncmp(url, "http://", 7) != 0) return;
+    const char *rest = url + 7;
+    for (int i = 0; i < 4; i++) {
+        char *end;
+        long value = strtol(rest, &end, 10);
+        if (end == rest || value < 0 || value > 255 || (i < 3 && *end != '.')) return;
+        octets[i] = (unsigned)value;
+        rest = i < 3 ? end + 1 : end;
+    }
+    unsigned a = octets[0], b = octets[1], c = octets[2], e = octets[3];
+    if (*rest == ':') {
+        port = (unsigned)strtol(rest + 1, (char **)&rest, 10);
+        if (!port || port > 65535) return;
+    }
+    if (*rest != '/' || strlen(rest) >= sizeof(g_input_path) - 32) return;
+    snprintf(g_input_path, sizeof(g_input_path), "%s", rest);
+    g_input_addr = htonl((a << 24) | (b << 16) | (c << 8) | e);
+    g_input_port = htons((uint16_t)port);
+}
+
+static pthread_mutex_t g_input_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_input_wake = PTHREAD_COND_INITIALIZER;
+static char g_input_queue[8][48];
+static int g_input_head, g_input_count, g_input_started;
+
+static void *input_sender(void *unused) {
+    (void)unused;
+    for (;;) {
+        char what[48];
+        pthread_mutex_lock(&g_input_lock);
+        while (!g_input_count) pthread_cond_wait(&g_input_wake, &g_input_lock);
+        memcpy(what, g_input_queue[g_input_head], sizeof(what));
+        g_input_head = (g_input_head + 1) % 8;
+        g_input_count--;
+        pthread_mutex_unlock(&g_input_lock);
+
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) continue;
+        int one = 1;
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        struct sockaddr_in peer = {.sin_family = AF_INET, .sin_port = g_input_port};
+        peer.sin_addr.s_addr = g_input_addr;
+        if (connect(fd, (struct sockaddr *)&peer, sizeof(peer)) == 0) {
+            char request[288];
+            int n = snprintf(request, sizeof(request), "GET %s/input/%s HTTP/1.1\r\nHost: phone\r\n\r\n",
+                             g_input_path, what);
+            if (n > 0 && write(fd, request, (size_t)n) == n) {
+                char reply[128];
+                (void)read(fd, reply, sizeof(reply)); /* wait for the phone, then close */
+            }
+        }
+        close(fd);
+    }
+    return NULL;
+}
+
+/* Queue one input event for the phone ("tap/X/Y", "back", "scroll/X/Y/D"); never blocks. */
+static void airmouse_send(const char *what) {
+    if (!g_input_addr) return;
+    pthread_mutex_lock(&g_input_lock);
+    if (!g_input_started) {
+        pthread_t thread;
+        g_input_started = pthread_create(&thread, NULL, input_sender, NULL) == 0;
+    }
+    if (g_input_started && g_input_count < 8) {
+        snprintf(g_input_queue[(g_input_head + g_input_count) % 8], 48, "%s", what);
+        g_input_count++;
+        pthread_cond_signal(&g_input_wake);
+    }
+    pthread_mutex_unlock(&g_input_lock);
+    printf("[airmouse] %s\n", what);
+    fflush(stdout);
+}
+
+static void airmouse_at(const char *action, const char *extra) {
+    char what[48];
+    snprintf(what, sizeof(what), "%s/%d/%d%s", action, (int)g_cursor_x, (int)g_cursor_y, extra);
+    airmouse_send(what);
+}
+
+/* Head motion -> cursor. Returns 1 when the cursor moved by at least one pixel. */
+static int airmouse_update(void) {
+    if (!g_airmouse || !g_imu) return 0;
+    float yaw = 0, pitch = 0;
+    xreal_imu_get_stats(g_imu, NULL, &yaw, &pitch);
+    if (!g_cursor_ready) {
+        g_cursor_yaw = yaw;
+        g_cursor_pitch = pitch;
+        g_cursor_ready = 1;
+        return 1;
+    }
+    double dyaw = yaw - g_cursor_yaw, dpitch = pitch - g_cursor_pitch;
+    g_cursor_yaw = yaw;
+    g_cursor_pitch = pitch;
+    if (dyaw > 180) dyaw -= 360;
+    if (dyaw < -180) dyaw += 360;
+    /* ~40 px per degree on the 1920x1080 picture: the cursor follows the gaze. +yaw = left,
+     * +pitch = down (xreal_imu.h). */
+    double old_x = g_cursor_x, old_y = g_cursor_y;
+    g_cursor_x -= dyaw * 40.0 * 10000.0 / 1920.0;
+    g_cursor_y += dpitch * 40.0 * 10000.0 / 1080.0;
+    if (g_cursor_x < 0) g_cursor_x = 0;
+    if (g_cursor_x > 10000) g_cursor_x = 10000;
+    if (g_cursor_y < 0) g_cursor_y = 0;
+    if (g_cursor_y > 10000) g_cursor_y = 10000;
+    return (int)(old_x * 0.192) != (int)(g_cursor_x * 0.192) || (int)(old_y * 0.108) != (int)(g_cursor_y * 0.108);
+}
+
+/* Arrow cursor, white with a dark edge, tip at the cursor position inside the picture. */
+static void draw_cursor(struct display *d, int left, int top, int width, int height) {
+    int tip_x = left + (int)(g_cursor_x * width / 10000.0);
+    int tip_y = top + (int)(g_cursor_y * height / 10000.0);
+    for (int row = 0; row < 30; row++) {
+        int span = row < 22 ? row * 2 / 3 + 1 : (30 - row);
+        int y = tip_y + row;
+        if (y < 0 || y >= d->height) continue;
+        int x0 = tip_x - 1, w0 = span + 3;
+        if (x0 < 0) { w0 += x0; x0 = 0; }
+        if (x0 + w0 > d->width) w0 = d->width - x0;
+        if (w0 > 0) fill_panel(d, x0, y, w0, 1, 10);
+        int x1 = tip_x, w1 = span;
+        if (x1 + w1 > d->width) w1 = d->width - x1;
+        if (row > 0 && row < 29 && x1 >= 0 && w1 > 0) fill_panel(d, x1, y, w1, 1, 250);
     }
 }
 
@@ -742,7 +885,8 @@ static void draw_menu(struct display *d, const struct btn_state *b, const struct
     snprintf(lines[3], sizeof(lines[3]), "RECENTER SCREEN");
     snprintf(lines[4], sizeof(lines[4]), "KEYS: %s", cfg->updown_mode ? "VOLUME" : "SEEK");
     snprintf(lines[5], sizeof(lines[5]), "VOLUME: %3d%%", cfg->volume);
-    snprintf(lines[6], sizeof(lines[6]), "SEEK STEP: %ds", cfg->seek_step);
+    if (g_live) snprintf(lines[6], sizeof(lines[6]), "AIRMOUSE: %s", g_airmouse ? "ON" : "OFF");
+    else snprintf(lines[6], sizeof(lines[6]), "SEEK STEP: %ds", cfg->seek_step);
     snprintf(lines[7], sizeof(lines[7]), "ASPECT: %s", cfg->stretch ? "STRETCH" : "FIT");
     snprintf(lines[8], sizeof(lines[8]), "EXIT PLAYER");
 
@@ -889,6 +1033,9 @@ static void poll_buttons(struct btn_state *b) {
                         if (g_cfg.volume < 0) g_cfg.volume = 0;
                         if (g_cfg.volume > 100) g_cfg.volume = 100;
                         b->vol_changed = 1;
+                    } else if (b->menu_cursor == 6 && g_live) {
+                        g_airmouse = !g_airmouse;
+                        g_cursor_ready = 0;
                     } else if (b->menu_cursor == 6) {
                         g_cfg.seek_step = step_seek_value(g_cfg.seek_step, up ? 1 : -1);
                     } else if (b->menu_cursor == 7) {
@@ -901,6 +1048,8 @@ static void poll_buttons(struct btn_state *b) {
                     b->menu_cursor = (b->menu_cursor + (up ? MENU_ITEMS - 1 : 1)) % MENU_ITEMS;
                     b->ui_dirty = 1;
                 }
+            } else if (g_airmouse) {
+                airmouse_at("scroll", up ? "/1" : "/-1");
             } else if (g_cfg.updown_mode == 1) {
                 g_cfg.volume += up ? 5 : -5;
                 if (g_cfg.volume < 0) g_cfg.volume = 0;
@@ -941,6 +1090,7 @@ static void poll_buttons(struct btn_state *b) {
         b->mode_tap_deadline = 0;
         if (taps == 1) {
             if (b->menu_open) handle_single_mode_tap(b);
+            else if (g_airmouse) airmouse_at("tap", "");
             else toggle_pause(b);
         } else if (taps == 2) {
             toggle_menu(b, "X");
@@ -951,7 +1101,8 @@ static void poll_buttons(struct btn_state *b) {
         b->alt_taps = 0;
         b->alt_tap_deadline = 0;
         if (taps == 1) {
-            toggle_pause(b);
+            if (g_airmouse && !b->menu_open) airmouse_send("back");
+            else toggle_pause(b);
         } else if (taps == 2) {
             toggle_menu(b, "ALT");
         } else if (taps == 3 && !g_live) {
@@ -1293,7 +1444,7 @@ static void *present_video_thread(void *opaque) {
         int64_t now = now_us();
         int progress = p->buttons.paused || now < p->progress_until;
         int hud = !p->buttons.menu_open && now < p->buttons.hud_until;
-        int tracking = g_imu && p->config.dof_mode != XREAL_DOF_OFF;
+        int tracking = g_imu && (p->config.dof_mode != XREAL_DOF_OFF || g_airmouse);
         int fresh = p->requested != p->accepted;
         int redraw = fresh || p->ui_dirty || progress != prev_progress || hud != prev_hud;
         int64_t pose_due = next_pose > safe_at ? next_pose : safe_at;
@@ -1304,9 +1455,11 @@ static void *present_video_thread(void *opaque) {
             pose_due = video_due + 2000;
         if (p->image && now >= safe_at && (redraw || (tracking && now >= pose_due))) {
             int dx = 0, dy = 0;
-            if (tracking) xreal_imu_get_offset(g_imu, &dx, &dy);
+            /* AirMouse keeps the picture still: the head moves the cursor, not the screen. */
+            if (tracking && !g_airmouse) xreal_imu_get_offset(g_imu, &dx, &dy);
+            int cursor_moved = airmouse_update();
             next_pose = now + d->pose_period_us;
-            if (redraw || dx != prev_dx || dy != prev_dy) {
+            if (redraw || dx != prev_dx || dy != prev_dy || cursor_moved) {
                 const struct video_image *image = p->image;
                 const struct btn_state buttons = p->buttons;
                 const struct player_config config = p->config;
@@ -1327,6 +1480,8 @@ static void *present_video_thread(void *opaque) {
                 if (progress) draw_progress(d, p->title, position, duration);
                 if (buttons.menu_open) draw_menu(d, &buttons, &config);
                 else if (hud) draw_hud(d, &buttons, config.volume);
+                if (g_airmouse && !buttons.menu_open)
+                    draw_cursor(d, image->x, image->y, image->width, image->height);
                 flush_display_frame(d);
                 int rc = show_frame(d);
                 int64_t submitted_at = now_us();
@@ -1945,6 +2100,10 @@ int main(int argc, char **argv) {
                    dof_mode_name(g_cfg.dof_mode), g_cfg.screen_pct);
             fflush(stdout);
         }
+    }
+    if (g_live) {
+        g_airmouse = 1;
+        airmouse_setup(argv[1]);
     }
     if (!demo && open_video(&video, argv[1], hardware_decode, reorder_depth,
                             report_tracks ? &playback.stream_retry : NULL) != 0) {

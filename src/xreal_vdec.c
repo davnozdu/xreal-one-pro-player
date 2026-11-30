@@ -345,11 +345,24 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
         /* Live: a screen stream has no B-frames, so wait briefly for the picture of the
          * packet just sent instead of queueing more input (each queued packet is a frame
          * of latency); feed another packet only if the decoder really needs one. */
-        for (int waited = 0; d->live && (rc != 0 || !hw.metadata) && !d->eof && waited < 2000; waited++) {
-            if (waited % 20 == 19 && d->pending < 8) {
-                if (send_packet(d, format) < 0) return -1;
+        /* A still screen sends no packets for a long time: waiting on the network is fine.
+         * Only a full queue with no picture for 5 s is a real decoder failure. */
+        int idle = 0, stuck = 0;
+        while (d->live && (rc != 0 || !hw.metadata) && !d->eof && !d->stop_thread) {
+            if (d->pending < 8 && ++idle >= 20) {
+                idle = 0;
+                if (send_packet(d, format) < 0) {
+                    puts("[vdec] live: input ended");
+                    fflush(stdout);
+                    return -1;
+                }
             } else {
                 usleep(1000);
+                if (d->pending >= 8 && ++stuck > 5000) {
+                    printf("[vdec] live: no picture for 5 s with %d packets queued (rc=%d)\n", d->pending, rc);
+                    fflush(stdout);
+                    break;
+                }
             }
             rc = d->receive(d->handle, &hw, 0);
         }
@@ -389,6 +402,10 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
     pthread_mutex_unlock(&d->lock);
     if (slot_idx < 0) {
         d->release_frame(d->handle, &hw);
+        if (d->live) {
+            puts("[vdec] live: all frame slots busy");
+            fflush(stdout);
+        }
         return -1;
     }
 

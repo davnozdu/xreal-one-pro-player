@@ -1453,8 +1453,13 @@ struct playback {
     int64_t cpu_headroom_since;
 };
 
+/* Measured on One Pro (hardware decoder, clock pinned): 1080p30 had 0 of 149 frames
+ * late at 1272, 1008, 888, 792, 696, 600 and 504 MHz, 35 late at 408; 720p (scaled up
+ * on the CPU) had 0 late at 600, 5 at 504. prepare+submit: 28 ms at 1272, 35 ms at
+ * 792, 42 ms at 600. Steady playback settles at 792 MHz for 1080p and 600 MHz up to
+ * 720p; start, seek, menu and 3DoF use the top step, and a late frame boosts again. */
 static const char *const playback_frequencies[] = {
-    "1128000\n", "1272000\n", "1416000\n", "1584000\n",
+    "600000\n", "792000\n", "1008000\n", "1272000\n", "1584000\n",
 };
 enum { CPU_IDLE = 1, CPU_FAST = sizeof(playback_frequencies) / sizeof(playback_frequencies[0]) - 1 };
 
@@ -1626,8 +1631,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     if (interval < 10000 || interval > AV_TIME_BASE) interval = AV_TIME_BASE / 30;
     p->adaptive_cpu = p->adaptive_cpu && v->hardware_decoder && !d->planar &&
         fps.num > 0 && fps.den > 0 && (int64_t)fps.num <= 30LL * fps.den;
-    p->cpu_floor = v->stream->codecpar->width <= 1280 && v->stream->codecpar->height <= 720
-        ? ((int64_t)fps.num <= 25LL * fps.den ? 0 : 2) : CPU_FAST;
+    p->cpu_floor = v->stream->codecpar->width <= 1280 && v->stream->codecpar->height <= 720 ? 0 : 1;
     if (p->adaptive_cpu && p->paused_at_us && g_cfg.dof_mode == XREAL_DOF_OFF)
         playback_cpu_step(p, CPU_IDLE);
     int64_t last_pts = -interval;

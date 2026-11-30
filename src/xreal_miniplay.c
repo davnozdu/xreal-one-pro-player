@@ -105,7 +105,7 @@ struct display {
     int width, height;
     int pose_period_us;
     uint32_t frame_bytes;
-    int pool, num_buffers, allocated, enabled, current;
+    int pool, pool_owned, num_buffers, allocated, enabled, current;
     int (*destroy_pool)(int);
     int (*free_frame)(struct display_frame *);
     int (*disable_channel)(int, int);
@@ -135,7 +135,7 @@ static void close_display(struct display *d) {
         }
     }
     for (int i = 0; i < d->allocated; i++) d->free_frame(&d->frames[i]);
-    if (d->pool >= 0) d->destroy_pool(d->pool);
+    if (d->pool >= 0 && d->pool_owned) d->destroy_pool(d->pool);
     if (d->yuv_configured) d->configure_yuv(NULL);
     free(d->planar);
 }
@@ -332,7 +332,17 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
     int reserve_decoder_memory = phone_stream || (int64_t)req_w * req_h > 1280 * 720;
     d->num_buffers = d->rgb565 && !reserve_decoder_memory ? OSD_MAX_BUFFERS : 2;
     struct display_pool_config config = {.block_size = d->frame_bytes, .block_count = (uint32_t)d->num_buffers};
-    d->pool = create_pool(&config);
+    /* XREAL_DISPLAY_POOL borrows blocks from an existing firmware VB pool (e.g. the idle
+     * DP-input pool 4, 6.6 MB blocks) instead of creating our own 8 MB pool. */
+    const char *borrow = getenv("XREAL_DISPLAY_POOL");
+    if (borrow && *borrow) {
+        d->pool = (int)strtol(borrow, NULL, 10);
+        d->pool_owned = 0;
+        printf("Display buffers borrowed from VB pool %d\n", d->pool);
+    } else {
+        d->pool = create_pool(&config);
+        d->pool_owned = 1;
+    }
     if (d->pool < 0 && d->num_buffers > 2) {
         d->num_buffers = 2;
         config.block_count = 2;

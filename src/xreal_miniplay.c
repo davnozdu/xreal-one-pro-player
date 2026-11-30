@@ -111,8 +111,6 @@ struct display {
     int (*disable_channel)(int, int);
     int (*disable_layer)(int);
     int (*send)(int, struct display_frame *);
-    int (*set_chn_attr)(int, int, const void *);
-    int (*set_layer_pos)(int, const void *);
     void *(*mmap_cache)(uint64_t, uint32_t);
     int (*munmap_cache)(void *, uint32_t);
     int (*flush_cache)(uint64_t, void *, uint32_t);
@@ -278,65 +276,6 @@ static void save_config(void) {
     close(fd);
 }
 
-/* XREAL_VO_PROBE=1: can the VO channel rectangle move and scale the picture in hardware
- * while frames keep coming? Logs the return codes and call times, then sways the screen. */
-static int64_t now_us(void);
-static void *vo_probe_thread(void *arg) {
-    struct display *d = arg;
-    usleep(1500000);
-    struct { uint32_t prio; int32_t x, y; uint32_t w, h; } r;
-    const int W = OLED_WIDTH, H = OLED_HEIGHT;
-    const struct { const char *name; int x, y, w, h; } cases[] = {
-        {"full", 0, 0, W, H}, {"70% centered", W * 15 / 100, H * 15 / 100, W * 70 / 100, H * 70 / 100},
-        {"70% shifted +200,+100", W * 15 / 100 + 200, H * 15 / 100 + 100, W * 70 / 100, H * 70 / 100},
-        {"negative x", -100, 0, W, H}, {"past right edge", 200, 0, W, H},
-        {"odd size", 101, 51, 1501, 841}, {"full", 0, 0, W, H},
-    };
-    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        r = (typeof(r)){0, cases[i].x, cases[i].y, (uint32_t)cases[i].w, (uint32_t)cases[i].h};
-        int64_t t0 = now_us();
-        int rc0 = d->set_chn_attr(display_layers[0], 0, &r);
-        int rc1 = d->set_chn_attr(display_layers[1], 0, &r);
-        printf("[voprobe] chn %-22s rc=0x%x/0x%x %lld us\n", cases[i].name, (unsigned)rc0, (unsigned)rc1,
-               (long long)(now_us() - t0));
-        fflush(stdout);
-        usleep(1500000);
-    }
-    int32_t pos[2] = {60, 30};
-    printf("[voprobe] layer pos +60,+30 rc=0x%x\n", (unsigned)d->set_layer_pos(display_layers[0], pos));
-    pos[0] = -60; pos[1] = -30;
-    printf("[voprobe] layer pos -60,-30 rc=0x%x\n", (unsigned)d->set_layer_pos(display_layers[0], pos));
-    pos[0] = 0; pos[1] = 0;
-    d->set_layer_pos(display_layers[0], pos);
-    fflush(stdout);
-    /* 8 s sway at 120 Hz: 75% size, +-150 px horizontally, +-60 px vertically */
-    int fails = 0;
-    int64_t worst = 0, total = 0;
-    int calls = 0;
-    int64_t start = now_us();
-    while (now_us() - start < 8000000) {
-        double t = (now_us() - start) * 1e-6;
-        int w = W * 3 / 4 & ~1, h = H * 3 / 4 & ~1;
-        int x = (W - w) / 2 + (int)(150.0 * sin(t * 1.6));
-        int y = (H - h) / 2 + (int)(60.0 * cos(t * 1.1));
-        r = (typeof(r)){0, x & ~1, y & ~1, (uint32_t)w, (uint32_t)h};
-        int64_t t0 = now_us();
-        int rc = d->set_chn_attr(display_layers[0], 0, &r) | d->set_chn_attr(display_layers[1], 0, &r);
-        int64_t took = now_us() - t0;
-        total += took; calls++;
-        if (took > worst) worst = took;
-        if (rc && fails++ < 3) printf("[voprobe] sway rc=0x%x at %d,%d\n", (unsigned)rc, x, y);
-        usleep(8333);
-    }
-    r = (typeof(r)){0, 0, 0, (uint32_t)W, (uint32_t)H};
-    d->set_chn_attr(display_layers[0], 0, &r);
-    d->set_chn_attr(display_layers[1], 0, &r);
-    printf("[voprobe] sway done: %d calls, avg %lld us, worst %lld us, failures %d\n",
-           calls, calls ? (long long)(total / calls) : 0LL, (long long)worst, fails);
-    fflush(stdout);
-    return NULL;
-}
-
 static int open_display(struct display *d, int native_yuv, int req_w, int req_h, int phone_stream) {
     void *library = dlopen("/lib/libdisplayservice.so", RTLD_NOW | RTLD_GLOBAL);
     if (!library) {
@@ -382,8 +321,6 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
     }
 
     int can_vo_scale = (set_layer_attr && set_layer_pos && enable_layer && set_chn_attr && enable_chn);
-    d->set_chn_attr = set_chn_attr;
-    d->set_layer_pos = set_layer_pos;
     d->width = OLED_WIDTH;
     d->height = OLED_HEIGHT;
     d->rgb565 = (g_rgb565 && can_vo_scale) ? 1 : 0;
@@ -529,10 +466,6 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
     }
     d->pose_period_us = (high_fps_osd == 2 && d->rgb565 && d->num_buffers >= 3 &&
                          cached_ok == d->num_buffers) ? 8333 : 16667;
-    if (getenv("XREAL_VO_PROBE") && high_fps_osd == 2) {
-        pthread_t probe;
-        if (pthread_create(&probe, NULL, vo_probe_thread, d) == 0) (void)probe;
-    }
     printf("OLED overlay ready: %dx%d %s on both eyes (buffers=%d, cached_mmz=%d/%d, pose=%d Hz max)\n",
            d->width, d->height, d->rgb565 ? "RGB565" : "ARGB8888",
            d->num_buffers, cached_ok, d->num_buffers, d->pose_period_us == 8333 ? 120 : 60);

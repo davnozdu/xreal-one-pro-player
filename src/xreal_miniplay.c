@@ -962,11 +962,12 @@ static void poll_buttons(struct btn_state *b) {
 }
 
 static void wait_for_oled_boot(struct btn_state *buttons) {
-    /* USB becomes available before the OLED is ready after a boot without DP.
-     * Attempting to enable the OSD channel in that window can wedge the firmware. */
-    /* XREAL_OLED_WAIT_MS overrides the 35 s for testing an earlier start. */
+    /* No wait by default: on a phone (boot without DP) the player started at 4.5 s
+     * uptime and the OLED overlay came up and played normally (2026-11-30). The kernel
+     * reports both OLED panels ready at ~2.7 s. XREAL_OLED_WAIT_MS restores a wait
+     * (milliseconds of uptime) if a firmware ever needs one. */
     const char *wait_ms = getenv("XREAL_OLED_WAIT_MS");
-    const int64_t ready_at_us = wait_ms && *wait_ms ? strtol(wait_ms, NULL, 10) * 1000LL : 35000000LL;
+    const int64_t ready_at_us = wait_ms && *wait_ms ? strtol(wait_ms, NULL, 10) * 1000LL : 0;
     if (now_us() >= ready_at_us) return;
     int fd = open("/sys/devices/platform/soc/a0a0000.dp/dprx_video_attrs/fps", O_RDONLY);
     if (fd < 0) return;

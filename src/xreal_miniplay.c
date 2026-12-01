@@ -946,6 +946,7 @@ struct btn_state {
     int ui_dirty;
     int64_t hud_until;
     char hud_text[32];
+    int mode_chord;   /* +/- pressed while X is held: that X press is a modifier, not a tap */
 };
 
 static int step_seek_value(int cur, int dir) {
@@ -1130,10 +1131,14 @@ static void poll_buttons(struct btn_state *b) {
         if (ev.code == KEY_MODE_CODE) {
             if (ev.value == 1) {
                 b->mode_down_us = now;
+                b->mode_chord = 0;
             } else if (ev.value == 0 && b->mode_down_us > 0) {
                 int64_t held = now - b->mode_down_us;
                 b->mode_down_us = 0;
-                if (g_airmouse && !b->menu_open && held >= 500000LL) {
+                if (b->mode_chord) {
+                    /* X was held for X + +/- seeking: no tap, no quit */
+                    b->mode_chord = 0;
+                } else if (g_airmouse && !b->menu_open && held >= 500000LL) {
                     /* AirMouse: hold the centre key to bring the cursor back. Quitting is
                      * ALT-hold only, so a slow click can never end the stream. */
                     b->mode_taps = 0;
@@ -1172,7 +1177,14 @@ static void poll_buttons(struct btn_state *b) {
             }
         } else if ((ev.code == KEY_UP_CODE || ev.code == KEY_DOWN_CODE) && ev.value == 1) {
             int up = (ev.code == KEY_UP_CODE);
-            if (b->menu_open) {
+            if (!b->menu_open && b->mode_down_us > 0 && !g_live) {
+                /* X held + "+"/"-": seek, whatever KEYS says the buttons do alone */
+                int step = g_cfg.seek_step;
+                b->mode_chord = 1;
+                b->seek_delta += up ? step : -step;
+                printf("[btn] X+%s seek %+ds\n", up ? "+" : "-", up ? step : -step);
+                fflush(stdout);
+            } else if (b->menu_open) {
                 if (b->menu_edit_vol) {
                     if (b->menu_cursor == 0) {
                         g_cfg.dof_mode = (g_cfg.dof_mode + (up ? 1 : 2)) % 3;
@@ -1281,7 +1293,7 @@ static void poll_buttons(struct btn_state *b) {
             g_quit = 1;
         }
     }
-    if ((b->mode_down_us > 0 && (now - b->mode_down_us) >= 1200000LL) ||
+    if ((b->mode_down_us > 0 && !b->mode_chord && (now - b->mode_down_us) >= 1200000LL) ||
         (b->alt_down_us > 0 && (now - b->alt_down_us) >= 1200000LL)) {
         printf("[btn] long-press quit\n");
         fflush(stdout);

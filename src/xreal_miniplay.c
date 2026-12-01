@@ -100,6 +100,8 @@ enum { OSD_MAX_BUFFERS = 4 };
 /* XREAL_ZEROCOPY=1 (live only, experimental): the decoder's YUV420P buffer goes straight to
  * the VO layers by physical address, no CPU conversion or copy. */
 static int g_zerocopy;
+/* Live stage timing (us totals since the last report), printed every 5 s. */
+static volatile int64_t g_st_compose, g_st_flush, g_st_show, g_st_shown, g_st_poses;
 
 struct display {
     struct display_frame frames[OSD_MAX_BUFFERS];
@@ -1566,15 +1568,22 @@ static void *present_video_thread(void *opaque) {
                 d->current = (d->current + 1) % d->num_buffers;
                 /* Head motion shifts the prepared picture: a row copy, a few ms, instead of a
                  * per-pixel perspective warp (~50 ms per 1080p frame, ~20 Hz pose). */
+                int64_t t_compose = now_us();
                 compose_video(d, image, dx, dy);
+                g_st_compose += now_us() - t_compose;
                 if (progress) draw_progress(d, p->title, position, duration);
                 if (buttons.menu_open) draw_menu(d, &buttons, &config);
                 else if (hud) draw_hud(d, &buttons, config.volume);
                 if (g_airmouse && !g_cursor_hidden && !buttons.menu_open)
                     draw_cursor(d, image->x, image->y, image->width, image->height);
+                int64_t t_flush = now_us();
                 flush_display_frame(d);
+                int64_t t_show = now_us();
                 int rc = show_frame(d);
                 int64_t submitted_at = now_us();
+                g_st_flush += t_show - t_flush;
+                g_st_show += submitted_at - t_show;
+                if (fresh) g_st_shown++; else g_st_poses++;
 
                 pthread_mutex_lock(&p->lock);
                 if (rc != 0) {
@@ -2078,6 +2087,24 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         int64_t prepare_start = now_us();
         if (prepare_video(v, d, image) != 0) return -1;
         v->prepare_us += now_us() - prepare_start;
+        if (g_live) {
+            static int64_t report_at, prep0, dec0, frames0;
+            int64_t t = now_us();
+            if (!report_at) { report_at = t + 5000000; prep0 = v->prepare_us; dec0 = v->decode_us; frames0 = v->decoded; }
+            else if (t >= report_at) {
+                double n = (double)(v->decoded - frames0), shown = (double)g_st_shown;
+                printf("[live] %.1f fps in, %.1f shown, %lld cursor redraws | per frame: decode wait %.1f, "
+                       "prepare %.1f, compose %.1f, flush %.1f, show %.1f ms\n",
+                       n / 5.0, shown / 5.0, (long long)g_st_poses,
+                       n ? (v->decode_us - dec0) / 1000.0 / n : 0, n ? (v->prepare_us - prep0) / 1000.0 / n : 0,
+                       (shown + g_st_poses) ? g_st_compose / 1000.0 / (shown + g_st_poses) : 0,
+                       (shown + g_st_poses) ? g_st_flush / 1000.0 / (shown + g_st_poses) : 0,
+                       (shown + g_st_poses) ? g_st_show / 1000.0 / (shown + g_st_poses) : 0);
+                fflush(stdout);
+                g_st_compose = g_st_flush = g_st_show = g_st_shown = g_st_poses = 0;
+                report_at = t + 5000000; prep0 = v->prepare_us; dec0 = v->decode_us; frames0 = v->decoded;
+            }
+        }
         if (p->have_frame && !paused_seek) {
             tune_playback_cpu(p, p->clock_us + pts - g_lead_us, interval);
             result = wait_for_position(p, pts - g_lead_us);
@@ -2175,6 +2202,7 @@ int main(int argc, char **argv) {
     int native_yuv = 0, hardware_decode = 1, reorder_depth = 1, pause_pilot = 0;
     g_live = getenv("XREAL_LIVE") && getenv("XREAL_LIVE")[0] == '1';
     g_airmouse = g_live ? 2 : 0;
+    if (g_live && access("/usrdata/opt/var/nocache", F_OK) == 0) g_nocache = 1;
     g_zerocopy = g_live && ((getenv("XREAL_ZEROCOPY") && getenv("XREAL_ZEROCOPY")[0] == '1') ||
                             access("/usrdata/opt/var/zerocopy", F_OK) == 0);   /* before the IMU starts: it must keep the gyro running */
     while (argc > 1) {

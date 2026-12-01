@@ -1239,7 +1239,44 @@ struct video_image {
     uint8_t *pixels;
     size_t capacity;
     int x, y, width, height, stride;
+    int buffer;   /* live direct mode: the display buffer this picture was converted into, else -1 */
 };
+
+/* Live direct mode: convert straight into the display buffer (no 4 MB compose copy, which
+ * cost ~14 ms per 1080p frame). The cursor keeps the pixels it covers per buffer. */
+static int g_direct;
+enum { CURSOR_PATCH = 32 };
+static struct {
+    uint16_t pixels[CURSOR_PATCH * CURSOR_PATCH];
+    int x, y, valid;
+} g_patch[OSD_MAX_BUFFERS];
+static int g_direct_rect[OSD_MAX_BUFFERS][4];
+
+static void save_cursor_patch(struct display *d, const struct video_image *image) {
+    int b = d->current;
+    int x = image->x + (int)(g_draw_x * image->width / 10000.0) - 2;
+    int y = image->y + (int)(g_draw_y * image->height / 10000.0);
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x > d->width - CURSOR_PATCH) x = d->width - CURSOR_PATCH;
+    if (y > d->height - CURSOR_PATCH) y = d->height - CURSOR_PATCH;
+    const uint16_t *px = (const uint16_t *)display_pixels(d);
+    for (int r = 0; r < CURSOR_PATCH; r++)
+        memcpy(g_patch[b].pixels + r * CURSOR_PATCH, px + (size_t)(y + r) * d->width + x, CURSOR_PATCH * 2);
+    g_patch[b].x = x;
+    g_patch[b].y = y;
+    g_patch[b].valid = 1;
+}
+
+static void restore_cursor_patch(struct display *d) {
+    int b = d->current;
+    uint16_t *px = (uint16_t *)display_pixels(d);
+    for (int r = 0; r < CURSOR_PATCH; r++)
+        memcpy(px + (size_t)(g_patch[b].y + r) * d->width + g_patch[b].x, g_patch[b].pixels + r * CURSOR_PATCH,
+               CURSOR_PATCH * 2);
+    g_patch[b].valid = 0;
+}
+
 
 struct video {
     AVFormatContext *format;
@@ -1434,6 +1471,24 @@ static int prepare_video(struct video *v, struct display *d, struct video_image 
     image->x += (d->width - virt_w) / 2;
     image->y += (d->height - virt_h) / 2;
 
+    if (image->buffer >= 0) {
+        int b = image->buffer;
+        uint8_t *base = (uint8_t *)d->cached_pixels[b];
+        int stride = (int)d->frames[b].plane_stride;
+        int *rect = g_direct_rect[b];
+        if (rect[0] != image->x || rect[1] != image->y || rect[2] != image->width || rect[3] != image->height) {
+            memset(base, 0, d->frame_bytes);   /* black borders around a smaller picture */
+            rect[0] = image->x; rect[1] = image->y; rect[2] = image->width; rect[3] = image->height;
+        }
+        g_patch[b].valid = 0;
+        if (xreal_scale_yuv420_rgb565(&v->fast_scaler, f, (uint16_t *)(base + (size_t)image->y * stride + image->x * 2),
+                                      stride, image->width, image->height)) return 0;
+        puts("[live] direct conversion unavailable for this frame format; using the copy path");
+        fflush(stdout);
+        g_direct = 0;
+        image->buffer = -1;
+    }
+
     int bytes_per_pixel = d->rgb565 ? 2 : 4;
     image->stride = (image->width * bytes_per_pixel + 63) & ~63;
     /* Allow the FFmpeg SIMD scaler to write padding beyond the last row. */
@@ -1565,17 +1620,30 @@ static void *present_video_thread(void *opaque) {
                 }
                 pthread_mutex_unlock(&p->lock);
 
-                d->current = (d->current + 1) % d->num_buffers;
-                /* Head motion shifts the prepared picture: a row copy, a few ms, instead of a
-                 * per-pixel perspective warp (~50 ms per 1080p frame, ~20 Hz pose). */
                 int64_t t_compose = now_us();
-                compose_video(d, image, dx, dy);
+                if (image->buffer >= 0) {
+                    /* direct: the picture already sits in its display buffer */
+                    d->current = image->buffer;
+                    if (!fresh && g_patch[d->current].valid) restore_cursor_patch(d);
+                } else {
+                    d->current = (d->current + 1) % d->num_buffers;
+                    /* Head motion shifts the prepared picture: a row copy, a few ms, instead of a
+                     * per-pixel perspective warp (~50 ms per 1080p frame, ~20 Hz pose). */
+                    compose_video(d, image, dx, dy);
+                }
                 g_st_compose += now_us() - t_compose;
+                int overlay = progress || buttons.menu_open || hud;
+                static int had_overlay;
+                if (image->buffer >= 0 && had_overlay && !overlay)
+                    airmouse_send("refresh");   /* a still screen keeps the menu's trace: ask for a frame */
+                had_overlay = overlay;
                 if (progress) draw_progress(d, p->title, position, duration);
                 if (buttons.menu_open) draw_menu(d, &buttons, &config);
                 else if (hud) draw_hud(d, &buttons, config.volume);
-                if (g_airmouse && !g_cursor_hidden && !buttons.menu_open)
+                if (g_airmouse && !g_cursor_hidden && !buttons.menu_open) {
+                    if (image->buffer >= 0) save_cursor_patch(d, image);
                     draw_cursor(d, image->x, image->y, image->width, image->height);
+                }
                 int64_t t_flush = now_us();
                 flush_display_frame(d);
                 int64_t t_show = now_us();
@@ -1684,7 +1752,10 @@ static int present_new_image(struct video_presenter *p, const struct video_image
     set_presenter_ui(p, buttons);
     ++p->requested;
     pthread_cond_broadcast(&p->wake);
-    while (p->accepted != p->requested && !__atomic_load_n(&p->failed, __ATOMIC_ACQUIRE))
+    /* Direct mode: the next picture is written into the other display buffer, so wait until
+     * this one was submitted (the VO then switches away from the other one). */
+    while ((g_direct ? p->submitted != p->requested : p->accepted != p->requested) &&
+           !__atomic_load_n(&p->failed, __ATOMIC_ACQUIRE))
         pthread_cond_wait(&p->wake, &p->lock);
     int failed = __atomic_load_n(&p->failed, __ATOMIC_ACQUIRE);
     pthread_mutex_unlock(&p->lock);
@@ -1971,6 +2042,12 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     p->cpu_floor = v->stream->codecpar->width <= 1280 && v->stream->codecpar->height <= 720 ? 0 : 1;
     if (p->adaptive_cpu && p->paused_at_us && g_cfg.dof_mode == XREAL_DOF_OFF)
         playback_cpu_step(p, CPU_IDLE);
+    g_direct = g_live && d->rgb565 && d->num_buffers >= 2 && d->cached_pixels[0] && d->cached_pixels[1] &&
+               access("/usrdata/opt/var/nodirect", F_OK) != 0;
+    if (g_live) {
+        printf("[live] %s\n", g_direct ? "direct conversion into the display buffers" : "copy path");
+        fflush(stdout);
+    }
     int64_t last_pts = -interval;
     int64_t next_hw_pts = 0;
     int64_t last_hw_pts = AV_NOPTS_VALUE;
@@ -2081,6 +2158,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         }
         /* Scale the next frame while the presenter keeps tracking on the current image. */
         struct video_image *image = &v->images[image_index];
+        image->buffer = g_direct ? image_index : -1;
         if (p->presenter.started && p->have_frame && !p->paused_at_us)
             __atomic_store_n(&p->presenter.next_video_us, p->clock_us + pts - g_lead_us,
                              __ATOMIC_RELAXED);

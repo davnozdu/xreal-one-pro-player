@@ -100,6 +100,7 @@ enum { OSD_MAX_BUFFERS = 4 };
 /* XREAL_ZEROCOPY=1 (live only, experimental): the decoder's YUV420P buffer goes straight to
  * the VO layers by physical address, no CPU conversion or copy. */
 static int g_zerocopy;
+static int g_live;   /* tentative definition; set in main from XREAL_LIVE */
 /* Live stage timing (us totals since the last report), printed every 5 s. */
 static volatile int64_t g_st_compose, g_st_flush, g_st_show, g_st_shown, g_st_poses;
 

@@ -69,6 +69,10 @@ struct xreal_vdec {
     int skipped;   /* live: decoded pictures dropped because a newer one was already ready */
     int live_aud, live_idle;
     int64_t st_read_us, st_hw_us, st_copy_us;   /* live stats, taken by xreal_vdec_take_stats */
+    /* cached CPU mappings of the decoder's output buffers (its pool is small and fixed):
+     * mapping 3 MB per picture cost several ms */
+    struct { uint64_t pa; uint32_t size; void *virt; } maps[16];
+    int map_count;
     int st_n;   /* live tuning: append an access unit delimiter; polls before feeding */
     uint8_t *aud_buf;
     uint32_t aud_cap;
@@ -192,9 +196,15 @@ static void drain_ready(struct xreal_vdec *d) {
     }
 }
 
+static void drop_maps(struct xreal_vdec *d) {
+    for (int i = 0; i < d->map_count; i++) d->munmap_cache(d->maps[i].virt, d->maps[i].size);
+    d->map_count = 0;
+}
+
 void xreal_vdec_close(struct xreal_vdec *d) {
     if (!d) return;
     stop_worker(d);
+    if (d->munmap_cache) drop_maps(d);
     if (d->active) {
         drain_ready(d);
         /* Guard against firmware XrlinuxCodecStop blocking indefinitely on exit. */
@@ -481,6 +491,7 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
     const uint8_t *src2 = m->planes[2];
     uint8_t *cached = NULL;
     uint32_t cached_sz = 0;
+    int keep_map = 0;
     /* The firmware can report the full physical allocation but omit its virtual base.
      * In that layout the luma plane is the first byte of the allocation. */
     uintptr_t base = (uintptr_t)(hw.contiguous ? hw.contiguous : src0);
@@ -496,7 +507,25 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
         if (off0 <= hw.size - y_bytes && off1 <= hw.size - uv_bytes && off2 <= hw.size - uv_bytes &&
             (hw.contiguous || (off1 >= y_bytes && off2 >= off1 + uv_bytes))) {
             uint32_t sz = (uint32_t)hw.size;
-            void *v = d->mmap_cache(hw.physical_address, sz);
+            void *v = NULL;
+            int cached_map = 0;
+            for (int i = 0; i < d->map_count; i++) {
+                if (d->maps[i].pa == hw.physical_address && d->maps[i].size == sz) {
+                    v = d->maps[i].virt;
+                    cached_map = 1;
+                    break;
+                }
+            }
+            if (!v) {
+                v = d->mmap_cache(hw.physical_address, sz);
+                if (v && v != (void *)-1 && d->map_count < 16) {
+                    d->maps[d->map_count].pa = hw.physical_address;
+                    d->maps[d->map_count].size = sz;
+                    d->maps[d->map_count].virt = v;
+                    d->map_count++;
+                    cached_map = 1;
+                }
+            }
             if (v && v != (void *)-1) {
                 int irc = d->invalid_cache_pa(hw.physical_address, sz);
                 if (d->pts_logged == 0 && d->q_count == 0) {
@@ -506,10 +535,11 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
                 if (irc == 0) {
                     cached = (uint8_t *)v;
                     cached_sz = sz;
+                    keep_map = cached_map;
                     src0 = cached + off0;
                     src1 = cached + off1;
                     src2 = cached + off2;
-                } else {
+                } else if (!cached_map) {
                     d->munmap_cache(v, sz);
                 }
             }
@@ -525,7 +555,7 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
     s->pts = picture_timestamp(d, hw.pts);
     s->in_use = 1;
 
-    if (cached) d->munmap_cache(cached, cached_sz);
+    if (cached && !keep_map) d->munmap_cache(cached, cached_sz);
     d->release_frame(d->handle, &hw);
     d->queue[d->q_count++] = slot_idx;
     int64_t t_end = vdec_now_us();
@@ -734,6 +764,7 @@ void xreal_vdec_take_stats(struct xreal_vdec *d, double *read_ms, double *hw_ms,
 int xreal_vdec_reset(struct xreal_vdec *d) {
     stop_worker(d);
     drain_ready(d);
+    drop_maps(d);
     if (d->stop(d->handle) != 0) return -1;
     d->active = 0;
     av_bsf_flush(d->filter);

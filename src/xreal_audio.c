@@ -659,6 +659,12 @@ static int run_worker(int control, int urgent, const char *path, int track) {
                 int64_t position = audio_now_us() - command.clock_us;
                 if (!audio->seekable) {
                     audio->next_us = position > 0 ? position : 0;
+                    /* live network audio: hold a jitter buffer before it reaches the speaker,
+                     * or late packets leave gaps (heard as stutter) */
+                    if (audio->sink >= 0 && audio->streaming) {
+                        const char *j = getenv("XREAL_AUDIO_JITTER_MS");
+                        audio->next_us += (j && *j ? strtol(j, NULL, 10) : 200) * 1000LL;
+                    }
                     command.seek_us = -1;
                 } else if (command.seek_us < 0 && position > 1000000) {
                     command.seek_us = position;

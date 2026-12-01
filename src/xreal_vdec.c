@@ -47,8 +47,12 @@ enum { VDEC_TIMESTAMPS = VDEC_LOOKAHEAD + VDEC_MAX_PENDING + VDEC_SLOTS };
 
 struct vdec_slot {
     int64_t pts;
-    uint8_t *y, *u, *v;
+    uint8_t *y, *u, *v;      /* own copy buffers */
+    uint8_t *py, *pu, *pv;   /* planes to show: own buffers, or the decoder's (held) */
+    int sy, suv;             /* their strides */
     int in_use;
+    int held, release_req;   /* live zero-copy: decoder frame kept until the picture is shown */
+    struct decoder_frame hw;
 };
 
 struct xreal_vdec {
@@ -67,7 +71,7 @@ struct xreal_vdec {
     int q_count, reorder_depth, ready_head, ready_tail, ready_count, current_slot;
     int active, fps, width, height, bitrate, pending, max_pending, eof, pts_logged, live, level;
     int skipped;   /* live: decoded pictures dropped because a newer one was already ready */
-    int live_aud, live_idle;
+    int live_aud, live_idle, live_zero;
     int64_t st_read_us, st_hw_us, st_copy_us;   /* live stats, taken by xreal_vdec_take_stats */
     /* cached CPU mappings of the decoder's output buffers (its pool is small and fixed):
      * mapping 3 MB per picture cost several ms */
@@ -151,9 +155,26 @@ static int start_decoder(struct xreal_vdec *d) {
     return 0;
 }
 
+/* A held decoder frame goes back to the decoder from the worker thread (all decoder calls
+ * stay on one thread); the slot stays busy until then. */
+static void free_slot(struct xreal_vdec *d, int idx) {
+    if (d->slots[idx].held) d->slots[idx].release_req = 1;
+    else d->slots[idx].in_use = 0;
+}
+
+/* worker thread (or with the worker stopped): return the frames the player is done with */
+static void release_requested(struct xreal_vdec *d) {
+    for (int i = 0; i < VDEC_SLOTS; i++) {
+        struct vdec_slot *s = &d->slots[i];
+        if (!s->release_req) continue;
+        d->release_frame(d->handle, &s->hw);
+        s->held = s->release_req = s->in_use = 0;
+    }
+}
+
 static void release_current_slot(struct xreal_vdec *d) {
     if (d->current_slot >= 0) {
-        d->slots[d->current_slot].in_use = 0;
+        free_slot(d, d->current_slot);
         d->current_slot = -1;
     }
 }
@@ -185,7 +206,8 @@ void xreal_vdec_prepare_seek(struct xreal_vdec *d) {
 
 static void drain_ready(struct xreal_vdec *d) {
     release_current_slot(d);
-    for (int i = 0; i < VDEC_SLOTS; i++) d->slots[i].in_use = 0;
+    for (int i = 0; i < VDEC_SLOTS; i++) free_slot(d, i);
+    release_requested(d);   /* the worker is stopped here */
     d->q_count = 0;
     d->ready_head = d->ready_tail = d->ready_count = 0;
     for (int i = 0; i < 16 && d->pending > 0; i++) {
@@ -244,6 +266,7 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
     d->live = env_int("XREAL_LIVE", 0);
     d->live_aud = env_int("XREAL_LIVE_AUD", 0);
     d->live_idle = env_int("XREAL_LIVE_IDLE", 20);
+    d->live_zero = d->live && env_int("XREAL_LIVE_ZERO", 1);
     if (d->live_idle < 1) d->live_idle = 1;
     d->ahead_limit = d->live ? 1 : params->video_delay > 0 ? VDEC_LOOKAHEAD : 4;
     for (int i = 0; i < d->ahead_limit; i++) {
@@ -549,14 +572,32 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
     struct vdec_slot *s = &d->slots[slot_idx];
     int uv_w = (d->width + 1) / 2;
     int uv_h = (d->height + 1) / 2;
-    copy_plane(s->y, src0, d->width, (int)m->stride_y, d->height);
-    copy_plane(s->u, src1, uv_w, (int)m->stride_uv, uv_h);
-    copy_plane(s->v, src2, uv_w, (int)m->stride_uv, uv_h);
     s->pts = picture_timestamp(d, hw.pts);
     s->in_use = 1;
-
-    if (cached && !keep_map) d->munmap_cache(cached, cached_sz);
-    d->release_frame(d->handle, &hw);
+    if (d->live_zero && cached && keep_map) {
+        /* Live: show straight from the decoder's buffer (cache already invalidated); the
+         * 3 MB copy was ~7 ms of the ~18 ms per picture. Released once shown. */
+        s->py = (uint8_t *)src0;
+        s->pu = (uint8_t *)src1;
+        s->pv = (uint8_t *)src2;
+        s->sy = (int)m->stride_y;
+        s->suv = (int)m->stride_uv;
+        s->hw = hw;
+        s->held = 1;
+        s->release_req = 0;
+    } else {
+        copy_plane(s->y, src0, d->width, (int)m->stride_y, d->height);
+        copy_plane(s->u, src1, uv_w, (int)m->stride_uv, uv_h);
+        copy_plane(s->v, src2, uv_w, (int)m->stride_uv, uv_h);
+        s->py = s->y;
+        s->pu = s->u;
+        s->pv = s->v;
+        s->sy = d->width;
+        s->suv = uv_w;
+        s->held = 0;
+        if (cached && !keep_map) d->munmap_cache(cached, cached_sz);
+        d->release_frame(d->handle, &hw);
+    }
     d->queue[d->q_count++] = slot_idx;
     int64_t t_end = vdec_now_us();
     d->st_read_us += t_read;
@@ -569,8 +610,13 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
 static void *vdec_worker(void *opaque) {
     struct xreal_vdec *d = (struct xreal_vdec *)opaque;
     for (;;) {
+        /* Live zero-copy holds decoder frames: keep at most one picture waiting (plus the
+         * one on screen), the decoder has only a few output buffers. */
+        int cap = d->live_zero ? 1 : VDEC_READY_CAP;
         pthread_mutex_lock(&d->lock);
-        while (!d->stop_thread && d->ready_count >= VDEC_READY_CAP) {
+        for (;;) {
+            release_requested(d);
+            if (d->stop_thread || d->ready_count < cap) break;
             pthread_cond_wait(&d->cond, &d->lock);
         }
         int stopping = d->stop_thread;
@@ -715,7 +761,7 @@ int xreal_vdec_next(struct xreal_vdec *d, AVFormatContext *format, AVFrame *fram
     /* Live: when pictures arrived in a burst (network jitter), show the newest and drop the
      * late ones instead of converting each (~10 ms apiece) and falling further behind. */
     while (d->live && d->ready_count > 1) {
-        d->slots[d->ready_q[d->ready_head]].in_use = 0;
+        free_slot(d, d->ready_q[d->ready_head]);
         d->ready_head = (d->ready_head + 1) % VDEC_READY_CAP;
         d->ready_count--;
         d->skipped++;
@@ -741,11 +787,11 @@ int xreal_vdec_next(struct xreal_vdec *d, AVFormatContext *format, AVFrame *fram
     frame->colorspace = d->stream->codecpar->color_space;
     frame->color_range = d->stream->codecpar->color_range;
     frame->best_effort_timestamp = s->pts;
-    frame->data[0] = s->y;
-    frame->data[1] = s->u;
-    frame->data[2] = s->v;
-    frame->linesize[0] = d->width;
-    frame->linesize[1] = frame->linesize[2] = (d->width + 1) / 2;
+    frame->data[0] = s->py;
+    frame->data[1] = s->pu;
+    frame->data[2] = s->pv;
+    frame->linesize[0] = s->sy;
+    frame->linesize[1] = frame->linesize[2] = s->suv;
     return 1;
 }
 

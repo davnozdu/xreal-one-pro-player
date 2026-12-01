@@ -930,6 +930,7 @@ struct btn_state {
     int alt_taps;
     int64_t alt_tap_deadline;
     int menu_open;
+    int64_t menu_activity_us;   /* last key press while the menu was open */
     int menu_cursor;
     int menu_edit_vol;
     int vol_changed;
@@ -1046,8 +1047,11 @@ static void toggle_pause(struct btn_state *b) {
     fflush(stdout);
 }
 
+#define MENU_IDLE_US 5000000LL
+
 static void toggle_menu(struct btn_state *b, const char *button) {
     b->menu_open = !b->menu_open;
+    b->menu_activity_us = now_us();
     b->menu_edit_vol = 0;
     b->ui_dirty = 1;
     printf("[menu] %s (%s)\n", b->menu_open ? "OPEN" : "CLOSE", button);
@@ -1097,12 +1101,22 @@ static void poll_buttons(struct btn_state *b) {
         case STREAM_STOP: g_quit = 1; break;
         }
     }
+    /* The menu closes itself after 5 s without a key press (an edited value is kept). */
+    if (b->menu_open && b->menu_activity_us && now_us() - b->menu_activity_us > MENU_IDLE_US) {
+        if (b->menu_edit_vol) save_config();
+        b->menu_open = 0;
+        b->menu_edit_vol = 0;
+        b->ui_dirty = 1;
+        puts("[menu] CLOSE (idle 5 s)");
+        fflush(stdout);
+    }
     if (b->fd < 0) return;
     int64_t now = now_us();
     struct input_event_64 ev;
     while (read(b->fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
         if (ev.type != EV_KEY) continue;
         now = now_us();
+        if (b->menu_open) b->menu_activity_us = now;
         if (ev.code == KEY_MODE_CODE) {
             if (ev.value == 1) {
                 b->mode_down_us = now;

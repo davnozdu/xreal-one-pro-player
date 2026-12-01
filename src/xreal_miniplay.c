@@ -727,7 +727,10 @@ static void *input_sender(void *unused) {
         pthread_mutex_unlock(&g_input_lock);
 
         if (udp >= 0) {
-            (void)send(udp, what, strlen(what), 0);
+            /* "<stream path> <command>": the path carries the server password, if any */
+            char datagram[256];
+            int n = snprintf(datagram, sizeof(datagram), "%s %s", g_input_path, what);
+            if (n > 0 && n < (int)sizeof(datagram)) (void)send(udp, datagram, (size_t)n, 0);
             continue;
         }
         int fd = socket(AF_INET, SOCK_STREAM, 0);

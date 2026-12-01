@@ -348,9 +348,12 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
          * of latency); feed another packet only if the decoder really needs one. */
         /* A still screen sends no packets for a long time: waiting on the network is fine.
          * Only a full queue with no picture for 5 s is a real decoder failure. */
-        int idle = 0, stuck = 0;
-        while (d->live && (rc != 0 || !hw.metadata) && !d->eof && !d->stop_thread) {
-            if (d->pending < 8 && ++idle >= 20) {
+        int idle = 0, stuck = 0, waited = 0;
+        /* Files too: the first picture can take a few ms after its packets were sent, and a
+         * single non-blocking poll declared the decoder broken (Baseline 768x576 phone video
+         * fell back to software). Give it up to 1.5 s, feeding more packets if it wants. */
+        while ((d->live || waited++ < 1500) && (rc != 0 || !hw.metadata) && !d->eof && !d->stop_thread) {
+            if (d->pending < (d->live ? 8 : 16) && ++idle >= 20) {
                 idle = 0;
                 if (send_packet(d, format) < 0) {
                     puts("[vdec] live: input ended");
@@ -359,7 +362,7 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
                 }
             } else {
                 usleep(1000);
-                if (d->pending >= 8 && ++stuck > 5000) {
+                if (d->live && d->pending >= 8 && ++stuck > 5000) {
                     printf("[vdec] live: no picture for 5 s with %d packets queued (rc=%d)\n", d->pending, rc);
                     fflush(stdout);
                     break;

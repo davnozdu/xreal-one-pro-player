@@ -58,11 +58,17 @@ static inline int xreal_open_media(AVFormatContext **format, const char *path, i
         av_dict_set(&options, "rw_timeout", "0", 0);
     }
     if (live && *live == '1' && audio) {
-        /* XREAL Cloud: Android's sound as AAC/ADTS. A short probe: the default one waited
-         * ~5 s of audio before playback could start. */
-        input = av_find_input_format("aac");
+        /* XREAL Cloud: Android's sound, raw PCM s16le 48 kHz stereo (".../audio") or AAC/ADTS
+         * (".../audio.aac"); no probing wait before playback starts. */
+        size_t n = strlen(path);
+        int adts = n > 4 && !strcmp(path + n - 4, ".aac");
+        input = av_find_input_format(adts ? "aac" : "s16le");
+        if (!adts) {
+            av_dict_set(&options, "sample_rate", "48000", 0);
+            av_dict_set(&options, "ch_layout", "stereo", 0);
+        }
         av_dict_set(&options, "probesize", "32768", 0);
-        av_dict_set(&options, "analyzeduration", "200000", 0);
+        av_dict_set(&options, "analyzeduration", "0", 0);
         av_dict_set(&options, "rw_timeout", "0", 0);
     }
     int result = avformat_open_input(format, path, input, &options);

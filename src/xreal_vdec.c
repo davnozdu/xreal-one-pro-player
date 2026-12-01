@@ -67,6 +67,9 @@ struct xreal_vdec {
     int q_count, reorder_depth, ready_head, ready_tail, ready_count, current_slot;
     int active, fps, width, height, bitrate, pending, max_pending, eof, pts_logged, live, level;
     int skipped;   /* live: decoded pictures dropped because a newer one was already ready */
+    int live_aud, live_idle;   /* live tuning: append an access unit delimiter; polls before feeding */
+    uint8_t *aud_buf;
+    uint32_t aud_cap;
     pthread_mutex_t lock;
     pthread_cond_t cond;
     pthread_t thread;
@@ -201,6 +204,7 @@ void xreal_vdec_close(struct xreal_vdec *d) {
         pthread_mutex_destroy(&d->lock);
     }
     for (int i = 0; i < VDEC_SLOTS; i++) free(d->slots[i].y);
+    free(d->aud_buf);
     for (int i = 0; i < d->ahead_limit; i++) av_packet_free(&d->ahead[i]);
     av_bsf_free(&d->filter);
     av_packet_free(&d->packet);
@@ -220,6 +224,9 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
     d->height = params->height;
     d->level = params->level;
     d->live = env_int("XREAL_LIVE", 0);
+    d->live_aud = env_int("XREAL_LIVE_AUD", 0);
+    d->live_idle = env_int("XREAL_LIVE_IDLE", 20);
+    if (d->live_idle < 1) d->live_idle = 1;
     d->ahead_limit = d->live ? 1 : params->video_delay > 0 ? VDEC_LOOKAHEAD : 4;
     for (int i = 0; i < d->ahead_limit; i++) {
         d->ahead[i] = av_packet_alloc();
@@ -317,8 +324,29 @@ static int send_packet(struct xreal_vdec *d, AVFormatContext *format) {
         return 0;
     }
     AVPacket *source = d->ahead[d->ahead_head];
+    const uint8_t *data = source->data;
+    uint32_t size = (uint32_t)source->size;
+    if (d->live && d->live_aud) {
+        /* An access unit delimiter after the picture tells a stream-mode decoder that the
+         * picture is complete, so it need not wait for the next frame's start code. */
+        static const uint8_t aud[] = {0, 0, 0, 1, 0x09, 0x10};
+        uint32_t need = size + (uint32_t)sizeof(aud);
+        if (need > d->aud_cap) {
+            uint8_t *grown = realloc(d->aud_buf, need);
+            if (grown) {
+                d->aud_buf = grown;
+                d->aud_cap = need;
+            }
+        }
+        if (need <= d->aud_cap) {
+            memcpy(d->aud_buf, data, size);
+            memcpy(d->aud_buf + size, aud, sizeof(aud));
+            data = d->aud_buf;
+            size = need;
+        }
+    }
     const struct decoder_packet packet = {
-        .pts = source->pts, .data = source->data, .size = (uint32_t)source->size,
+        .pts = source->pts, .data = data, .size = size,
     };
     int result = d->send(d->handle, &packet);
     if (vdbg_on()) {
@@ -373,7 +401,7 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
          * Only a full queue with no picture for 5 s is a real decoder failure. */
         int idle = 0, stuck = 0;
         while (d->live && (rc != 0 || !hw.metadata) && !d->eof && !d->stop_thread) {
-            if (d->pending < 8 && ++idle >= 20) {
+            if (d->pending < 8 && ++idle >= d->live_idle) {
                 idle = 0;
                 if (send_packet(d, format) < 0) {
                     puts("[vdec] live: input ended");

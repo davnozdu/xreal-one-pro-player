@@ -161,6 +161,9 @@ fail:
     return result;
 }
 
+static int write_all(int fd, const void *buffer, size_t size);
+static int refill_pcm(struct xreal_audio *a);
+
 /* ---- continuous output (xreal_audiod) ------------------------------------------------ */
 /* The glasses firmware plays WAV files only; xreal_audiod (with its audio_service shim)
  * turns one endless file into a stream. Writing PCM there removes the clip joints and makes

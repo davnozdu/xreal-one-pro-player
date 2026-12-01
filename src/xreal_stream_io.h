@@ -48,8 +48,10 @@ static inline int xreal_open_media(AVFormatContext **format, const char *path, i
         /* Raw Annex-B H.264 (scrcpy raw_stream) over tcp://: short probe. No 'nobuffer':
          * it drops the probed packets, and with them SPS/PPS and the first IDR. */
         input = av_find_input_format("h264");
-        av_dict_set(&options, "probesize", "262144", 0);
-        av_dict_set(&options, "analyzeduration", "300000", 0);
+        /* The stream starts with SPS/PPS + IDR; a still app screen sends little after that,
+         * so a big probe kept the first picture (and the sound) waiting for screen changes. */
+        av_dict_set(&options, "probesize", "32768", 0);
+        av_dict_set(&options, "analyzeduration", "100000", 0);
         av_dict_set(&options, "framerate", "60", 0);
         /* A still app screen sends no frames for minutes; the 12 s read timeout ended the
          * player. The phone closes the stream when the session ends. */

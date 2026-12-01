@@ -55,6 +55,14 @@ static inline int xreal_open_media(AVFormatContext **format, const char *path, i
          * player. The phone closes the stream when the session ends. */
         av_dict_set(&options, "rw_timeout", "0", 0);
     }
+    if (live && *live == '1' && audio) {
+        /* XREAL Cloud: Android's sound as AAC/ADTS. A short probe: the default one waited
+         * ~5 s of audio before playback could start. */
+        input = av_find_input_format("aac");
+        av_dict_set(&options, "probesize", "32768", 0);
+        av_dict_set(&options, "analyzeduration", "200000", 0);
+        av_dict_set(&options, "rw_timeout", "0", 0);
+    }
     int result = avformat_open_input(format, path, input, &options);
     av_dict_free(&options);
     return result;

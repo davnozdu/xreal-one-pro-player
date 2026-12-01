@@ -25,6 +25,8 @@ void xreal_vdec_prepare_seek(struct xreal_vdec *decoder);
 int xreal_vdec_reset(struct xreal_vdec *decoder);
 /* Live mode: pictures dropped so far because a newer one was ready (present-latest). */
 int xreal_vdec_skipped(const struct xreal_vdec *decoder);
+/* Live: per-picture averages since the last call (worker: network read, decoder, copy). */
+void xreal_vdec_take_stats(struct xreal_vdec *decoder, double *read_ms, double *hw_ms, double *copy_ms);
 void xreal_vdec_close(struct xreal_vdec *decoder);
 
 #endif

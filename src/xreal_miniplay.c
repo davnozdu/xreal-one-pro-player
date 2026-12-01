@@ -2241,6 +2241,9 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             else if (t >= report_at) {
                 double n = (double)(v->decoded - frames0), shown = (double)g_st_shown;
                 int skipped = xreal_vdec_skipped(v->hardware_decoder);
+                double w_read = 0, w_hw = 0, w_copy = 0;
+                if (v->hardware_decoder) xreal_vdec_take_stats(v->hardware_decoder, &w_read, &w_hw, &w_copy);
+                printf("[live] worker per picture: read %.1f, decoder %.1f, copy %.1f ms\n", w_read, w_hw, w_copy);
                 printf("[live] %.1f fps in (+%.1f late dropped), %.1f shown, %lld cursor redraws | per frame: decode wait %.1f, "
                        "prepare %.1f, compose %.1f, flush %.1f, show %.1f ms\n",
                        n / 5.0, (skipped - skipped0) / 5.0, shown / 5.0, (long long)g_st_poses,

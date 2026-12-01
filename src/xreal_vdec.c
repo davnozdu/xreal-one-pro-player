@@ -67,7 +67,9 @@ struct xreal_vdec {
     int q_count, reorder_depth, ready_head, ready_tail, ready_count, current_slot;
     int active, fps, width, height, bitrate, pending, max_pending, eof, pts_logged, live, level;
     int skipped;   /* live: decoded pictures dropped because a newer one was already ready */
-    int live_aud, live_idle;   /* live tuning: append an access unit delimiter; polls before feeding */
+    int live_aud, live_idle;
+    int64_t st_read_us, st_hw_us, st_copy_us;   /* live stats, taken by xreal_vdec_take_stats */
+    int st_n;   /* live tuning: append an access unit delimiter; polls before feeding */
     uint8_t *aud_buf;
     uint32_t aud_cap;
     pthread_mutex_t lock;
@@ -102,6 +104,12 @@ static int dpb_frames(int level, int width, int height) {
     for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++)
         if (table[i].level == level) return table[i].max_dpb_mbs / mbs > 16 ? 16 : table[i].max_dpb_mbs / mbs;
     return 0;
+}
+
+static int64_t vdec_now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
 }
 
 static int env_int(const char *name, int fallback) {
@@ -387,8 +395,11 @@ static void copy_plane(uint8_t *dst, const uint8_t *src, int dst_stride, int src
 }
 
 static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
+    int64_t t_start = vdec_now_us(), t_read = 0;
     while (!d->eof && d->pending < d->max_pending) {
+        int64_t t0 = vdec_now_us();
         if (send_packet(d, format) < 0) return -1;
+        t_read += vdec_now_us() - t0;
     }
     if (d->eof && d->pending <= 0) return 0;
     struct decoder_frame hw = {0};
@@ -403,7 +414,10 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
         while (d->live && (rc != 0 || !hw.metadata) && !d->eof && !d->stop_thread) {
             if (d->pending < 8 && ++idle >= d->live_idle) {
                 idle = 0;
-                if (send_packet(d, format) < 0) {
+                int64_t t0 = vdec_now_us();
+                int sent = send_packet(d, format);
+                t_read += vdec_now_us() - t0;
+                if (sent < 0) {
                     puts("[vdec] live: input ended");
                     fflush(stdout);
                     return -1;
@@ -429,6 +443,7 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
         if (rc != 0 || !hw.metadata) return d->eof ? 0 : -1;
     }
     d->pending--;
+    int64_t t_got = vdec_now_us();
 
     const struct frame_metadata *m = hw.metadata;
     if (m->width != (uint32_t)d->width || m->height != (uint32_t)d->height ||
@@ -513,6 +528,11 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
     if (cached) d->munmap_cache(cached, cached_sz);
     d->release_frame(d->handle, &hw);
     d->queue[d->q_count++] = slot_idx;
+    int64_t t_end = vdec_now_us();
+    d->st_read_us += t_read;
+    d->st_hw_us += (t_got - t_start) - t_read;
+    d->st_copy_us += t_end - t_got;
+    d->st_n++;
     return 1;
 }
 
@@ -701,6 +721,14 @@ int xreal_vdec_next(struct xreal_vdec *d, AVFormatContext *format, AVFrame *fram
 
 int xreal_vdec_skipped(const struct xreal_vdec *d) {
     return d ? d->skipped : 0;
+}
+
+void xreal_vdec_take_stats(struct xreal_vdec *d, double *read_ms, double *hw_ms, double *copy_ms) {
+    int n = d && d->st_n ? d->st_n : 0;
+    *read_ms = n ? d->st_read_us / 1000.0 / n : 0;
+    *hw_ms = n ? d->st_hw_us / 1000.0 / n : 0;
+    *copy_ms = n ? d->st_copy_us / 1000.0 / n : 0;
+    if (d) d->st_read_us = d->st_hw_us = d->st_copy_us = d->st_n = 0;
 }
 
 int xreal_vdec_reset(struct xreal_vdec *d) {

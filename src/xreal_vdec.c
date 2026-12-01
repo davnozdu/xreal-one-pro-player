@@ -66,6 +66,7 @@ struct xreal_vdec {
     int ready_q[VDEC_READY_CAP];
     int q_count, reorder_depth, ready_head, ready_tail, ready_count, current_slot;
     int active, fps, width, height, bitrate, pending, max_pending, eof, pts_logged, live, level;
+    int skipped;   /* live: decoded pictures dropped because a newer one was already ready */
     pthread_mutex_t lock;
     pthread_cond_t cond;
     pthread_t thread;
@@ -633,6 +634,14 @@ int xreal_vdec_next(struct xreal_vdec *d, AVFormatContext *format, AVFrame *fram
         pthread_mutex_unlock(&d->lock);
         return err ? -1 : 0;
     }
+    /* Live: when pictures arrived in a burst (network jitter), show the newest and drop the
+     * late ones instead of converting each (~10 ms apiece) and falling further behind. */
+    while (d->live && d->ready_count > 1) {
+        d->slots[d->ready_q[d->ready_head]].in_use = 0;
+        d->ready_head = (d->ready_head + 1) % VDEC_READY_CAP;
+        d->ready_count--;
+        d->skipped++;
+    }
     int slot_idx = d->ready_q[d->ready_head];
     d->ready_head = (d->ready_head + 1) % VDEC_READY_CAP;
     d->ready_count--;
@@ -660,6 +669,10 @@ int xreal_vdec_next(struct xreal_vdec *d, AVFormatContext *format, AVFrame *fram
     frame->linesize[0] = d->width;
     frame->linesize[1] = frame->linesize[2] = (d->width + 1) / 2;
     return 1;
+}
+
+int xreal_vdec_skipped(const struct xreal_vdec *d) {
+    return d ? d->skipped : 0;
 }
 
 int xreal_vdec_reset(struct xreal_vdec *d) {

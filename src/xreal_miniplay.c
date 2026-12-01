@@ -658,6 +658,8 @@ static void draw_text(struct display *d, int x, int y, const char *text, int max
 
 /* ---- AirMouse ---------------------------------------------------------------------- */
 
+static void input_start(void);
+
 static void airmouse_setup(const char *url) {
     /* http://A.B.C.D:PORT/path - the launcher always hands the player the phone's address */
     unsigned octets[4], port = 80;
@@ -679,6 +681,7 @@ static void airmouse_setup(const char *url) {
     snprintf(g_input_path, sizeof(g_input_path), "%s", rest);
     g_input_addr = htonl((a << 24) | (b << 16) | (c << 8) | e);
     g_input_port = htons((uint16_t)port);
+    input_start();   /* probe UDP now, so the first click is not delayed */
 }
 
 static pthread_mutex_t g_input_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -686,8 +689,34 @@ static pthread_cond_t g_input_wake = PTHREAD_COND_INITIALIZER;
 static char g_input_queue[8][48];
 static int g_input_head, g_input_count, g_input_started;
 
+/* XREAL Cloud (and any server answering "ping" with "pong" on UDP at the video port) takes
+ * input as datagrams: no connection per event and no waiting for a reply, so a burst of
+ * scrolls is not queued behind round trips. The phone app has no UDP listener -> HTTP. */
+static int input_udp_open(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in peer = {.sin_family = AF_INET, .sin_port = g_input_port};
+    peer.sin_addr.s_addr = g_input_addr;
+    if (connect(fd, (struct sockaddr *)&peer, sizeof(peer)) == 0) {
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if (send(fd, "ping", 4, 0) != 4) break;
+            struct pollfd wait = {.fd = fd, .events = POLLIN};
+            if (poll(&wait, 1, 300) <= 0) continue;
+            char reply[16];
+            ssize_t n = recv(fd, reply, sizeof(reply), 0);
+            if (n >= 4 && memcmp(reply, "pong", 4) == 0) return fd;
+            if (n < 0) break;   /* ICMP port unreachable: nobody listens on UDP */
+        }
+    }
+    close(fd);
+    return -1;
+}
+
 static void *input_sender(void *unused) {
     (void)unused;
+    int udp = input_udp_open();
+    printf("[airmouse] input over %s\n", udp >= 0 ? "UDP" : "HTTP");
+    fflush(stdout);
     for (;;) {
         char what[48];
         pthread_mutex_lock(&g_input_lock);
@@ -697,6 +726,10 @@ static void *input_sender(void *unused) {
         g_input_count--;
         pthread_mutex_unlock(&g_input_lock);
 
+        if (udp >= 0) {
+            (void)send(udp, what, strlen(what), 0);
+            continue;
+        }
         int fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0) continue;
         int one = 1;
@@ -715,6 +748,15 @@ static void *input_sender(void *unused) {
         close(fd);
     }
     return NULL;
+}
+
+static void input_start(void) {
+    pthread_mutex_lock(&g_input_lock);
+    if (!g_input_started) {
+        pthread_t thread;
+        g_input_started = pthread_create(&thread, NULL, input_sender, NULL) == 0;
+    }
+    pthread_mutex_unlock(&g_input_lock);
 }
 
 /* Queue one input event for the phone ("tap/X/Y", "back", "scroll/X/Y/D"); never blocks. */
@@ -2178,13 +2220,16 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         v->prepare_us += now_us() - prepare_start;
         if (g_live) {
             static int64_t report_at, prep0, dec0, frames0;
+            static int skipped0;
             int64_t t = now_us();
-            if (!report_at) { report_at = t + 5000000; prep0 = v->prepare_us; dec0 = v->decode_us; frames0 = v->decoded; }
+            if (!report_at) { report_at = t + 5000000; prep0 = v->prepare_us; dec0 = v->decode_us; frames0 = v->decoded;
+                              skipped0 = xreal_vdec_skipped(v->hardware_decoder); }
             else if (t >= report_at) {
                 double n = (double)(v->decoded - frames0), shown = (double)g_st_shown;
-                printf("[live] %.1f fps in, %.1f shown, %lld cursor redraws | per frame: decode wait %.1f, "
+                int skipped = xreal_vdec_skipped(v->hardware_decoder);
+                printf("[live] %.1f fps in (+%.1f late dropped), %.1f shown, %lld cursor redraws | per frame: decode wait %.1f, "
                        "prepare %.1f, compose %.1f, flush %.1f, show %.1f ms\n",
-                       n / 5.0, shown / 5.0, (long long)g_st_poses,
+                       n / 5.0, (skipped - skipped0) / 5.0, shown / 5.0, (long long)g_st_poses,
                        n ? (v->decode_us - dec0) / 1000.0 / n : 0, n ? (v->prepare_us - prep0) / 1000.0 / n : 0,
                        (shown + g_st_poses) ? g_st_compose / 1000.0 / (shown + g_st_poses) : 0,
                        (shown + g_st_poses) ? g_st_flush / 1000.0 / (shown + g_st_poses) : 0,
@@ -2192,6 +2237,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
                 fflush(stdout);
                 g_st_compose = g_st_flush = g_st_show = g_st_shown = g_st_poses = 0;
                 report_at = t + 5000000; prep0 = v->prepare_us; dec0 = v->decode_us; frames0 = v->decoded;
+                skipped0 = skipped;
             }
         }
         if (p->have_frame && !paused_seek) {

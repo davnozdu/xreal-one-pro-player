@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -32,6 +34,8 @@ enum {
     CLIP_SLOTS = 2, AUDIO_LEAD_US = 25000, FADE_SAMPLES = RATE * 5 / 1000,
 };
 
+static const int g_gain_milli[] = {1000, 1413, 1995, 2818, 3981};   /* +0..+12 dB */
+
 struct xreal_audio {
     AVFormatContext *format;
     AVCodecContext *codec;
@@ -51,6 +55,8 @@ struct xreal_audio {
     pthread_mutex_t output_lock;
     uint64_t blocked_generation, output_generation;
     int audible, volume, muted, gain;
+    /* continuous output through xreal_audiod (/tmp/xreal-audiod.sock), when it runs */
+    int sink, sink_flush;
     char directory[sizeof("/tmp/xreal-audio-XXXXXX")];
     char paths[CLIP_SLOTS][sizeof("/tmp/xreal-audio-XXXXXX/0.wav")];
     char silence[sizeof("/tmp/xreal-audio-XXXXXX/s.wav")];
@@ -69,6 +75,8 @@ static void close_source(struct xreal_audio *a) {
 }
 
 static void close_audio(struct xreal_audio *a) {
+    if (a->sink >= 0) close(a->sink);
+    a->sink = -1;
     if (a->directory[0]) {
         for (int i = 0; i < CLIP_SLOTS; i++) unlink(a->paths[i]);
         unlink(a->silence);
@@ -153,6 +161,120 @@ fail:
     return result;
 }
 
+/* ---- continuous output (xreal_audiod) ------------------------------------------------ */
+/* The glasses firmware plays WAV files only; xreal_audiod (with its audio_service shim)
+ * turns one endless file into a stream. Writing PCM there removes the clip joints and makes
+ * seeking clean. Without the daemon the player keeps using clips as before. */
+#define SINK_PATH "/tmp/xreal-audiod.sock"
+
+static int sink_connect(void) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", SINK_PATH);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* drop what xreal_audiod still holds (seek, pause): it starts fresh on a new connection */
+static void sink_reset(struct xreal_audio *a) {
+    if (a->sink < 0) return;
+    close(a->sink);
+    a->sink = sink_connect();
+    if (a->sink < 0) {
+        puts("Audio: xreal_audiod went away, back to clips");
+        fflush(stdout);
+    }
+}
+
+static int64_t sink_latency_us(void) {
+    static int64_t latency = -1;
+    if (latency < 0) {
+        const char *env = getenv("XREAL_AUDIO_LATENCY_MS");
+        latency = (env && *env ? strtol(env, NULL, 10) : 220) * 1000LL;
+    }
+    return latency;
+}
+
+static int sink_write(struct xreal_audio *a, const int32_t *pcm, int samples) {
+    int gain = __atomic_load_n(&a->gain, __ATOMIC_RELAXED);
+    if (gain < 0) gain = 0;
+    if (gain > 4) gain = 4;
+    if (!gain) return write_all(a->sink, pcm, (size_t)samples * CHANNELS * sizeof(int32_t));
+    int32_t out[1024];
+    int64_t m = g_gain_milli[gain];
+    const int64_t knee = 1610612736LL;            /* 0.75 full scale: soft limit above */
+    for (int offset = 0; offset < samples * CHANNELS;) {
+        int count = samples * CHANNELS - offset;
+        if (count > 1024) count = 1024;
+        for (int i = 0; i < count; i++) {
+            int64_t s = (int64_t)pcm[offset + i] * m / 1000;
+            int64_t mag = s < 0 ? -s : s;
+            if (mag > knee) {                    /* compress the top quarter smoothly */
+                int64_t over = mag - knee, room = 2147483647LL - knee;
+                mag = knee + over * room / (over + room);
+                s = s < 0 ? -mag : mag;
+            }
+            out[i] = (int32_t)s;
+        }
+        if (write_all(a->sink, out, (size_t)count * sizeof(int32_t)) != 0) return -1;
+        offset += count;
+    }
+    return 0;
+}
+
+static int64_t audio_now_us(void);
+
+/* Writes decoded PCM so that the sample for time T reaches the speaker at about T:
+ * it is sent when the video clock is at T - latency (xreal_audiod + audio_service). */
+static int tick_stream(struct xreal_audio *a, int64_t clock_us) {
+    if (__atomic_exchange_n(&a->sink_flush, 0, __ATOMIC_ACQ_REL)) sink_reset(a);
+    if (a->sink < 0) return 0;
+    int64_t position_us = audio_now_us() - clock_us;
+    int64_t horizon = position_us + sink_latency_us();
+    for (int rounds = 0; rounds < 64; rounds++) {
+        if (a->pcm_read == a->pcm_end) {
+            if (a->finished) return 0;
+            int result = refill_pcm(a);
+            if (result < 0) return -1;
+            if (result == 0) {
+                a->finished = 1;
+                return 0;
+            }
+            continue;
+        }
+        if (a->next_us >= horizon) return 0;
+        int available = a->pcm_end - a->pcm_read;
+        int64_t late_us = horizon - 150000 - a->next_us;   /* far behind: drop, stay in sync */
+        if (late_us > 0) {
+            int drop = (int)(late_us * RATE / AV_TIME_BASE);
+            if (drop > available) drop = available;
+            if (drop < 1) drop = 1;
+            a->pcm_read += drop;
+            a->next_us += (int64_t)drop * AV_TIME_BASE / RATE;
+            continue;
+        }
+        int want = (int)((horizon - a->next_us) * RATE / AV_TIME_BASE) + 1;
+        int count = available < want ? available : want;
+        if (count > RATE / 50) count = RATE / 50;          /* 20 ms per write */
+        if (sink_write(a, (const int32_t *)(a->pcm + (size_t)a->pcm_read * CHANNELS * sizeof(int32_t)), count) != 0) {
+            sink_reset(a);
+            return 0;
+        }
+        if (!a->audible) {
+            printf("Audio streaming to xreal_audiod (latency %lld ms)\n", (long long)(sink_latency_us() / 1000));
+            fflush(stdout);
+            a->audible = 1;
+        }
+        a->pcm_read += count;
+        a->next_us += (int64_t)count * AV_TIME_BASE / RATE;
+    }
+    return 0;
+}
+
 static int open_output(struct xreal_audio *a) {
     if (!dlopen("libstdc++.so.6", RTLD_NOW | RTLD_GLOBAL)) return -1;
     void *library = dlopen("/lib/libaudio.so", RTLD_NOW | RTLD_GLOBAL);
@@ -161,6 +283,9 @@ static int open_output(struct xreal_audio *a) {
     a->set_vol_pct = dlsym(library, "NRAudioSetVolumePercentage");
     a->set_wav_vol = dlsym(library, "NRAudioPlayWavFileVol");
     if (!a->play_wav) return -1;
+    a->sink = getenv("XREAL_AUDIO_CLIPS") ? -1 : sink_connect();
+    printf("Audio output: %s\n", a->sink >= 0 ? "continuous stream (xreal_audiod)" : "WAV clips");
+    fflush(stdout);
     memcpy(a->directory, "/tmp/xreal-audio-XXXXXX", sizeof(a->directory));
     if (!mkdtemp(a->directory)) {
         a->directory[0] = '\0';
@@ -279,7 +404,7 @@ static int prepare_next_clip(struct xreal_audio *a, int budget, int finish_parti
     if (!filled) return 0;
     if (a->first_clip && a->submitted > 0) fade_in(a->clip, filled);
     int slot = a->submitted % CLIP_SLOTS;
-    int gain = a->streaming ? __atomic_load_n(&a->gain, __ATOMIC_RELAXED) : 0;
+    int gain = __atomic_load_n(&a->gain, __ATOMIC_RELAXED);   /* boost: every source */
     if (write_clip(a->paths[slot], a->clip, filled, gain) != 0) return -1;
     a->prepared_samples = filled;
     a->prepared_slot = slot;
@@ -300,7 +425,7 @@ static int write_clip(const char *path, const int32_t *pcm, int samples, int gai
         result = write_all(fd, pcm, size);
     } else if (result == 0) {
         int32_t amplified[1024];
-        int multiplier = gain == 1 ? 1413 : 1995;
+        int multiplier = g_gain_milli[gain < 0 ? 0 : gain > 4 ? 4 : gain];
         for (int offset = 0; result == 0 && offset < samples * CHANNELS;) {
             int count = samples * CHANNELS - offset;
             if (count > 1024) count = 1024;
@@ -328,6 +453,10 @@ static void set_output_volume(struct xreal_audio *a, int volume) {
 static int64_t audio_now_us(void);
 
 static int tick_audio(struct xreal_audio *a, int64_t clock_us, uint64_t generation) {
+    if (a->sink >= 0) {
+        if (generation <= a->blocked_generation) return 0;   /* muted (pause/seek pending) */
+        return tick_stream(a, clock_us);
+    }
     int64_t position_us = audio_now_us() - clock_us;
     if (a->prepared_samples == 0 && !a->finished) {
         /* Avoid racing ahead of the video reader on the shared USB link. */
@@ -349,7 +478,7 @@ static int tick_audio(struct xreal_audio *a, int64_t clock_us, uint64_t generati
         a->first_clip = 0;
         return 0;
     }
-    int gain = a->streaming ? __atomic_load_n(&a->gain, __ATOMIC_RELAXED) : 0;
+    int gain = __atomic_load_n(&a->gain, __ATOMIC_RELAXED);   /* boost: every source */
     int32_t *pcm = a->clip + skip * CHANNELS;
     int samples = a->prepared_samples - skip;
     if (skip || gain != a->prepared_gain) {
@@ -400,6 +529,7 @@ static int seek_audio(struct xreal_audio *a, int64_t position_us) {
     a->filled_samples = 0;
     a->first_clip = 1;
     a->next_us = a->skip_until_us = position_us;
+    sink_reset(a);
     return 0;
 }
 
@@ -454,6 +584,13 @@ static void *interrupt_output(void *opaque) {
         }
         if (request.generation > audio->blocked_generation)
             audio->blocked_generation = request.generation;
+        if (audio->sink >= 0) {
+            /* stream: drop the buffered audio at once (the worker reconnects) */
+            __atomic_store_n(&audio->sink_flush, 1, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&audio->output_lock);
+            if (shutting_down) return NULL;
+            continue;
+        }
         if (audio->audible && audio->output_generation <= audio->blocked_generation) {
             set_output_volume(audio, 0);
             audio->muted = 1;
@@ -474,6 +611,7 @@ static int run_worker(int control, int urgent, const char *path, int track) {
     if (!audio) return 1;
     audio->streaming = !strncmp(path, "http://", 7) || !strncmp(path, "https://", 8);
     audio->volume = 80;
+    audio->sink = -1;
 
     int shutdown[2] = {-1, -1};
     pthread_t output_thread;
@@ -528,6 +666,7 @@ static int run_worker(int control, int urgent, const char *path, int track) {
         }
         if (command.prepare) {
             command.prepare = 0;
+            if (audio->sink >= 0) continue;          /* streaming needs no first clip */
             if (prepare_next_clip(audio, FIRST_CLIP_SAMPLES, 0) == 0) continue;
             close_source(audio);
             opened = 0;
@@ -540,7 +679,7 @@ static int run_worker(int control, int urgent, const char *path, int track) {
         }
         if (!failed) {
             int result = command.playing ? tick_audio(audio, command.clock_us, command.generation) :
-                                          prepare_next_clip(audio, FIRST_CLIP_SAMPLES, 0);
+                         audio->sink >= 0 ? 0 : prepare_next_clip(audio, FIRST_CLIP_SAMPLES, 0);
             if (result == 0) continue;
         }
         puts("Audio interrupted; reopening source");

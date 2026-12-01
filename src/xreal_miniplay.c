@@ -152,6 +152,7 @@ static void close_display(struct display *d) {
 
 static int g_nocache = 0;
 static int g_no_audio = 0;
+static const char *g_audio_url;   /* --audio-url: separate audio stream (live) */
 
 /* Звук отдаёт телефон (в USB-гарнитуру очков); в очках аудио не трогаем. */
 static int audio_update(struct xreal_audio_worker *w, int64_t clock, int playing, int64_t seek) {
@@ -175,6 +176,7 @@ struct player_config {
     int distance_cm; /* virtual screen depth, 100-1000 cm (Pilot 1-10 m, default 4 m) */
     int screen_width_cm; /* physical width of the virtual screen */
     int hfov_deg;    /* horizontal field of view of the display, for projection */
+    int audio_boost; /* 0..4 = +0, +3, +6, +9, +12 dB (soft-limited) */
 };
 
 static struct player_config g_cfg = {
@@ -227,6 +229,9 @@ static void load_config(void) {
         if (starts_with(line, "volume=")) {
             int v = (int)strtol(line + 7, NULL, 10);
             if (v >= 0 && v <= 100) g_cfg.volume = v;
+        } else if (starts_with(line, "audio_boost=")) {
+            int v = (int)strtol(line + 12, NULL, 10);
+            if (v >= 0 && v <= 4) g_cfg.audio_boost = v;
         } else if (starts_with(line, "seek_step=")) {
             int s = (int)strtol(line + 10, NULL, 10);
             if (s >= 1 && s <= 300) g_cfg.seek_step = s;
@@ -273,14 +278,15 @@ static void save_config(void) {
                        "screen_pct=%d\n"
                        "distance=%d\n"
                        "screen_width=%d\n"
-                       "hfov=%d\n",
+                       "hfov=%d\n"
+                       "audio_boost=%d\n",
                        g_cfg.volume, g_cfg.seek_step,
                        g_cfg.updown_mode ? "volume" : "seek",
                        g_cfg.stretch, g_cfg.rgb565,
                        g_cfg.dof_mode == XREAL_DOF_ANCHOR ? "anchor" :
                        (g_cfg.dof_mode == XREAL_DOF_FOLLOW ? "follow" : "off"),
                        g_cfg.screen_pct, g_cfg.distance_cm,
-                       g_cfg.screen_width_cm, g_cfg.hfov_deg);
+                       g_cfg.screen_width_cm, g_cfg.hfov_deg, g_cfg.audio_boost);
     if (len <= 0) return;
     int fd = open(CONFIG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return;
@@ -918,7 +924,7 @@ static void render_argb_demo(uint32_t *px, int w, int stride_px, int h, int fram
     }
 }
 
-enum { MENU_ITEMS = 9 };
+enum { MENU_ITEMS = 10 };
 
 struct btn_state {
     int fd;
@@ -972,7 +978,7 @@ static void draw_hud(struct display *d, const struct btn_state *b, int volume) {
 }
 
 static void draw_menu(struct display *d, const struct btn_state *b, const struct player_config *cfg) {
-    int w = 860, h = 576;
+    int w = 860, h = 628;
     int x = (d->width - w) / 2, y = (d->height - h) / 2;
     fill_panel(d, x - 4, y - 4, w + 8, h + 8, 200);
     fill_panel(d, x, y, w, h, 22);
@@ -990,7 +996,8 @@ static void draw_menu(struct display *d, const struct btn_state *b, const struct
                          g_airmouse == 2 ? "AUTO-HIDE" : g_airmouse ? "ON" : "OFF");
     else snprintf(lines[6], sizeof(lines[6]), "SEEK STEP: %ds", cfg->seek_step);
     snprintf(lines[7], sizeof(lines[7]), "ASPECT: %s", cfg->stretch ? "STRETCH" : "FIT");
-    snprintf(lines[8], sizeof(lines[8]), "EXIT PLAYER");
+    snprintf(lines[8], sizeof(lines[8]), "AUDIO BOOST: +%d dB", cfg->audio_boost * 3);
+    snprintf(lines[9], sizeof(lines[9]), "EXIT PLAYER");
 
     int row_y = y + 76;
     for (int i = 0; i < MENU_ITEMS; i++) {
@@ -1069,7 +1076,7 @@ static void handle_single_mode_tap(struct btn_state *b) {
         snprintf(b->hud_text, sizeof(b->hud_text), "RECENTERED");
         b->hud_until = now_us() + 1200000LL;
         puts("[menu] RECENTERED");
-    } else if (b->menu_cursor == 8) {
+    } else if (b->menu_cursor == 9) {
         b->menu_open = 0;
         b->menu_edit_vol = 0;
         g_quit = 1;
@@ -1196,6 +1203,9 @@ static void poll_buttons(struct btn_state *b) {
                     } else if (b->menu_cursor == 7) {
                         g_stretch = !g_stretch;
                         g_cfg.stretch = g_stretch;
+                    } else if (b->menu_cursor == 8) {
+                        g_cfg.audio_boost = (g_cfg.audio_boost + (up ? 1 : 4)) % 5;
+                        b->vol_changed = 1;
                     }
                     save_config();
                     b->ui_dirty = 1;
@@ -1949,6 +1959,7 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
         if (p->buttons->vol_changed) {
             p->buttons->vol_changed = 0;
             (void)audio_volume(&p->audio, g_cfg.volume);
+            if (!g_no_audio) xreal_audio_set_gain(&p->audio, g_cfg.audio_boost);
         }
         if (p->buttons->paused) {
             if (!p->paused_at_us) {
@@ -2375,6 +2386,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[1], "--start-paused") == 0) start_paused = 1;
         else if (strcmp(argv[1], "--report-audio") == 0) report_tracks = 1;
         else if (strcmp(argv[1], "--no-audio") == 0) g_no_audio = 1;
+        else if (strcmp(argv[1], "--audio-url") == 0 && argc > 2) { g_audio_url = argv[2]; argv++; argc--; }
         else if (argc > 2 && (!strcmp(argv[1], "--control-fd") ||
                  !strcmp(argv[1], "--status-fd") || !strcmp(argv[1], "--start-ms") ||
                  !strcmp(argv[1], "--audio-track"))) {
@@ -2455,10 +2467,14 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!demo && !g_no_audio && xreal_audio_start(&playback.audio, argv[1], audio_track) < 0) {
+    /* --audio-url: audio from its own stream (XREAL Cloud: the video is raw H.264) */
+    if (g_audio_url) g_no_audio = 0;
+    if (!demo && !g_no_audio && xreal_audio_start(&playback.audio, g_audio_url ? g_audio_url : argv[1],
+                                                   g_audio_url ? -1 : audio_track) < 0) {
         puts("Cannot initialize the XREAL audio stream");
         goto cleanup;
     }
+    if (!demo && !g_no_audio) xreal_audio_set_gain(&playback.audio, g_cfg.audio_boost);
     /* Fork IMU helper BEFORE open_display() so it never inherits displayservice's
      * /dev/binder mapping, while keeping SIGALRM isolated from the main player. */
     if (!pause_pilot) {

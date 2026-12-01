@@ -342,7 +342,9 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
 
     /* Keep MMZ available for the reference frames of streamed H.264 profiles. */
     int reserve_decoder_memory = phone_stream || (int64_t)req_w * req_h > 1280 * 720;
-    d->num_buffers = g_zerocopy ? 1 : d->rgb565 && !reserve_decoder_memory ? OSD_MAX_BUFFERS : 2;
+    /* Live: the picture is converted straight into a display buffer, and the VO keeps two
+     * queued; with two buffers the one being written was still on screen (torn picture). */
+    d->num_buffers = g_zerocopy ? 1 : (d->rgb565 && (!reserve_decoder_memory || g_live)) ? OSD_MAX_BUFFERS : 2;
     struct display_pool_config config = {.block_size = d->frame_bytes, .block_count = (uint32_t)d->num_buffers};
     /* XREAL_DISPLAY_POOL borrows blocks from an existing firmware VB pool (e.g. the idle
      * DP-input pool 4, 6.6 MB blocks) instead of creating our own 8 MB pool. */
@@ -354,6 +356,11 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
     } else {
         d->pool = create_pool(&config);
         d->pool_owned = 1;
+    }
+    if (d->pool < 0 && d->num_buffers > 3) {
+        d->num_buffers = 3;
+        config.block_count = 3;
+        d->pool = create_pool(&config);
     }
     if (d->pool < 0 && d->num_buffers > 2) {
         d->num_buffers = 2;
@@ -2042,10 +2049,11 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     p->cpu_floor = v->stream->codecpar->width <= 1280 && v->stream->codecpar->height <= 720 ? 0 : 1;
     if (p->adaptive_cpu && p->paused_at_us && g_cfg.dof_mode == XREAL_DOF_OFF)
         playback_cpu_step(p, CPU_IDLE);
-    g_direct = g_live && d->rgb565 && d->num_buffers >= 2 && d->cached_pixels[0] && d->cached_pixels[1] &&
-               access("/usrdata/opt/var/nodirect", F_OK) != 0;
+    g_direct = g_live && d->rgb565 && d->num_buffers >= 3 && access("/usrdata/opt/var/nodirect", F_OK) != 0;
+    for (int i = 0; i < d->num_buffers; i++) if (!d->cached_pixels[i]) g_direct = 0;
     if (g_live) {
-        printf("[live] %s\n", g_direct ? "direct conversion into the display buffers" : "copy path");
+        printf("[live] %s (%d display buffers)\n", g_direct ? "direct conversion into the display buffers" : "copy path",
+               d->num_buffers);
         fflush(stdout);
     }
     int64_t last_pts = -interval;
@@ -2158,7 +2166,9 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         }
         /* Scale the next frame while the presenter keeps tracking on the current image. */
         struct video_image *image = &v->images[image_index];
-        image->buffer = g_direct ? image_index : -1;
+        static int direct_next;
+        if (g_direct) direct_next = (direct_next + 1) % d->num_buffers;   /* never the one on screen */
+        image->buffer = g_direct ? direct_next : -1;
         if (p->presenter.started && p->have_frame && !p->paused_at_us)
             __atomic_store_n(&p->presenter.next_video_us, p->clock_us + pts - g_lead_us,
                              __ATOMIC_RELAXED);

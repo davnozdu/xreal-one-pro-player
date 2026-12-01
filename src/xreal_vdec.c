@@ -42,7 +42,8 @@ _Static_assert(sizeof(struct decoder_packet) == 56, "decoder packet ABI");
 _Static_assert(sizeof(struct decoder_frame) == 56, "decoder frame ABI");
 _Static_assert(offsetof(struct frame_metadata, stride_y) == 0x70, "decoder metadata ABI");
 
-enum { VDEC_REORDER_DEPTH = 4, VDEC_READY_CAP = 3, VDEC_SLOTS = 8, VDEC_LOOKAHEAD = 16 };
+enum { VDEC_REORDER_DEPTH = 4, VDEC_READY_CAP = 3, VDEC_SLOTS = 8, VDEC_LOOKAHEAD = 16, VDEC_MAX_PENDING = 16 };
+enum { VDEC_TIMESTAMPS = VDEC_LOOKAHEAD + VDEC_MAX_PENDING + VDEC_SLOTS };
 
 struct vdec_slot {
     int64_t pts;
@@ -58,13 +59,13 @@ struct xreal_vdec {
     AVPacket *packet;
     AVPacket *ahead[VDEC_LOOKAHEAD];
     int ahead_head, ahead_count, ahead_limit, input_eof;
-    int64_t timestamps[VDEC_LOOKAHEAD + VDEC_SLOTS];
+    int64_t timestamps[VDEC_TIMESTAMPS];
     int timestamp_count;
     struct vdec_slot slots[VDEC_SLOTS];
     int queue[VDEC_SLOTS];
     int ready_q[VDEC_READY_CAP];
     int q_count, reorder_depth, ready_head, ready_tail, ready_count, current_slot;
-    int active, fps, width, height, bitrate, pending, max_pending, eof, pts_logged, live;
+    int active, fps, width, height, bitrate, pending, max_pending, eof, pts_logged, live, level;
     pthread_mutex_t lock;
     pthread_cond_t cond;
     pthread_t thread;
@@ -86,6 +87,19 @@ static int vdbg_on(void) {
     return v;
 }
 
+static int dpb_frames(int level, int width, int height) {
+    static const struct { int level, max_dpb_mbs; } table[] = {
+        {9, 396}, {10, 396}, {11, 900}, {12, 2376}, {13, 2376}, {20, 2376}, {21, 4752}, {22, 8100},
+        {30, 8100}, {31, 18000}, {32, 20480}, {40, 32768}, {41, 32768}, {42, 34816}, {50, 110400},
+        {51, 184320}, {52, 184320},
+    };
+    int mbs = ((width + 15) / 16) * ((height + 15) / 16);
+    if (mbs <= 0) return 0;
+    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++)
+        if (table[i].level == level) return table[i].max_dpb_mbs / mbs > 16 ? 16 : table[i].max_dpb_mbs / mbs;
+    return 0;
+}
+
 static int env_int(const char *name, int fallback) {
     const char *v = getenv(name);
     return v && *v ? (int)strtol(v, NULL, 10) : fallback;
@@ -101,9 +115,16 @@ static int start_decoder(struct xreal_vdec *d) {
      * needs several packets before the first picture leaves the decoder. With 3
      * in flight a 1080p start failed on the first poll; 8 starts and plays it
      * (compressed packets only - the frame pool size is fixed by the library). */
-    d->max_pending = env_int("XREAL_VDEC_PENDING", d->live ? 1 : 8);
-    printf("[vdec] start profile=%d queue=%d refs=%d %dx%d br=%d fps=%d\n",
-            profile, queued_frames, references, d->width, d->height, d->bitrate, d->fps);
+    /* A stream without VUI bitstream_restriction makes the decoder hold a full DPB before its
+     * first picture: MaxDpbFrames from the level and frame size (H.264 table A-1). A WhatsApp
+     * Baseline 768x576 L3.1 video needs 10 and never started with 8 packets in flight. */
+    int dpb = dpb_frames(d->level, d->width, d->height);
+    int pending = dpb + 2 > 8 ? dpb + 2 : 8;
+    if (pending > VDEC_MAX_PENDING) pending = VDEC_MAX_PENDING;
+    d->max_pending = env_int("XREAL_VDEC_PENDING", d->live ? 1 : pending);
+    if (d->max_pending > VDEC_MAX_PENDING) d->max_pending = VDEC_MAX_PENDING;
+    printf("[vdec] start profile=%d queue=%d refs=%d %dx%d br=%d fps=%d level=%d pending=%d\n",
+            profile, queued_frames, references, d->width, d->height, d->bitrate, d->fps, d->level, d->max_pending);
     {
         int rc = d->start(d->handle, h264, profile, d->width, d->height,
                           d->bitrate, d->fps, queued_frames, references);
@@ -196,6 +217,7 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
     d->stream = stream;
     d->width = params->width;
     d->height = params->height;
+    d->level = params->level;
     d->live = env_int("XREAL_LIVE", 0);
     d->ahead_limit = d->live ? 1 : params->video_delay > 0 ? VDEC_LOOKAHEAD : 4;
     for (int i = 0; i < d->ahead_limit; i++) {
@@ -283,7 +305,7 @@ static int send_packet(struct xreal_vdec *d, AVFormatContext *format) {
             d->input_eof = 1;
             break;
         }
-        if (result < 0 || d->timestamp_count >= VDEC_LOOKAHEAD + VDEC_SLOTS) return -1;
+        if (result < 0 || d->timestamp_count >= VDEC_TIMESTAMPS) return -1;
         d->timestamps[d->timestamp_count++] = d->ahead[tail]->pts;
         d->ahead_count++;
     }

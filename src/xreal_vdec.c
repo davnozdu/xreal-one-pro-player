@@ -353,7 +353,10 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
          * single non-blocking poll declared the decoder broken (Baseline 768x576 phone video
          * fell back to software). Give it up to 1.5 s, feeding more packets if it wants. */
         while ((d->live || waited++ < 1500) && (rc != 0 || !hw.metadata) && !d->eof && !d->stop_thread) {
-            if (d->pending < (d->live ? 8 : 16) && ++idle >= 20) {
+            /* timestamps[] holds the look-ahead plus the packets inside the decoder */
+            int cap = d->live ? 8 : VDEC_LOOKAHEAD + VDEC_SLOTS - d->ahead_limit;
+            if (cap > 16) cap = 16;
+            if (d->pending < cap && ++idle >= 20) {
                 idle = 0;
                 if (send_packet(d, format) < 0) {
                     puts("[vdec] live: input ended");

@@ -1,7 +1,11 @@
 #include "xreal_imu.h"
 
+#include <dirent.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -149,23 +153,8 @@ static void quat_from_gravity(const double *acc, double *q) {
     quat_normalize(q);
 }
 
-static void process_one_bsp(const uint8_t *p) {
-    if (p[0] != 2) return;
-
-    uint32_t flags = 0;
-    uint64_t ts_ns = 0;
-    int32_t raw_gx = 0, raw_gy = 0, raw_gz = 0;
-    int32_t raw_ax = 0, raw_ay = 0, raw_az = 0;
-    memcpy(&ts_ns,  p + 0x05, 8);
-    memcpy(&flags,  p + 0x15, 4);
-    memcpy(&raw_gx, p + 0x19, 4);
-    memcpy(&raw_gy, p + 0x1d, 4);
-    memcpy(&raw_gz, p + 0x21, 4);
-    memcpy(&raw_ax, p + 0x25, 4);
-    memcpy(&raw_ay, p + 0x29, 4);
-    memcpy(&raw_az, p + 0x2d, 4);
-
-    if ((flags & 0x0b) != 0x0b) return;
+static void process_imu_sample(uint64_t ts_ns, int32_t raw_gx, int32_t raw_gy, int32_t raw_gz,
+                               int32_t raw_ax, int32_t raw_ay, int32_t raw_az) {
     if (ts_ns == g_last_ts_ns) return;
 
     /* info_anglvel_matrix = [0,-1,0; 1,0,0; 0,0,1] -> FLU body (+X fwd, +Y left, +Z up). */
@@ -316,6 +305,220 @@ static void process_one_bsp(const uint8_t *p) {
     g_head_pitch = new_pitch;
 }
 
+static void process_one_bsp(const uint8_t *p) {
+    if (p[0] != 2) return;
+    uint32_t flags = 0;
+    uint64_t ts_ns = 0;
+    int32_t raw_gx = 0, raw_gy = 0, raw_gz = 0;
+    int32_t raw_ax = 0, raw_ay = 0, raw_az = 0;
+    memcpy(&ts_ns,  p + 0x05, 8);
+    memcpy(&flags,  p + 0x15, 4);
+    memcpy(&raw_gx, p + 0x19, 4);
+    memcpy(&raw_gy, p + 0x1d, 4);
+    memcpy(&raw_gz, p + 0x21, 4);
+    memcpy(&raw_ax, p + 0x25, 4);
+    memcpy(&raw_ay, p + 0x29, 4);
+    memcpy(&raw_az, p + 0x2d, 4);
+    if ((flags & 0x0b) != 0x0b) return;
+    process_imu_sample(ts_ns, raw_gx, raw_gy, raw_gz, raw_ax, raw_ay, raw_az);
+}
+
+static void publish_shm(struct imu_shm *shm) {
+    uint32_t s = __atomic_load_n(&shm->seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&shm->seq, s + 1, __ATOMIC_RELEASE);
+    shm->packets = g_packets;
+    shm->head_yaw = g_head_yaw;
+    shm->head_pitch = g_head_pitch;
+    shm->yaw_rate = g_yaw_rate;
+    shm->pitch_rate = g_pitch_rate;
+    shm->sample_us = imu_now_us();
+    __atomic_store_n(&shm->seq, s + 2, __ATOMIC_RELEASE);
+}
+
+/* Seed initial gyro bias from the glasses' online temperature calibration table
+ * (/usrdata/online_calibration/gyro_bias_drift_normal.json, rad/s in sensor frame). */
+static void load_online_gyro_bias(struct imu_shm *shm) {
+    FILE *f = fopen("/usrdata/online_calibration/gyro_bias_drift_normal.json", "r");
+    if (!f) return;
+    char *buf = malloc(65536);
+    if (!buf) { fclose(f); return; }
+    size_t n = 0;
+    while (n + 1 < 65536 && fgets(buf + n, (int)(65536 - n), f)) n += strlen(buf + n);
+    fclose(f);
+    buf[n] = '\0';
+
+    double best_diff = 1e9, best_b[3] = {0.0, 0.0, 0.0};
+    int found = 0;
+    const char *p = buf;
+    while ((p = strstr(p, "\"bias\":[")) != NULL) {
+        p += 8;
+        char *e1 = NULL, *e2 = NULL, *e3 = NULL;
+        double b0 = strtod(p, &e1);
+        if (!e1 || *e1 != ',') continue;
+        double b1 = strtod(e1 + 1, &e2);
+        if (!e2 || *e2 != ',') continue;
+        double b2 = strtod(e2 + 1, &e3);
+        const char *tp = strstr(e3 ? e3 : p, "\"temp\":");
+        if (!tp) break;
+        double temp = strtod(tp + 7, NULL);
+        double diff = dabs(temp - 32.0);
+        if (diff < best_diff) {
+            best_diff = diff;
+            best_b[0] = b0; best_b[1] = b1; best_b[2] = b2;
+            found = 1;
+        }
+        p = tp + 7;
+    }
+    free(buf);
+    if (found) {
+        const double deg = 180.0 / 3.14159265358979323846;
+        /* sensor -> FLU: (-by, bx, bz) */
+        g_bias[0] = dclamp(-best_b[1] * deg, -5.0, 5.0);
+        g_bias[1] = dclamp( best_b[0] * deg, -5.0, 5.0);
+        g_bias[2] = dclamp( best_b[2] * deg, -5.0, 5.0);
+        if (shm) {
+            for (int i = 0; i < 3; i++) shm->dbg_bias[i] = g_bias[i];
+        }
+    }
+}
+
+/* Returns 1 only if pilot is running and NOT stopped (SIGSTOP by xreal_plex puts it in 'T'). */
+static int pilot_is_active(void) {
+    DIR *d = opendir("/proc");
+    if (!d) return 0;
+    struct dirent *e;
+    int active = 0;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
+        char path[64], comm[32] = "";
+        snprintf(path, sizeof(path), "/proc/%.20s/comm", e->d_name);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        int match = fgets(comm, sizeof(comm), f) && strcmp(comm, "pilot\n") == 0;
+        fclose(f);
+        if (!match) continue;
+        snprintf(path, sizeof(path), "/proc/%.20s/stat", e->d_name);
+        f = fopen(path, "r");
+        if (f) {
+            char statline[256] = "";
+            if (fgets(statline, sizeof(statline), f)) {
+                char *rp = strrchr(statline, ')');
+                if (rp && rp[1] == ' ' && rp[2] != 'T' && rp[2] != 't' && rp[2] != 'Z')
+                    active = 1;
+            }
+            fclose(f);
+        }
+        break;
+    }
+    closedir(d);
+    return active;
+}
+
+static void write_sysfs(const char *dir, const char *rel, const char *val) {
+    char path[256];
+    snprintf(path, sizeof(path), "%s/%s", dir, rel);
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) return;
+    ssize_t wr = write(fd, val, strlen(val));
+    (void)wr;
+    close(fd);
+}
+
+/* Direct ICM-45686 Linux IIO High-Res FIFO reader (800 Hz, 32-byte packets).
+ * Used when pilot is stopped (SIGSTOP) or absent so 3DoF works without Binder. */
+static int run_direct_iio(struct imu_shm *shm) {
+    char dev_name[64] = "";
+    DIR *d = opendir("/sys/bus/iio/devices");
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (!strncmp(e->d_name, "icm45600_", 9)) {
+                snprintf(dev_name, sizeof(dev_name), "%s", e->d_name);
+                break;
+            }
+        }
+        closedir(d);
+    }
+    if (!dev_name[0]) return -1;
+
+    char sys_dir[160], dev_path[128], en_path[200];
+    snprintf(sys_dir, sizeof(sys_dir), "/sys/bus/iio/devices/%s", dev_name);
+    snprintf(dev_path, sizeof(dev_path), "/dev/%s", dev_name);
+    snprintf(en_path, sizeof(en_path), "%s/buffer/enable", sys_dir);
+
+    int already_enabled = 0;
+    {
+        FILE *ef = fopen(en_path, "r");
+        if (ef) {
+            char line[16] = "";
+            if (fgets(line, sizeof(line), ef) && line[0] == '1') already_enabled = 1;
+            fclose(ef);
+        }
+    }
+    if (!already_enabled) {
+        write_sysfs(sys_dir, "in_accel_enable", "0");
+        write_sysfs(sys_dir, "in_anglvel_enable", "0");
+        write_sysfs(sys_dir, "scan_elements/in_accel_en", "1");
+        write_sysfs(sys_dir, "buffer/length", "2048");
+        write_sysfs(sys_dir, "buffer/enable", "1");
+        write_sysfs(sys_dir, "misc_batchmode_timeout", "0");
+        write_sysfs(sys_dir, "in_high_res_mode", "1");
+        write_sysfs(sys_dir, "in_accel_scale", "4");
+        write_sysfs(sys_dir, "in_accel_rate", "800");
+        write_sysfs(sys_dir, "in_accel_enable", "1");
+        write_sysfs(sys_dir, "in_anglvel_scale", "4");
+        write_sysfs(sys_dir, "in_anglvel_rate", "800");
+        write_sysfs(sys_dir, "in_anglvel_enable", "1");
+    }
+
+    int fd = open(dev_path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) return -1;
+    printf("[imu] direct IIO backend ready: %s (already_enabled=%d)\n", dev_path, already_enabled);
+    fflush(stdout);
+    __atomic_store_n(&shm->ready, 1, __ATOMIC_RELEASE);
+
+    uint8_t buf[4096];
+    size_t carry = 0;
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    while (!__atomic_load_n(&shm->stop, __ATOMIC_ACQUIRE)) {
+        int r = poll(&pfd, 1, 20);
+        if (r <= 0) continue;
+        ssize_t n = read(fd, buf + carry, sizeof(buf) - carry);
+        if (n <= 0) continue;
+        size_t total = carry + (size_t)n;
+        int tracking = __atomic_load_n(&shm->tracking, __ATOMIC_ACQUIRE);
+        if (shm->dbg_batch_len == 0) shm->dbg_batch_len = (int)n;
+        size_t off = 0;
+        int got_sample = 0;
+        while (off + 2 <= total) {
+            uint16_t hdr = (uint16_t)buf[off] | ((uint16_t)buf[off + 1] << 8);
+            size_t pkt_len = hdr == 3 ? 32 : (hdr == 1 || hdr == 2) ? 24 : (hdr == 0x11 || hdr == 0x12) ? 8 : 0;
+            if (pkt_len == 0) { off++; continue; }
+            if (off + pkt_len > total) break;
+            if (hdr == 3 && tracking) {
+                const uint8_t *p = buf + off;
+                int32_t ax = ((int32_t)(int8_t)p[5]  << 16) | ((int32_t)p[6]  << 8) | (p[21] & 0xF0);
+                int32_t ay = ((int32_t)(int8_t)p[7]  << 16) | ((int32_t)p[8]  << 8) | (p[22] & 0xF0);
+                int32_t az = ((int32_t)(int8_t)p[9]  << 16) | ((int32_t)p[10] << 8) | (p[23] & 0xF0);
+                int32_t gx = ((int32_t)(int8_t)p[11] << 16) | ((int32_t)p[12] << 8) | ((p[21] & 0x0F) << 4);
+                int32_t gy = ((int32_t)(int8_t)p[13] << 16) | ((int32_t)p[14] << 8) | ((p[22] & 0x0F) << 4);
+                int32_t gz = ((int32_t)(int8_t)p[15] << 16) | ((int32_t)p[16] << 8) | ((p[23] & 0x0F) << 4);
+                uint64_t ts_ns = 0;
+                memcpy(&ts_ns, p + 24, 8);
+                process_imu_sample(ts_ns, gx, gy, gz, ax, ay, az);
+                got_sample = 1;
+            }
+            off += pkt_len;
+        }
+        carry = total - off;
+        if (carry > 0 && off > 0) memmove(buf, buf + off, carry);
+        if (carry >= sizeof(buf)) carry = 0;
+        if (got_sample) publish_shm(shm);
+    }
+    close(fd);
+    return 0;
+}
+
 static void on_imu_batch_child(const void *data, int len) {
     struct imu_shm *shm = g_child_shm;
     if (!shm || !data || len < 128 ||
@@ -354,21 +557,18 @@ static void on_imu_batch_child(const void *data, int len) {
         process_one_bsp(buf);
     }
 
-    uint32_t s = __atomic_load_n(&shm->seq, __ATOMIC_RELAXED);
-    __atomic_store_n(&shm->seq, s + 1, __ATOMIC_RELEASE);
-    shm->packets = g_packets;
-    shm->head_yaw = g_head_yaw;
-    shm->head_pitch = g_head_pitch;
-    shm->yaw_rate = g_yaw_rate;
-    shm->pitch_rate = g_pitch_rate;
-    shm->sample_us = imu_now_us();
-    __atomic_store_n(&shm->seq, s + 2, __ATOMIC_RELEASE);
+    publish_shm(shm);
 }
 
 static void run_imu_child(struct imu_shm *shm) {
     g_child_shm = shm;
     signal(SIGINT, SIG_IGN);
     signal(SIGTERM, SIG_DFL);
+    load_online_gyro_bias(shm);
+
+    if (!pilot_is_active()) {
+        if (run_direct_iio(shm) == 0) _exit(0);
+    }
 
     void *lib = dlopen("/lib/libimu.so", RTLD_LAZY);
     if (!lib) _exit(1);

@@ -198,9 +198,9 @@ static const char *dof_mode_name(int mode) {
 }
 
 static int step_screen_pct(int cur, int dir) {
-    static const int sizes[] = {80, 90, 95, 100}; /* Pilot canvas_diagonal_fov_factor_array */
+    static const int sizes[] = {80, 90, 95, 100, 130}; /* Pilot canvas_diagonal_fov_factor_array */
     int n = (int)(sizeof(sizes) / sizeof(sizes[0]));
-    int idx = n - 1;
+    int idx = n - 2;
     for (int i = 0; i < n; i++) {
         if (sizes[i] == cur) { idx = i; break; }
     }
@@ -255,7 +255,7 @@ static void load_config(void) {
             /* old steps 75/85 map to Pilot's 80/90 */
             if (pct == 75) pct = 80;
             if (pct == 85) pct = 90;
-            if (pct == 80 || pct == 90 || pct == 95 || pct == 100) g_cfg.screen_pct = pct;
+            if (pct == 80 || pct == 90 || pct == 95 || pct == 100 || pct == 130) g_cfg.screen_pct = pct;
         } else if (starts_with(line, "distance=")) {
             int cm = (int)strtol(line + 9, NULL, 10);
             if (cm >= 50 && cm <= 1000) g_cfg.distance_cm = cm < 100 ? 100 : cm;
@@ -1770,17 +1770,30 @@ static void screen_size(const struct display *d, int *w, int *h) {
     const double rad = 3.14159265358979323846 / 180.0;
     const double half_fov = 25.0 * rad;
     double factor = g_cfg.screen_pct / 100.0;
-    if (factor < 0.5 || factor > 1.0) factor = 1.0;
+    if (factor < 0.5 || factor > 1.35) factor = 1.0;
     double depth = g_cfg.distance_cm / 100.0;
     if (depth < 1.0) depth = 1.0;
     double scale = (4.0 / depth) * tan(half_fov * factor) / tan(half_fov);
-    if (scale > 1.0) scale = 1.0;
+    double max_scale = g_direct ? 1.0 : 1.5;
+    if (scale > max_scale) scale = max_scale;
     *w = ((int)(d->width * scale) + 8) & ~15;
     *h = ((int)(d->height * scale) + 1) & ~1;
     if (*w < 64) *w = 64;
     if (*h < 36) *h = 36;
-    if (*w > d->width) *w = d->width;
-    if (*h > d->height) *h = d->height;
+    if (g_direct) {
+        if (*w > d->width) *w = d->width;
+        if (*h > d->height) *h = d->height;
+    }
+}
+
+/* Firmware optical calibration (direct-gdc-imu.md): IPD = 64.43 mm, fx = 2485.2 px.
+ * Horizontal stereo disparity per eye: delta_x = (IPD/2) * fx / D = 80.06 / D_m.
+ * Left eye shifts +delta_x (right), right eye shifts -delta_x (left). */
+static int stereo_disparity_px(int distance_cm) {
+    double depth_m = distance_cm / 100.0;
+    if (depth_m < 1.0) depth_m = 1.0;
+    if (depth_m > 10.0) depth_m = 10.0;
+    return (int)(80.06 / depth_m + 0.5);
 }
 
 static int prepare_video(struct video *v, struct display *d, struct video_image *image) {
@@ -1963,37 +1976,76 @@ static void *present_video_thread(void *opaque) {
                 pthread_mutex_unlock(&p->lock);
 
                 int64_t t_compose = now_us();
-                if (image->buffer >= 0) {
-                    /* direct: the picture already sits in its display buffer */
-                    d->current = image->buffer;
-                    if (!fresh && g_patch[d->current].valid) restore_cursor_patch(d);
-                } else {
-                    d->current = (d->current + 1) % d->num_buffers;
-                    /* Head motion shifts the prepared picture: a row copy, a few ms, instead of a
-                     * per-pixel perspective warp (~50 ms per 1080p frame, ~20 Hz pose). */
-                    compose_video(d, image, dx, dy);
-                }
-                g_st_compose += now_us() - t_compose;
                 int overlay = progress || buttons.menu_open || hud;
                 static int had_overlay;
                 if (image->buffer >= 0 && had_overlay && !overlay)
                     airmouse_send("refresh");   /* a still screen keeps the menu's trace: ask for a frame */
                 had_overlay = overlay;
-                if (progress) draw_progress(d, p->title, position, duration);
-                if (buttons.menu_open) draw_menu(d, &buttons, &config);
-                else if (hud) draw_hud(d, &buttons, config.volume);
-                if (g_airmouse && !g_cursor_hidden && !buttons.menu_open) {
-                    if (image->buffer >= 0) save_cursor_patch(d, image);
-                    draw_cursor(d, image->x, image->y, image->width, image->height);
+                int stereo_dx = (image->buffer < 0 && !d->planar && d->num_buffers >= 2)
+                    ? stereo_disparity_px(config.distance_cm) : 0;
+                int rc = 0;
+                if (stereo_dx > 0) {
+                    int b_left = (d->current + 1) % d->num_buffers;
+                    int b_right = (b_left + 1) % d->num_buffers;
+                    /* Left eye (send eye=1): shift right by +stereo_dx */
+                    d->current = b_left;
+                    compose_video(d, image, dx + stereo_dx, dy);
+                    if (progress) draw_progress(d, p->title, position, duration);
+                    if (buttons.menu_open) draw_menu(d, &buttons, &config);
+                    else if (hud) draw_hud(d, &buttons, config.volume);
+                    int64_t t_flush = now_us();
+                    g_st_compose += t_flush - t_compose;
+                    flush_display_frame(d);
+                    /* Right eye (send eye=0): shift left by -stereo_dx */
+                    d->current = b_right;
+                    int64_t t_c2 = now_us();
+                    compose_video(d, image, dx - stereo_dx, dy);
+                    if (progress) draw_progress(d, p->title, position, duration);
+                    if (buttons.menu_open) draw_menu(d, &buttons, &config);
+                    else if (hud) draw_hud(d, &buttons, config.volume);
+                    int64_t t_f2 = now_us();
+                    g_st_compose += t_f2 - t_c2;
+                    flush_display_frame(d);
+                    int64_t t_show = now_us();
+                    g_st_flush += (t_c2 - t_flush) + (t_show - t_f2);
+                    int r_right = d->send(0, &d->frames[b_right]);
+                    int r_left = d->send(1, &d->frames[b_left]);
+                    if (r_right || r_left) {
+                        printf("OLED stereo frame submission failed: right=%d left=%d\n", r_right, r_left);
+                        rc = -1;
+                    }
+                    int64_t t_done = now_us();
+                    g_st_show += t_done - t_show;
+                    if (fresh) g_st_shown++; else g_st_poses++;
+                } else {
+                    if (image->buffer >= 0) {
+                        /* direct: the picture already sits in its display buffer */
+                        d->current = image->buffer;
+                        if (!fresh && g_patch[d->current].valid) restore_cursor_patch(d);
+                    } else {
+                        d->current = (d->current + 1) % d->num_buffers;
+                        /* Head motion shifts the prepared picture: a row copy, a few ms, instead of a
+                         * per-pixel perspective warp (~50 ms per 1080p frame, ~20 Hz pose). */
+                        compose_video(d, image, dx, dy);
+                    }
+                    g_st_compose += now_us() - t_compose;
+                    if (progress) draw_progress(d, p->title, position, duration);
+                    if (buttons.menu_open) draw_menu(d, &buttons, &config);
+                    else if (hud) draw_hud(d, &buttons, config.volume);
+                    if (g_airmouse && !g_cursor_hidden && !buttons.menu_open) {
+                        if (image->buffer >= 0) save_cursor_patch(d, image);
+                        draw_cursor(d, image->x, image->y, image->width, image->height);
+                    }
+                    int64_t t_flush = now_us();
+                    flush_display_frame(d);
+                    int64_t t_show = now_us();
+                    rc = show_frame(d);
+                    int64_t t_done = now_us();
+                    g_st_flush += t_show - t_flush;
+                    g_st_show += t_done - t_show;
+                    if (fresh) g_st_shown++; else g_st_poses++;
                 }
-                int64_t t_flush = now_us();
-                flush_display_frame(d);
-                int64_t t_show = now_us();
-                int rc = show_frame(d);
                 int64_t submitted_at = now_us();
-                g_st_flush += t_show - t_flush;
-                g_st_show += submitted_at - t_show;
-                if (fresh) g_st_shown++; else g_st_poses++;
 
                 pthread_mutex_lock(&p->lock);
                 if (rc != 0) {
@@ -2756,16 +2808,15 @@ int main(int argc, char **argv) {
     }
     if (!demo && !g_no_audio) xreal_audio_set_gain(&playback.audio, g_cfg.audio_boost);
     /* Fork IMU helper BEFORE open_display() so it never inherits displayservice's
-     * /dev/binder mapping, while keeping SIGALRM isolated from the main player. */
-    if (!pause_pilot) {
-        g_imu = xreal_imu_start();
-        if (g_imu) {
-            xreal_imu_set_mode(g_imu, g_cfg.dof_mode);
-            if (g_airmouse) xreal_imu_keep_tracking(g_imu, 1);
-            printf("3DoF active: mode=%s screen=%d%%\n",
-                   dof_mode_name(g_cfg.dof_mode), g_cfg.screen_pct);
-            fflush(stdout);
-        }
+     * /dev/binder mapping, while keeping SIGALRM isolated from the main player.
+     * Direct IIO backend works even when Pilot is paused/stopped. */
+    g_imu = xreal_imu_start();
+    if (g_imu) {
+        xreal_imu_set_mode(g_imu, g_cfg.dof_mode);
+        if (g_airmouse) xreal_imu_keep_tracking(g_imu, 1);
+        printf("3DoF active: mode=%s screen=%d%% distance=%.2fm\n",
+               dof_mode_name(g_cfg.dof_mode), g_cfg.screen_pct, g_cfg.distance_cm / 100.0);
+        fflush(stdout);
     }
     if (g_live) airmouse_setup(argv[1]);
     if (!demo && open_video(&video, argv[1], hardware_decode, reorder_depth,

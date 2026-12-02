@@ -635,6 +635,131 @@ static int64_t now_us(void) {
     return (int64_t)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000LL;
 }
 
+/* ---- vsync tracking ----------------------------------------------------------------------
+ * The OSD layers take a buffer at the panel's next refresh (dc_0 interrupt, ~121.9 Hz). A frame
+ * handed over right at that moment lands on this refresh or the next one at random, which turns an
+ * even 24/30 fps cadence into 4-5-4-6... A thread reads the interrupt counter, finds its edges and
+ * keeps a phase/period model; frames and pose updates are then handed over in the middle of a
+ * refresh interval, where timer jitter of up to half a period cannot move them. */
+struct vsync_model { int64_t base, period; };   /* a refresh time (us), period in 1/1024 us */
+static struct vsync_model g_vs[2];
+static int g_vs_idx = -1, g_vs_started;
+static int64_t g_present_cost_us = 1500;        /* render start -> buffer sent (EMA) */
+static char g_vs_path[64];
+
+static long vs_count(void) {
+    int fd = open(g_vs_path, O_RDONLY);
+    if (fd < 0) return -1;
+    char buf[96];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = 0;
+    long sum = 0;
+    for (char *s = buf; *s;) {
+        char *e;
+        long v = strtol(s, &e, 10);
+        if (e == s) { s++; continue; }
+        sum += v;
+        s = e;
+    }
+    return sum;
+}
+
+/* The time of the next counter step, sampled every ~150 us (a late sample is thrown away). */
+static int vs_edge(int64_t *at, long *count) {
+    long c0 = vs_count();
+    if (c0 < 0) return -1;
+    int64_t prev = now_us(), limit = prev + 40000;
+    for (;;) {
+        usleep(150);
+        long c = vs_count();
+        int64_t t = now_us();
+        if (c < 0 || t > limit) return -1;
+        if (c != c0 && t - prev <= 500) { *at = (prev + t) / 2; *count = c; return 0; }
+        c0 = c;
+        prev = t;
+    }
+}
+
+static void *vsync_thread(void *arg) {
+    (void)arg;
+    int64_t t0 = 0, base = 0, period = 8203LL * 1024, err_sum = 0;
+    long c0 = 0;
+    int n = 0, reported = 0;
+    while (!g_quit) {
+        int64_t t;
+        long c;
+        if (vs_edge(&t, &c) == 0) {
+            if (!t0 || c - c0 < 0) { t0 = t; c0 = c; }
+            else if (c - c0 >= 240) {
+                int64_t p = (t - t0) * 1024 / (c - c0);
+                if (p > 6000 * 1024 && p < 20000 * 1024) period = p;
+            }
+            if (!base) base = t;
+            else {
+                int64_t d = (t - base) * 1024;
+                int64_t k = d >= 0 ? (d + period / 2) / period : -((-d + period / 2) / period);
+                int64_t predicted = base + k * period / 1024;
+                int64_t err = t - predicted;
+                base = (err > 1500 || err < -1500) ? t : predicted + err / 4;
+                err_sum += err < 0 ? -err : err;
+                n++;
+            }
+            int i = (__atomic_load_n(&g_vs_idx, __ATOMIC_ACQUIRE) + 1) & 1;
+            g_vs[i].base = base;
+            g_vs[i].period = period;
+            __atomic_store_n(&g_vs_idx, i, __ATOMIC_RELEASE);
+            if (!reported && n >= 4) {
+                reported = 1;
+                printf("[vsync] panel %.2f Hz, phase error %lld us\n", 1024e6 / (double)period,
+                       (long long)(err_sum / n));
+                fflush(stdout);
+            }
+        }
+        for (int i = 0; i < 5 && !g_quit; i++) usleep(200000);
+    }
+    return NULL;
+}
+
+static void vsync_start(void) {
+    if (g_vs_started) return;
+    g_vs_started = 1;
+    const char *env = getenv("XREAL_VSYNC");
+    if ((env && *env == '0') || access("/usrdata/opt/var/novsync", F_OK) == 0) return;
+    FILE *f = fopen("/proc/interrupts", "r");
+    if (!f) return;
+    char line[256];
+    long irq = -1;
+    while (fgets(line, sizeof(line), f)) {
+        size_t len = strlen(line);
+        while (len && (line[len - 1] == '\n' || line[len - 1] == ' ')) line[--len] = 0;
+        if (len >= 5 && strcmp(line + len - 5, " dc_0") == 0) { irq = strtol(line, NULL, 10); break; }
+    }
+    fclose(f);
+    if (irq <= 0) { puts("[vsync] no dc_0 interrupt: timer pacing"); return; }
+    snprintf(g_vs_path, sizeof(g_vs_path), "/sys/kernel/irq/%ld/per_cpu_count", irq);
+    if (vs_count() < 0) { puts("[vsync] counter unreadable: timer pacing"); return; }
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, vsync_thread, NULL) != 0) return;
+}
+
+/* When to start rendering something due at t (frame or pose): its buffer is then sent in the
+ * middle of the refresh interval around t (shift within +-half a period, zero on average). */
+static int64_t vsync_slot(int64_t t) {
+    int i = __atomic_load_n(&g_vs_idx, __ATOMIC_ACQUIRE);
+    if (i < 0) return t;
+    int64_t base = g_vs[i].base, period = g_vs[i].period;
+    int64_t d = (t - base) * 1024 + period / 2;
+    int64_t k = d >= 0 ? (d + period / 2) / period : -((-d + period / 2) / period);
+    return base + (k * period - period / 2) / 1024 - __atomic_load_n(&g_present_cost_us, __ATOMIC_RELAXED);
+}
+
+static int64_t vsync_period_us(void) {
+    int i = __atomic_load_n(&g_vs_idx, __ATOMIC_ACQUIRE);
+    return i < 0 ? 0 : g_vs[i].period / 1024;
+}
+
 static void fill_rect(uint32_t *pixels, int stride_px, int x, int y, int width, int height, uint32_t color) {
     for (int row = y; row < y + height; row++) {
         uint32_t *line = pixels + row * stride_px + x;
@@ -1773,7 +1898,12 @@ static void *present_video_thread(void *opaque) {
             /* AirMouse keeps the picture still: the head moves the cursor, not the screen. */
             if (tracking && !g_airmouse) xreal_imu_get_offset(g_imu, &dx, &dy);
             int cursor_moved = airmouse_update();
-            next_pose = now + d->pose_period_us;
+            {
+                int64_t vp = vsync_period_us();
+                /* one pose per refresh (two at 60 Hz pose rate), mid-interval like the frames */
+                next_pose = vp ? vsync_slot(now + (d->pose_period_us > 12000 ? 2 : 1) * vp)
+                               : now + d->pose_period_us;
+            }
             if (redraw || dx != prev_dx || dy != prev_dy || cursor_moved) {
                 const struct video_image *image = p->image;
                 const struct btn_state buttons = p->buttons;
@@ -1827,6 +1957,12 @@ static void *present_video_thread(void *opaque) {
                     break;
                 }
                 render_budget = (3 * render_budget + submitted_at - now + 2000) / 4;
+                if (fresh) {
+                    int64_t cost = submitted_at - now;
+                    if (cost > 4000) cost = 4000;
+                    int64_t ema = __atomic_load_n(&g_present_cost_us, __ATOMIC_RELAXED);
+                    __atomic_store_n(&g_present_cost_us, (7 * ema + cost) / 8, __ATOMIC_RELAXED);
+                }
                 safe_at = next_pose;
                 if (next_pose < submitted_at + 2000)
                     next_pose = submitted_at + 2000;
@@ -1871,6 +2007,7 @@ static void *present_video_thread(void *opaque) {
 }
 
 static int start_presenter(struct video_presenter *p, struct display *d, const char *title) {
+    vsync_start();
     pthread_condattr_t attr;
     if (pthread_condattr_init(&attr) != 0) return -1;
     int rc = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
@@ -2333,7 +2470,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         if (g_direct) direct_next = (direct_next + 1) % d->num_buffers;   /* never the one on screen */
         image->buffer = g_direct ? direct_next : -1;
         if (p->presenter.started && p->have_frame && !p->paused_at_us)
-            __atomic_store_n(&p->presenter.next_video_us, p->clock_us + pts - g_lead_us,
+            __atomic_store_n(&p->presenter.next_video_us, vsync_slot(p->clock_us + pts - g_lead_us),
                              __ATOMIC_RELAXED);
         int64_t prepare_start = now_us();
         if (prepare_video(v, d, image) != 0) return -1;
@@ -2365,7 +2502,10 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         }
         if (p->have_frame && !paused_seek) {
             tune_playback_cpu(p, p->clock_us + pts - g_lead_us, interval);
-            result = wait_for_position(p, pts - g_lead_us);
+            /* with a presenter, hand the frame over mid-refresh (vsync_slot) */
+            int64_t due = pts - g_lead_us;
+            if (p->presenter.started) due = vsync_slot(p->clock_us + due) - p->clock_us;
+            result = wait_for_position(p, due);
             if (result < 0) return -1;
             if (result == 0) {
                 if (!g_quit && (p->buttons->seek_delta || p->buttons->seek_absolute_us >= 0)) continue;
@@ -2375,7 +2515,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         last_pts = pts;
         int64_t submit_begin = now_us();
         if (p->presenter.started) {
-            int64_t next_video = p->paused_at_us ? 0 : p->clock_us + pts + interval - g_lead_us;
+            int64_t next_video = p->paused_at_us ? 0 : vsync_slot(p->clock_us + pts + interval - g_lead_us);
             __atomic_store_n(&p->presenter.next_video_us, next_video, __ATOMIC_RELAXED);
             if (present_new_image(&p->presenter, image, p->buttons, pts,
                                   duration, p->progress_until) != 0) return -1;

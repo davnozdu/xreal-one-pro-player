@@ -198,9 +198,9 @@ static const char *dof_mode_name(int mode) {
 }
 
 static int step_screen_pct(int cur, int dir) {
-    static const int sizes[] = {80, 90, 95, 100, 130}; /* Pilot canvas_diagonal_fov_factor_array */
+    static const int sizes[] = {50, 65, 80, 90, 100};
     int n = (int)(sizeof(sizes) / sizeof(sizes[0]));
-    int idx = n - 2;
+    int idx = n - 1;
     for (int i = 0; i < n; i++) {
         if (sizes[i] == cur) { idx = i; break; }
     }
@@ -255,7 +255,7 @@ static void load_config(void) {
             /* old steps 75/85 map to Pilot's 80/90 */
             if (pct == 75) pct = 80;
             if (pct == 85) pct = 90;
-            if (pct == 80 || pct == 90 || pct == 95 || pct == 100 || pct == 130) g_cfg.screen_pct = pct;
+            if (pct == 50 || pct == 65 || pct == 80 || pct == 90 || pct == 100) g_cfg.screen_pct = pct;
         } else if (starts_with(line, "distance=")) {
             int cm = (int)strtol(line + 9, NULL, 10);
             if (cm >= 50 && cm <= 1000) g_cfg.distance_cm = cm < 100 ? 100 : cm;
@@ -1139,6 +1139,7 @@ struct btn_state {
     int menu_edit_vol;
     int vol_changed;
     int ui_dirty;
+    int resize_dirty;
     int64_t hud_until;
     char hud_text[32];
     int mode_chord;   /* +/- pressed while X is held: that X press is a modifier, not a tap */
@@ -1387,12 +1388,14 @@ static void poll_buttons(struct btn_state *b) {
                         xreal_imu_set_mode(g_imu, g_cfg.dof_mode);
                     } else if (b->menu_cursor == 1) {
                         g_cfg.screen_pct = step_screen_pct(g_cfg.screen_pct, up ? 1 : -1);
+                        b->resize_dirty = 1;
                     } else if (b->menu_cursor == 2) {
-                        /* Pilot: 1-10 m; half-metre steps */
+                        /* 2.0 m = full screen; larger distance moves the TV back with black borders */
                         g_cfg.distance_cm += up ? 50 : -50;
                         if (g_cfg.distance_cm < 100) g_cfg.distance_cm = 100;
                         if (g_cfg.distance_cm > 1000) g_cfg.distance_cm = 1000;
                         b->ui_dirty = 1;
+                        b->resize_dirty = 1;
                     } else if (b->menu_cursor == 4) {
                         g_cfg.updown_mode = !g_cfg.updown_mode;
                     } else if (b->menu_cursor == 5) {
@@ -1468,7 +1471,13 @@ static void poll_buttons(struct btn_state *b) {
         int taps = b->mode_taps;
         b->mode_taps = 0;
         b->mode_tap_deadline = 0;
-        if (taps == 1) {
+        if (taps >= 6) {
+            puts("[btn] 6x X: rebooting glasses");
+            fflush(stdout);
+            execl("/bin/busybox", "busybox", "reboot", (char *)NULL);
+            execl("/sbin/reboot", "reboot", (char *)NULL);
+            kill(1, SIGTERM);
+        } else if (taps == 1) {
             if (b->menu_open) handle_single_mode_tap(b);
             else if (g_airmouse && g_cursor_hidden) airmouse_show(b);   /* show, do not click */
             else if (g_airmouse) {
@@ -1767,15 +1776,14 @@ static void compute_fit_rect(int src_w, int src_h, int dst_w, int dst_h, int str
  * false). The panel shows 50 degrees across its diagonal; closer than fills the panel is
  * clamped to full screen. Applies in every 3DoF mode, OFF included. */
 static void screen_size(const struct display *d, int *w, int *h) {
-    const double rad = 3.14159265358979323846 / 180.0;
-    const double half_fov = 25.0 * rad;
     double factor = g_cfg.screen_pct / 100.0;
-    if (factor < 0.5 || factor > 1.35) factor = 1.0;
+    if (factor < 0.35 || factor > 1.0) factor = 1.0;
     double depth = g_cfg.distance_cm / 100.0;
-    if (depth < 1.0) depth = 1.0;
-    double scale = (4.0 / depth) * tan(half_fov * factor) / tan(half_fov);
-    /* Keep scaled image within panel bounds so 1080p CPU scaling never exceeds 1920x1080. */
+    if (depth < 2.0) depth = 2.0;
+    /* 2.0 m = full screen; larger distance pushes the virtual TV back with black borders. */
+    double scale = (2.0 / depth) * factor;
     if (scale > 1.0) scale = 1.0;
+    if (scale < 0.35) scale = 0.35;
     *w = ((int)(d->width * scale) + 8) & ~15;
     *h = ((int)(d->height * scale) + 1) & ~1;
     if (*w < 64) *w = 64;
@@ -2173,7 +2181,7 @@ struct playback {
     struct video_presenter presenter;
     const char *title;
     int64_t duration, progress_until;
-    int have_frame, decoder_start_failed;
+    int have_frame, decoder_start_failed, shared_audio;
     int stream_status, stream_width, stream_height, stream_seekable, stream_retry;
     int64_t stream_report_at, stream_position;
     int adaptive_cpu, cpu_step, cpu_floor;
@@ -2292,7 +2300,8 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
             if (!p->paused_at_us) {
                 p->paused_at_us = now;
                 p->cpu_headroom_since = 0;
-                int64_t audio_seek = p->stream_seekable ? now - p->clock_us : -1;
+                /* Shared-demuxer audio cannot seek independently of video; keep its position. */
+                int64_t audio_seek = (p->stream_seekable && !p->shared_audio) ? now - p->clock_us : -1;
                 if (audio_update(&p->audio, p->clock_us, 0, audio_seek) != 0) return -1;
             }
             if (ui_changed && p->adaptive_cpu) {
@@ -2327,6 +2336,10 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
         report_stream(p, p->paused_at_us ? STREAM_PAUSED : STREAM_PLAYING, now);
         if (g_quit || (p->end_us && now >= p->end_us) || p->buttons->seek_delta ||
             p->buttons->seek_absolute_us >= 0) return 0;
+        if (p->paused_at_us && p->buttons->resize_dirty) {
+            p->buttons->resize_dirty = 0;
+            return 2;
+        }
         if (!p->paused_at_us) {
             int64_t position = now - p->clock_us;
             if (position >= due_us) return 1;
@@ -2454,6 +2467,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
                d->num_buffers);
         fflush(stdout);
     }
+    p->shared_audio = v->audio_sink != NULL;
     int64_t last_pts = -interval;
     int64_t next_hw_pts = 0;
     int64_t last_hw_pts = AV_NOPTS_VALUE;
@@ -2600,16 +2614,36 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             }
         }
         if (p->have_frame && !paused_seek) {
-            tune_playback_cpu(p, p->clock_us + pts - g_lead_us, interval);
-            /* with a presenter, hand the frame over mid-refresh (vsync_slot) */
-            int64_t due = pts - g_lead_us;
-            if (p->presenter.started) due = vsync_slot(p->clock_us + due) - p->clock_us;
-            result = wait_for_position(p, due);
-            if (result < 0) return -1;
+            int resized = 0;
+            for (;;) {
+                tune_playback_cpu(p, p->clock_us + pts - g_lead_us, interval);
+                /* with a presenter, hand the frame over mid-refresh (vsync_slot) */
+                int64_t due = pts - g_lead_us;
+                if (p->presenter.started) due = vsync_slot(p->clock_us + due) - p->clock_us;
+                result = wait_for_position(p, due);
+                if (result < 0) return -1;
+                if (result == 2) {
+                    /* Screen size / distance changed while paused: re-scale and show immediately. */
+                    if (prepare_video(v, d, image) != 0) return -1;
+                    if (p->presenter.started) {
+                        if (present_new_image(&p->presenter, image, p->buttons, last_pts,
+                                              duration, p->progress_until) != 0) return -1;
+                        image_index ^= 1;
+                        image = &v->images[image_index];
+                        image->buffer = g_direct ? direct_next : -1;
+                        resized = 1;
+                    } else if (show_frame(d) != 0) {
+                        return -1;
+                    }
+                    continue;
+                }
+                break;
+            }
             if (result == 0) {
                 if (!g_quit && (p->buttons->seek_delta || p->buttons->seek_absolute_us >= 0)) continue;
                 break;
             }
+            if (resized && prepare_video(v, d, image) != 0) return -1;
         }
         last_pts = pts;
         int64_t submit_begin = now_us();

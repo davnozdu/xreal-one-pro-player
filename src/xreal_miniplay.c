@@ -28,6 +28,9 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -546,6 +549,7 @@ static void flush_display_frame(struct display *d) {
 
 
 static volatile sig_atomic_t g_quit = 0;
+volatile int xreal_io_abort = 0;   /* see xreal_stream_io.h */
 static volatile pid_t g_pilot_pid = -1;
 static int64_t g_lead_us;
 static int g_live; /* XREAL_LIVE=1: raw H.264 screen stream, present on decode */
@@ -564,7 +568,7 @@ static uint16_t g_input_port; /* network order */
 static char g_input_path[192];
 static int g_stretch = 0;
 static int64_t g_guard_us = 8200;
-static void on_sig(int sig) { (void)sig; g_quit = 1; }
+static void on_sig(int sig) { (void)sig; g_quit = 1; xreal_io_abort = 1; }
 static void on_fatal(int sig) {
     if (g_pilot_pid > 0) kill(g_pilot_pid, SIGCONT);
     _exit(128 + sig);
@@ -671,28 +675,73 @@ static void draw_text(struct display *d, int x, int y, const char *text, int max
 
 static void input_start(void);
 
+static char g_input_host[96];
+
 static void airmouse_setup(const char *url) {
-    /* http://A.B.C.D:PORT/path - the launcher always hands the player the phone's address */
-    unsigned octets[4], port = 80;
+    /* http://HOST[:PORT]/path - an address from the launcher, or a server name (Cloud) */
+    unsigned port = 80;
     if (strncmp(url, "http://", 7) != 0) return;
-    const char *rest = url + 7;
-    for (int i = 0; i < 4; i++) {
-        char *end;
-        long value = strtol(rest, &end, 10);
-        if (end == rest || value < 0 || value > 255 || (i < 3 && *end != '.')) return;
-        octets[i] = (unsigned)value;
-        rest = i < 3 ? end + 1 : end;
-    }
-    unsigned a = octets[0], b = octets[1], c = octets[2], e = octets[3];
+    const char *host = url + 7;
+    size_t hl = strcspn(host, ":/");
+    if (!hl || hl >= sizeof(g_input_host)) return;
+    const char *rest = host + hl;
     if (*rest == ':') {
         port = (unsigned)strtol(rest + 1, (char **)&rest, 10);
         if (!port || port > 65535) return;
     }
     if (*rest != '/' || strlen(rest) >= sizeof(g_input_path) - 32) return;
+    memcpy(g_input_host, host, hl);
+    g_input_host[hl] = '\0';
     snprintf(g_input_path, sizeof(g_input_path), "%s", rest);
-    g_input_addr = htonl((a << 24) | (b << 16) | (c << 8) | e);
     g_input_port = htons((uint16_t)port);
-    input_start();   /* probe UDP now, so the first click is not delayed */
+    struct in_addr numeric;
+    if (inet_pton(AF_INET, g_input_host, &numeric) == 1) g_input_addr = numeric.s_addr;
+    input_start();   /* resolves a name and probes UDP now, so the first click is not delayed */
+}
+
+/* the sender thread: a host name is looked up here, off the render loop */
+static int input_resolve(void) {
+    if (g_input_addr) return 0;
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(g_input_host, NULL, &hints, &res) != 0 || !res) {
+        printf("[airmouse] cannot resolve %s\n", g_input_host);
+        fflush(stdout);
+        return -1;
+    }
+    g_input_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr.s_addr;
+    freeaddrinfo(res);
+    return 0;
+}
+
+/* a TCP connection to the input server that never waits more than ms */
+static int input_connect(int ms) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct timeval tv = {.tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000};
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in peer = {.sin_family = AF_INET, .sin_port = g_input_port};
+    peer.sin_addr.s_addr = g_input_addr;
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    int rc = connect(fd, (struct sockaddr *)&peer, sizeof(peer));
+    if (rc != 0 && errno == EINPROGRESS) {
+        struct pollfd w = {.fd = fd, .events = POLLOUT};
+        int err = 0;
+        socklen_t len = sizeof(err);
+        rc = (poll(&w, 1, ms) == 1 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && !err) ? 0 : -1;
+    }
+    fcntl(fd, F_SETFL, flags);
+    if (rc != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
 }
 
 static pthread_mutex_t g_input_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -725,6 +774,7 @@ static int input_udp_open(void) {
 
 static void *input_sender(void *unused) {
     (void)unused;
+    while (input_resolve() != 0 && !g_quit) sleep(2);
     int udp = input_udp_open();
     printf("[airmouse] input over %s\n", udp >= 0 ? "UDP" : "HTTP");
     fflush(stdout);
@@ -744,13 +794,14 @@ static void *input_sender(void *unused) {
             if (n > 0 && n < (int)sizeof(datagram)) (void)send(udp, datagram, (size_t)n, 0);
             continue;
         }
-        int fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) continue;
-        int one = 1;
-        (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        struct sockaddr_in peer = {.sin_family = AF_INET, .sin_port = g_input_port};
-        peer.sin_addr.s_addr = g_input_addr;
-        if (connect(fd, (struct sockaddr *)&peer, sizeof(peer)) == 0) {
+        /* bounded: a stalled phone must not hold every later click */
+        int fd = input_connect(1500);
+        if (fd < 0) {
+            printf("[airmouse] input server not answering (%s)\n", what);
+            fflush(stdout);
+            continue;
+        }
+        {
             char request[288];
             int n = snprintf(request, sizeof(request), "GET %s/input/%s HTTP/1.1\r\nHost: phone\r\n\r\n",
                              g_input_path, what);
@@ -775,7 +826,7 @@ static void input_start(void) {
 
 /* Queue one input event for the phone ("tap/X/Y", "back", "scroll/X/Y/D"); never blocks. */
 static void airmouse_send(const char *what) {
-    if (!g_input_addr) return;
+    if (!g_input_port) return;
     pthread_mutex_lock(&g_input_lock);
     if (!g_input_started) {
         pthread_t thread;
@@ -785,6 +836,10 @@ static void airmouse_send(const char *what) {
         snprintf(g_input_queue[(g_input_head + g_input_count) % 8], 48, "%s", what);
         g_input_count++;
         pthread_cond_broadcast(&g_input_wake);
+    } else if (g_input_started && !strncmp(what, "scroll", 6)) {
+        /* full queue: a newer scroll replaces the last queued one instead of being lost */
+        char *last = g_input_queue[(g_input_head + g_input_count - 1) % 8];
+        if (!strncmp(last, "scroll", 6)) snprintf(last, 48, "%s", what);
     }
     pthread_mutex_unlock(&g_input_lock);
     printf("[airmouse] %s\n", what);
@@ -1463,6 +1518,7 @@ static void report_audio_tracks(const AVFormatContext *format, int fd) {
 }
 
 static void close_video(struct video *v) {
+    if (g_quit) xreal_io_abort = 1;   /* the decoder thread may sit in a network read */
     xreal_vdec_close(v->hardware_decoder);
     sws_freeContext(v->scaler);
     xreal_scale_free(v->fast_scaler);

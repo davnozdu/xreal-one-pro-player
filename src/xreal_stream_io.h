@@ -32,8 +32,21 @@ _Static_assert(sizeof(struct stream_audio_info) == sizeof(struct stream_status),
 #include <stdlib.h>
 #include <string.h>
 #include <libavformat/avformat.h>
+/* set by the player when it quits: blocked network reads (a live stream with its read
+ * timeout off, a stalled server) give up at once instead of holding pthread_join */
+extern volatile int xreal_io_abort;
+static int xreal_io_interrupt(void *opaque) {
+    (void)opaque;
+    return xreal_io_abort;
+}
+
 static inline int xreal_open_media(AVFormatContext **format, const char *path, int audio) {
     AVDictionary *options = 0;
+    if (!*format) *format = avformat_alloc_context();
+    if (*format) {
+        (*format)->interrupt_callback.callback = xreal_io_interrupt;
+        (*format)->interrupt_callback.opaque = 0;
+    }
     if (!strncmp(path, "http://", 7) || !strncmp(path, "https://", 8)) {
         av_dict_set(&options, "rw_timeout", audio ? "6000000" : "12000000", 0);
         av_dict_set(&options, "reconnect", "1", 0);

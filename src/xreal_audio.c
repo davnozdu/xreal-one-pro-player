@@ -287,6 +287,19 @@ static int tick_stream(struct xreal_audio *a, int64_t clock_us) {
     return 0;
 }
 
+static char g_worker_dir[sizeof("/tmp/xreal-audio-XXXXXX")];
+
+static void remove_clip_dir(const char *dir) {
+    if (!dir[0]) return;
+    static const char *names[] = {"0.wav", "1.wav", "s.wav"};
+    char path[64];
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+        unlink(path);
+    }
+    rmdir(dir);
+}
+
 static int open_output(struct xreal_audio *a) {
     if (!dlopen("libstdc++.so.6", RTLD_NOW | RTLD_GLOBAL)) return -1;
     void *library = dlopen("/lib/libaudio.so", RTLD_NOW | RTLD_GLOBAL);
@@ -298,10 +311,15 @@ static int open_output(struct xreal_audio *a) {
     a->sink = getenv("XREAL_AUDIO_CLIPS") ? -1 : sink_connect();
     printf("Audio output: %s\n", a->sink >= 0 ? "continuous stream (xreal_audiod)" : "WAV clips");
     fflush(stdout);
-    memcpy(a->directory, "/tmp/xreal-audio-XXXXXX", sizeof(a->directory));
-    if (!mkdtemp(a->directory)) {
-        a->directory[0] = '\0';
-        return -1;
+    if (g_worker_dir[0]) {
+        /* made by the parent (xreal_audio_start): it removes it even after a SIGKILL */
+        memcpy(a->directory, g_worker_dir, sizeof(a->directory));
+    } else {
+        memcpy(a->directory, "/tmp/xreal-audio-XXXXXX", sizeof(a->directory));
+        if (!mkdtemp(a->directory)) {
+            a->directory[0] = '\0';
+            return -1;
+        }
     }
     for (int i = 0; i < CLIP_SLOTS; i++) {
         snprintf(a->paths[i], sizeof(a->paths[i]), "%s/%d.wav", a->directory, i);
@@ -724,17 +742,21 @@ void xreal_audio_stop(struct xreal_audio_worker *worker) {
     worker->urgent = -1;
     if (worker->control >= 0) close(worker->control);
     worker->control = -1;
-    if (worker->pid <= 0) return;
-    for (int i = 0; i < 65; i++) {
-        if (waitpid(worker->pid, NULL, WNOHANG) == worker->pid) {
-            worker->pid = 0;
-            return;
+    if (worker->pid > 0) {
+        int done = 0;
+        for (int i = 0; i < 65 && !done; i++) {
+            if (waitpid(worker->pid, NULL, WNOHANG) == worker->pid) done = 1;
+            else usleep(10000);
         }
-        usleep(10000);
+        if (!done) {
+            kill(worker->pid, SIGKILL);
+            while (waitpid(worker->pid, NULL, 0) < 0 && errno == EINTR) {}
+        }
+        worker->pid = 0;
     }
-    kill(worker->pid, SIGKILL);
-    while (waitpid(worker->pid, NULL, 0) < 0 && errno == EINTR) {}
-    worker->pid = 0;
+    /* /tmp is RAM: a killed worker must not leave its 30 s clips behind */
+    remove_clip_dir(worker->dir);
+    worker->dir[0] = '\0';
 }
 
 int xreal_audio_start(struct xreal_audio_worker *worker, const char *path, int track) {
@@ -745,6 +767,9 @@ int xreal_audio_start(struct xreal_audio_worker *worker, const char *path, int t
         close(control[1]);
         return -1;
     }
+    memcpy(worker->dir, "/tmp/xreal-audio-XXXXXX", sizeof("/tmp/xreal-audio-XXXXXX"));
+    if (!mkdtemp(worker->dir)) worker->dir[0] = '\0';
+    memcpy(g_worker_dir, worker->dir, sizeof(g_worker_dir));
     pid_t parent = getpid();
     pid_t pid = fork();
     if (pid == 0) {

@@ -8,6 +8,7 @@ struct xreal_audio_worker {
     pid_t pid;
     int control, urgent;
     uint64_t generation;
+    char dir[32];   /* the WAV clip folder, made by the parent so it can clean up after a kill */
 };
 
 /* Starts the worker without waiting for its network input. */

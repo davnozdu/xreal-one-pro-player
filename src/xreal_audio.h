@@ -18,6 +18,8 @@ int xreal_audio_set_volume(const struct xreal_audio_worker *worker, int volume);
 void xreal_audio_prepare(const struct xreal_audio_worker *worker);
 void xreal_audio_release_source(struct xreal_audio_worker *worker);
 void xreal_audio_set_gain(const struct xreal_audio_worker *worker, int gain);
+/* shifts the sound against the picture: + later, - earlier (continuous output only) */
+void xreal_audio_set_delay_ms(int ms);
 void xreal_audio_stop(struct xreal_audio_worker *worker);
 
 #endif

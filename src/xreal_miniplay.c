@@ -177,6 +177,7 @@ struct player_config {
     int screen_width_cm; /* physical width of the virtual screen */
     int hfov_deg;    /* horizontal field of view of the display, for projection */
     int audio_boost; /* 0..4 = +0, +3, +6, +9, +12 dB (soft-limited) */
+    int audio_delay_ms; /* -1000..1000: + sound later, - sound earlier */
 };
 
 static struct player_config g_cfg = {
@@ -258,6 +259,9 @@ static void load_config(void) {
         } else if (starts_with(line, "screen_width=")) {
             int cm = (int)strtol(line + 13, NULL, 10);
             if (cm >= 40 && cm <= 400) g_cfg.screen_width_cm = cm;
+        } else if (starts_with(line, "audio_delay=")) {
+            int ms = (int)strtol(line + 12, NULL, 10);
+            if (ms >= -1000 && ms <= 1000) g_cfg.audio_delay_ms = ms;
         } else if (starts_with(line, "hfov=")) {
             int f = (int)strtol(line + 5, NULL, 10);
             if (f >= 30 && f <= 70) g_cfg.hfov_deg = f;
@@ -266,7 +270,7 @@ static void load_config(void) {
 }
 
 static void save_config(void) {
-    char buf[420];
+    char buf[480];
     int len = snprintf(buf, sizeof(buf),
                        "# xreal_miniplay config\n"
                        "volume=%d\n"
@@ -279,14 +283,15 @@ static void save_config(void) {
                        "distance=%d\n"
                        "screen_width=%d\n"
                        "hfov=%d\n"
-                       "audio_boost=%d\n",
+                       "audio_boost=%d\n"
+                       "audio_delay=%d\n",
                        g_cfg.volume, g_cfg.seek_step,
                        g_cfg.updown_mode ? "volume" : "seek",
                        g_cfg.stretch, g_cfg.rgb565,
                        g_cfg.dof_mode == XREAL_DOF_ANCHOR ? "anchor" :
                        (g_cfg.dof_mode == XREAL_DOF_FOLLOW ? "follow" : "off"),
                        g_cfg.screen_pct, g_cfg.distance_cm,
-                       g_cfg.screen_width_cm, g_cfg.hfov_deg, g_cfg.audio_boost);
+                       g_cfg.screen_width_cm, g_cfg.hfov_deg, g_cfg.audio_boost, g_cfg.audio_delay_ms);
     if (len <= 0) return;
     int fd = open(CONFIG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return;
@@ -924,7 +929,7 @@ static void render_argb_demo(uint32_t *px, int w, int stride_px, int h, int fram
     }
 }
 
-enum { MENU_ITEMS = 10 };
+enum { MENU_ITEMS = 11 };
 
 struct btn_state {
     int fd;
@@ -979,7 +984,7 @@ static void draw_hud(struct display *d, const struct btn_state *b, int volume) {
 }
 
 static void draw_menu(struct display *d, const struct btn_state *b, const struct player_config *cfg) {
-    int w = 860, h = 628;
+    int w = 860, h = 690;
     int x = (d->width - w) / 2, y = (d->height - h) / 2;
     fill_panel(d, x - 4, y - 4, w + 8, h + 8, 200);
     fill_panel(d, x, y, w, h, 22);
@@ -998,7 +1003,8 @@ static void draw_menu(struct display *d, const struct btn_state *b, const struct
     else snprintf(lines[6], sizeof(lines[6]), "SEEK STEP: %ds", cfg->seek_step);
     snprintf(lines[7], sizeof(lines[7]), "ASPECT: %s", cfg->stretch ? "STRETCH" : "FIT");
     snprintf(lines[8], sizeof(lines[8]), "AUDIO BOOST: +%d dB", cfg->audio_boost * 3);
-    snprintf(lines[9], sizeof(lines[9]), "EXIT PLAYER");
+    snprintf(lines[9], sizeof(lines[9]), "AUDIO DELAY: %+d ms", cfg->audio_delay_ms);
+    snprintf(lines[10], sizeof(lines[10]), "EXIT PLAYER");
 
     int row_y = y + 76;
     for (int i = 0; i < MENU_ITEMS; i++) {
@@ -1077,7 +1083,7 @@ static void handle_single_mode_tap(struct btn_state *b) {
         snprintf(b->hud_text, sizeof(b->hud_text), "RECENTERED");
         b->hud_until = now_us() + 1200000LL;
         puts("[menu] RECENTERED");
-    } else if (b->menu_cursor == 9) {
+    } else if (b->menu_cursor == 10) {
         b->menu_open = 0;
         b->menu_edit_vol = 0;
         g_quit = 1;
@@ -1218,6 +1224,12 @@ static void poll_buttons(struct btn_state *b) {
                     } else if (b->menu_cursor == 8) {
                         g_cfg.audio_boost = (g_cfg.audio_boost + (up ? 1 : 4)) % 5;
                         b->vol_changed = 1;
+                    } else if (b->menu_cursor == 9) {
+                        g_cfg.audio_delay_ms += up ? 50 : -50;
+                        if (g_cfg.audio_delay_ms < -1000) g_cfg.audio_delay_ms = -1000;
+                        if (g_cfg.audio_delay_ms > 1000) g_cfg.audio_delay_ms = 1000;
+                        xreal_audio_set_delay_ms(g_cfg.audio_delay_ms);
+                        printf("[menu] audio delay %+d ms\n", g_cfg.audio_delay_ms);
                     }
                     save_config();
                     b->ui_dirty = 1;
@@ -2372,6 +2384,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
 
 int main(int argc, char **argv) {
     load_config();
+    xreal_audio_set_delay_ms(g_cfg.audio_delay_ms);
     g_stretch = g_cfg.stretch;
     g_rgb565 = g_cfg.rgb565;
 

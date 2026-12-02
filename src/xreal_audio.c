@@ -193,6 +193,13 @@ static void sink_reset(struct xreal_audio *a) {
     }
 }
 
+/* user audio delay (player menu AUDIO DELAY): + plays the sound later, - earlier */
+static int g_audio_delay_ms;
+
+void xreal_audio_set_delay_ms(int ms) {
+    __atomic_store_n(&g_audio_delay_ms, ms, __ATOMIC_RELAXED);
+}
+
 static int64_t sink_latency_us(void) {
     static int64_t latency = -1;
     if (latency < 0) {
@@ -237,7 +244,8 @@ static int tick_stream(struct xreal_audio *a, int64_t clock_us) {
     if (__atomic_exchange_n(&a->sink_flush, 0, __ATOMIC_ACQ_REL)) sink_reset(a);
     if (a->sink < 0) return 0;
     int64_t position_us = audio_now_us() - clock_us;
-    int64_t horizon = position_us + sink_latency_us();
+    int64_t horizon = position_us + sink_latency_us() -
+                      (int64_t)__atomic_load_n(&g_audio_delay_ms, __ATOMIC_RELAXED) * 1000;
     for (int rounds = 0; rounds < 64; rounds++) {
         if (a->pcm_read == a->pcm_end) {
             if (a->finished) return 0;

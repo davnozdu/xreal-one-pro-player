@@ -30,7 +30,7 @@ struct scale_job {
 };
 
 struct xreal_scale {
-    int width, output_width;
+    int width, output_width, downscale;
     int pool_ready;
     int stop;
     unsigned generation;
@@ -159,15 +159,25 @@ static void render_band_rgb565(const struct xreal_scale *s, int row_begin, int r
         uint16_t *dst = (uint16_t *)out;
         for (int g = 0; g < groups; g++) {
             struct pixel_group map = s->groups[g];
-            uint8x16_t lsrc = vld1q_u8(luma + map.luma_base);
-            uint8x16_t usrc = vld1q_u8(cb + map.chroma_base);
-            uint8x16_t vsrc = vld1q_u8(cr + map.chroma_base);
-            uint8x16_t yy = vrhaddq_u8(vqtbl1q_u8(lsrc, map.luma_idx0),
-                                       vqtbl1q_u8(lsrc, map.luma_idx1));
-            uint8x16_t uu = vrhaddq_u8(vqtbl1q_u8(usrc, map.chroma_idx0),
-                                       vqtbl1q_u8(usrc, map.chroma_idx1));
-            uint8x16_t vv = vrhaddq_u8(vqtbl1q_u8(vsrc, map.chroma_idx0),
-                                       vqtbl1q_u8(vsrc, map.chroma_idx1));
+            uint8x16_t yy, uu, vv;
+            if (s->downscale) {
+                const uint8_t *lp = luma + map.luma_base;
+                const uint8_t *up = cb + map.chroma_base;
+                const uint8_t *vp = cr + map.chroma_base;
+                uint8x16x4_t lsrc = {{vld1q_u8(lp), vld1q_u8(lp + 16), vld1q_u8(lp + 32), vld1q_u8(lp + 48)}};
+                uint8x16x2_t usrc = {{vld1q_u8(up), vld1q_u8(up + 16)}};
+                uint8x16x2_t vsrc = {{vld1q_u8(vp), vld1q_u8(vp + 16)}};
+                yy = vrhaddq_u8(vqtbl4q_u8(lsrc, map.luma_idx0), vqtbl4q_u8(lsrc, map.luma_idx1));
+                uu = vrhaddq_u8(vqtbl2q_u8(usrc, map.chroma_idx0), vqtbl2q_u8(usrc, map.chroma_idx1));
+                vv = vrhaddq_u8(vqtbl2q_u8(vsrc, map.chroma_idx0), vqtbl2q_u8(vsrc, map.chroma_idx1));
+            } else {
+                uint8x16_t lsrc = vld1q_u8(luma + map.luma_base);
+                uint8x16_t usrc = vld1q_u8(cb + map.chroma_base);
+                uint8x16_t vsrc = vld1q_u8(cr + map.chroma_base);
+                yy = vrhaddq_u8(vqtbl1q_u8(lsrc, map.luma_idx0), vqtbl1q_u8(lsrc, map.luma_idx1));
+                uu = vrhaddq_u8(vqtbl1q_u8(usrc, map.chroma_idx0), vqtbl1q_u8(usrc, map.chroma_idx1));
+                vv = vrhaddq_u8(vqtbl1q_u8(vsrc, map.chroma_idx0), vqtbl1q_u8(vsrc, map.chroma_idx1));
+            }
             vst1q_u16(dst,     to_rgb565(vget_low_u8(yy),  vget_low_u8(uu),  vget_low_u8(vv),  m, dith));
             vst1q_u16(dst + 8, to_rgb565(vget_high_u8(yy), vget_high_u8(uu), vget_high_u8(vv), m, dith));
             dst += 16;
@@ -235,15 +245,25 @@ static void render_band_rgb565_clipped(const struct xreal_scale *s, int row_begi
         for (int g = g_first; g < g_last; g++) {
             int gx0 = dst_x + g * 16;
             struct pixel_group map = s->groups[g];
-            uint8x16_t lsrc = vld1q_u8(luma + map.luma_base);
-            uint8x16_t usrc = vld1q_u8(cb + map.chroma_base);
-            uint8x16_t vsrc = vld1q_u8(cr + map.chroma_base);
-            uint8x16_t yy = vrhaddq_u8(vqtbl1q_u8(lsrc, map.luma_idx0),
-                                       vqtbl1q_u8(lsrc, map.luma_idx1));
-            uint8x16_t uu = vrhaddq_u8(vqtbl1q_u8(usrc, map.chroma_idx0),
-                                       vqtbl1q_u8(usrc, map.chroma_idx1));
-            uint8x16_t vv = vrhaddq_u8(vqtbl1q_u8(vsrc, map.chroma_idx0),
-                                       vqtbl1q_u8(vsrc, map.chroma_idx1));
+            uint8x16_t yy, uu, vv;
+            if (s->downscale) {
+                const uint8_t *lp = luma + map.luma_base;
+                const uint8_t *up = cb + map.chroma_base;
+                const uint8_t *vp = cr + map.chroma_base;
+                uint8x16x4_t lsrc = {{vld1q_u8(lp), vld1q_u8(lp + 16), vld1q_u8(lp + 32), vld1q_u8(lp + 48)}};
+                uint8x16x2_t usrc = {{vld1q_u8(up), vld1q_u8(up + 16)}};
+                uint8x16x2_t vsrc = {{vld1q_u8(vp), vld1q_u8(vp + 16)}};
+                yy = vrhaddq_u8(vqtbl4q_u8(lsrc, map.luma_idx0), vqtbl4q_u8(lsrc, map.luma_idx1));
+                uu = vrhaddq_u8(vqtbl2q_u8(usrc, map.chroma_idx0), vqtbl2q_u8(usrc, map.chroma_idx1));
+                vv = vrhaddq_u8(vqtbl2q_u8(vsrc, map.chroma_idx0), vqtbl2q_u8(vsrc, map.chroma_idx1));
+            } else {
+                uint8x16_t lsrc = vld1q_u8(luma + map.luma_base);
+                uint8x16_t usrc = vld1q_u8(cb + map.chroma_base);
+                uint8x16_t vsrc = vld1q_u8(cr + map.chroma_base);
+                yy = vrhaddq_u8(vqtbl1q_u8(lsrc, map.luma_idx0), vqtbl1q_u8(lsrc, map.luma_idx1));
+                uu = vrhaddq_u8(vqtbl1q_u8(usrc, map.chroma_idx0), vqtbl1q_u8(usrc, map.chroma_idx1));
+                vv = vrhaddq_u8(vqtbl1q_u8(vsrc, map.chroma_idx0), vqtbl1q_u8(vsrc, map.chroma_idx1));
+            }
             uint16x8_t p0 = to_rgb565(vget_low_u8(yy),  vget_low_u8(uu),  vget_low_u8(vv),  m, dith);
             uint16x8_t p1 = to_rgb565(vget_high_u8(yy), vget_high_u8(uu), vget_high_u8(vv), m, dith);
             if (gx0 >= 0 && gx0 + 16 <= fb_w) {
@@ -339,15 +359,25 @@ static void render_band(const struct xreal_scale *s, int row_begin, int row_end)
         uint8_t *dst = out;
         for (int g = 0; g < groups; g++) {
             struct pixel_group map = s->groups[g];
-            uint8x16_t lsrc = vld1q_u8(luma + map.luma_base);
-            uint8x16_t usrc = vld1q_u8(cb + map.chroma_base);
-            uint8x16_t vsrc = vld1q_u8(cr + map.chroma_base);
-            uint8x16_t yy = vrhaddq_u8(vqtbl1q_u8(lsrc, map.luma_idx0),
-                                       vqtbl1q_u8(lsrc, map.luma_idx1));
-            uint8x16_t uu = vrhaddq_u8(vqtbl1q_u8(usrc, map.chroma_idx0),
-                                       vqtbl1q_u8(usrc, map.chroma_idx1));
-            uint8x16_t vv = vrhaddq_u8(vqtbl1q_u8(vsrc, map.chroma_idx0),
-                                       vqtbl1q_u8(vsrc, map.chroma_idx1));
+            uint8x16_t yy, uu, vv;
+            if (s->downscale) {
+                const uint8_t *lp = luma + map.luma_base;
+                const uint8_t *up = cb + map.chroma_base;
+                const uint8_t *vp = cr + map.chroma_base;
+                uint8x16x4_t lsrc = {{vld1q_u8(lp), vld1q_u8(lp + 16), vld1q_u8(lp + 32), vld1q_u8(lp + 48)}};
+                uint8x16x2_t usrc = {{vld1q_u8(up), vld1q_u8(up + 16)}};
+                uint8x16x2_t vsrc = {{vld1q_u8(vp), vld1q_u8(vp + 16)}};
+                yy = vrhaddq_u8(vqtbl4q_u8(lsrc, map.luma_idx0), vqtbl4q_u8(lsrc, map.luma_idx1));
+                uu = vrhaddq_u8(vqtbl2q_u8(usrc, map.chroma_idx0), vqtbl2q_u8(usrc, map.chroma_idx1));
+                vv = vrhaddq_u8(vqtbl2q_u8(vsrc, map.chroma_idx0), vqtbl2q_u8(vsrc, map.chroma_idx1));
+            } else {
+                uint8x16_t lsrc = vld1q_u8(luma + map.luma_base);
+                uint8x16_t usrc = vld1q_u8(cb + map.chroma_base);
+                uint8x16_t vsrc = vld1q_u8(cr + map.chroma_base);
+                yy = vrhaddq_u8(vqtbl1q_u8(lsrc, map.luma_idx0), vqtbl1q_u8(lsrc, map.luma_idx1));
+                uu = vrhaddq_u8(vqtbl1q_u8(usrc, map.chroma_idx0), vqtbl1q_u8(usrc, map.chroma_idx1));
+                vv = vrhaddq_u8(vqtbl1q_u8(vsrc, map.chroma_idx0), vqtbl1q_u8(vsrc, map.chroma_idx1));
+            }
             uint8x8x4_t lo = to_bgra(vget_low_u8(yy), vget_low_u8(uu), vget_low_u8(vv), m);
             uint8x8x4_t hi = to_bgra(vget_high_u8(yy), vget_high_u8(uu), vget_high_u8(vv), m);
             vst4_u8(dst, lo);
@@ -447,8 +477,8 @@ static inline void bilinear_pair(int col, int src_len, int dst_len, int *x0, int
     }
 }
 
-static inline uint8_t clamp_u8_15(int v) {
-    return (uint8_t)(v < 0 ? 0 : (v > 15 ? 15 : v));
+static inline uint8_t clamp_u8_max(int v, int max_v) {
+    return (uint8_t)(v < 0 ? 0 : (v > max_v ? max_v : v));
 }
 
 static struct xreal_scale *make_scale(int width, int out_width) {
@@ -457,6 +487,9 @@ static struct xreal_scale *make_scale(int width, int out_width) {
     if (!s) return NULL;
     s->width = width;
     s->output_width = out_width;
+    s->downscale = width > out_width;
+    int luma_win = s->downscale ? 64 : 16;
+    int chroma_win = s->downscale ? 32 : 16;
     int chroma_width = (width + 1) / 2;
     for (int g = 0; g < groups; g++) {
         int lx0[16], lx1[16], cx0[16], cx1[16];
@@ -466,17 +499,17 @@ static struct xreal_scale *make_scale(int width, int out_width) {
             bilinear_pair(col, chroma_width, out_width, &cx0[i], &cx1[i]);
         }
         int luma_base = lx0[0];
-        if (luma_base > width - 16) luma_base = width - 16;
+        if (luma_base > width - luma_win) luma_base = width - luma_win;
         if (luma_base < 0) luma_base = 0;
         int chroma_base = cx0[0];
-        if (chroma_base > chroma_width - 16) chroma_base = chroma_width - 16;
+        if (chroma_base > chroma_width - chroma_win) chroma_base = chroma_width - chroma_win;
         if (chroma_base < 0) chroma_base = 0;
         uint8_t l0[16], l1[16], c0[16], c1[16];
         for (int i = 0; i < 16; i++) {
-            l0[i] = clamp_u8_15(lx0[i] - luma_base);
-            l1[i] = clamp_u8_15(lx1[i] - luma_base);
-            c0[i] = clamp_u8_15(cx0[i] - chroma_base);
-            c1[i] = clamp_u8_15(cx1[i] - chroma_base);
+            l0[i] = clamp_u8_max(lx0[i] - luma_base, luma_win - 1);
+            l1[i] = clamp_u8_max(lx1[i] - luma_base, luma_win - 1);
+            c0[i] = clamp_u8_max(cx0[i] - chroma_base, chroma_win - 1);
+            c1[i] = clamp_u8_max(cx1[i] - chroma_base, chroma_win - 1);
         }
         s->groups[g] = (struct pixel_group){
             vld1q_u8(l0), vld1q_u8(l1), vld1q_u8(c0), vld1q_u8(c1), luma_base, chroma_base,
@@ -542,7 +575,8 @@ static int run_scale_job_ex(struct xreal_scale **scaler, const AVFrame *f, uint8
                             int dst_stride, int width, int height, int rgb565,
                             int clipped, int dst_x, int dst_y, int fb_w, int fb_h) {
     if ((f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P) ||
-        f->width < 32 || f->width > 1920 || f->width > width || f->height > height || width % 16) {
+        f->width < 32 || f->width > 1920 || width < 64 || height < 36 || width % 16 ||
+        (f->width > width && (f->width < 64 || f->width > width * 3))) {
         return 0;
     }
     if (f->colorspace != AVCOL_SPC_BT709 && f->colorspace != AVCOL_SPC_UNSPECIFIED &&

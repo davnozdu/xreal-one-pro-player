@@ -382,12 +382,13 @@ static void load_online_gyro_bias(struct imu_shm *shm) {
     }
 }
 
-/* Returns 1 only if pilot is running and NOT stopped (SIGSTOP by xreal_plex puts it in 'T'). */
-static int pilot_is_active(void) {
+/* Returns pilot pid if found; sets *stopped = 1 if pilot is in 'T' (SIGSTOP). */
+static pid_t find_pilot_state(int *stopped) {
+    *stopped = 0;
     DIR *d = opendir("/proc");
     if (!d) return 0;
     struct dirent *e;
-    int active = 0;
+    pid_t found = 0;
     while ((e = readdir(d)) != NULL) {
         if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
         char path[64], comm[32] = "";
@@ -397,21 +398,22 @@ static int pilot_is_active(void) {
         int match = fgets(comm, sizeof(comm), f) && strcmp(comm, "pilot\n") == 0;
         fclose(f);
         if (!match) continue;
+        found = (pid_t)strtol(e->d_name, NULL, 10);
         snprintf(path, sizeof(path), "/proc/%.20s/stat", e->d_name);
         f = fopen(path, "r");
         if (f) {
             char statline[256] = "";
             if (fgets(statline, sizeof(statline), f)) {
                 char *rp = strrchr(statline, ')');
-                if (rp && rp[1] == ' ' && rp[2] != 'T' && rp[2] != 't' && rp[2] != 'Z')
-                    active = 1;
+                if (rp && rp[1] == ' ' && (rp[2] == 'T' || rp[2] == 't' || rp[2] == 'Z'))
+                    *stopped = 1;
             }
             fclose(f);
         }
         break;
     }
     closedir(d);
-    return active;
+    return found;
 }
 
 static void write_sysfs(const char *dir, const char *rel, const char *val) {
@@ -566,20 +568,40 @@ static void run_imu_child(struct imu_shm *shm) {
     signal(SIGTERM, SIG_DFL);
     load_online_gyro_bias(shm);
 
-    if (!pilot_is_active()) {
+    int pilot_stopped = 0;
+    pid_t pilot_pid = find_pilot_state(&pilot_stopped);
+    pid_t resumed_pilot = 0;
+    if (pilot_pid <= 0 || pilot_stopped) {
         if (run_direct_iio(shm) == 0) _exit(0);
+        /* Pilot holds /dev/icm45600_* open while SIGSTOPped (EBUSY). Temporarily
+         * resume pilot so libimu.so receives live 1 kHz IMU, then re-stop on exit. */
+        if (pilot_pid > 0 && pilot_stopped && kill(pilot_pid, SIGCONT) == 0) {
+            resumed_pilot = pilot_pid;
+            printf("[imu] resumed stopped pilot (pid %d) for live IMU\n", (int)pilot_pid);
+            fflush(stdout);
+            usleep(100000);
+        }
     }
 
     void *lib = dlopen("/lib/libimu.so", RTLD_LAZY);
-    if (!lib) _exit(1);
+    if (!lib) {
+        if (resumed_pilot > 0) kill(resumed_pilot, SIGSTOP);
+        _exit(1);
+    }
 
     int (*set_cb_eis)(void (*)(const void *, int)) = dlsym(lib, "NRImuSetCallback_EIS");
     int (*set_cb)(void (*)(const void *, int))     = dlsym(lib, "NRImuSetCallback");
     int (*start)(void) = dlsym(lib, "NRImuStart");
     int (*stop)(void)  = dlsym(lib, "NRImuStop");
-    if ((!set_cb_eis && !set_cb) || !start || !stop) _exit(2);
+    if ((!set_cb_eis && !set_cb) || !start || !stop) {
+        if (resumed_pilot > 0) kill(resumed_pilot, SIGSTOP);
+        _exit(2);
+    }
 
-    if (start() != 0) _exit(3);
+    if (start() != 0) {
+        if (resumed_pilot > 0) kill(resumed_pilot, SIGSTOP);
+        _exit(3);
+    }
     __atomic_store_n(&shm->ready, 1, __ATOMIC_RELEASE);
 
     int subscribed = 0;
@@ -597,6 +619,7 @@ static void run_imu_child(struct imu_shm *shm) {
     if (set_cb_eis) set_cb_eis(NULL);
     if (set_cb)     set_cb(NULL);
     stop();
+    if (resumed_pilot > 0) kill(resumed_pilot, SIGSTOP);
     _exit(0);
 }
 

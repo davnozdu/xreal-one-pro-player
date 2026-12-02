@@ -1981,12 +1981,16 @@ static void *present_video_thread(void *opaque) {
                 if (image->buffer >= 0 && had_overlay && !overlay)
                     airmouse_send("refresh");   /* a still screen keeps the menu's trace: ask for a frame */
                 had_overlay = overlay;
-                int stereo_dx = (image->buffer < 0 && !d->planar && d->num_buffers >= 2)
+                /* Per-eye stereo needs 4 buffers (dedicated ping-pong pair per eye: 0/1 for
+                 * left, 2/3 for right) so we never overwrite a buffer VO is scanning out. */
+                int stereo_dx = (image->buffer < 0 && !d->planar && d->num_buffers >= 4)
                     ? stereo_disparity_px(config.distance_cm) : 0;
                 int rc = 0;
                 if (stereo_dx > 0) {
-                    int b_left = (d->current + 1) % d->num_buffers;
-                    int b_right = (b_left + 1) % d->num_buffers;
+                    static int stereo_parity;
+                    int b_left = stereo_parity;
+                    int b_right = 2 + stereo_parity;
+                    stereo_parity ^= 1;
                     /* Left eye (send eye=1): shift right by +stereo_dx */
                     d->current = b_left;
                     compose_video(d, image, dx + stereo_dx, dy);

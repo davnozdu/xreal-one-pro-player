@@ -200,6 +200,7 @@ void xreal_audio_set_delay_ms(int ms) {
     __atomic_store_n(&g_audio_delay_ms, ms, __ATOMIC_RELAXED);
 }
 
+
 static int64_t sink_latency_us(void) {
     static int64_t latency = -1;
     if (latency < 0) {
@@ -585,6 +586,10 @@ static void *interrupt_output(void *opaque) {
             __atomic_store_n(&audio->gain, request.gain, __ATOMIC_RELAXED);
             continue;
         }
+        if (request.volume == -3) {   /* AUDIO DELAY from the player's menu (ms in .gain) */
+            xreal_audio_set_delay_ms(request.gain);
+            continue;
+        }
         pthread_mutex_lock(&audio->output_lock);
         if (request.volume >= 0) {
             audio->volume = request.volume;
@@ -804,8 +809,15 @@ void xreal_audio_release_source(struct xreal_audio_worker *worker) {
     (void)write_all(worker->control, &command, sizeof(command));
 }
 
+/* the worker is its own process: a change from the menu goes over its urgent pipe */
+void xreal_audio_send_delay(const struct xreal_audio_worker *worker, int ms) {
+    if (worker->urgent < 0) return;
+    struct audio_interrupt request = {.volume = -3, .gain = ms};
+    (void)write_all(worker->urgent, &request, sizeof(request));
+}
+
 void xreal_audio_set_gain(const struct xreal_audio_worker *worker, int gain) {
-    if (worker->urgent < 0 || gain < 0 || gain > 2) return;
+    if (worker->urgent < 0 || gain < 0 || gain > 4) return;   /* the menu's 5 steps, +0..+12 dB */
     struct audio_interrupt request = {.volume = -2, .gain = gain};
     (void)write_all(worker->urgent, &request, sizeof(request));
 }

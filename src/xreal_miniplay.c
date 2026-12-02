@@ -1229,6 +1229,7 @@ static void poll_buttons(struct btn_state *b) {
                         if (g_cfg.audio_delay_ms < -1000) g_cfg.audio_delay_ms = -1000;
                         if (g_cfg.audio_delay_ms > 1000) g_cfg.audio_delay_ms = 1000;
                         xreal_audio_set_delay_ms(g_cfg.audio_delay_ms);
+                        b->vol_changed = 1;   /* sends it to the audio worker */
                         printf("[menu] audio delay %+d ms\n", g_cfg.audio_delay_ms);
                     }
                     save_config();
@@ -1984,6 +1985,7 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
             p->buttons->vol_changed = 0;
             (void)audio_volume(&p->audio, g_cfg.volume);
             if (!g_no_audio) xreal_audio_set_gain(&p->audio, g_cfg.audio_boost);
+            if (!g_no_audio) xreal_audio_send_delay(&p->audio, g_cfg.audio_delay_ms);
         }
         if (p->buttons->paused) {
             if (!p->paused_at_us) {

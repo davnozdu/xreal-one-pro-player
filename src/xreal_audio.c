@@ -215,8 +215,11 @@ static int64_t sink_latency_us(void) {
             long lead = 100;   /* xreal_audiod's default */
             FILE *f = fopen("/usrdata/opt/var/audiod-lead-ms", "r");
             if (f) {
-                long v = 0;
-                if (fscanf(f, "%ld", &v) == 1 && v >= 20 && v <= 3000) lead = v;
+                char line[16];
+                if (fgets(line, sizeof(line), f)) {
+                    long v = strtol(line, NULL, 10);
+                    if (v >= 20 && v <= 3000) lead = v;
+                }
                 fclose(f);
             }
             latency = (lead + 60) * 1000LL;

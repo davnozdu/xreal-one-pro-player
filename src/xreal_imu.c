@@ -117,12 +117,12 @@ static inline double dclamp(double x, double lo, double hi) {
  * Pilot runs an EKF; this is the same behaviour as a complementary filter.
  */
 #define LPF_HZ             50.0
-#define STATIC_PTP_DPS     (0.03 * 180.0 / 3.14159265358979323846)
+#define STATIC_PTP_DPS     2.5
 #define GRAVITY_STILL_G    (0.2 / 9.81)
 #define GRAVITY_MOVING_G   (0.5 / 9.81)
 #define GRAVITY_TAU_STILL  1.0
 #define GRAVITY_TAU_MOVING 4.0
-#define BIAS_TAU_S         2.0
+#define BIAS_TAU_S         1.5
 
 static void quat_normalize(double *q) {
     double n = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
@@ -216,7 +216,7 @@ static void process_imu_sample(uint64_t ts_ns, int32_t raw_gx, int32_t raw_gy, i
         for (int i = 0; i < 3; i++) {
             double mean = g_win_sum[i] / STATIC_WINDOW;
             if (g_win_max[i] - g_win_min[i] > STATIC_PTP_DPS ||
-                dabs(mean - (g_bias_valid ? g_bias[i] : 0.0)) > (g_bias_valid ? 1.0 : 5.0)) still = 0;
+                dabs(mean - (g_bias_valid ? g_bias[i] : 0.0)) > (g_bias_valid ? 2.0 : 5.0)) still = 0;
         }
         if (still) {
             const double window_s = dt > 0.0 ? dt * STATIC_WINDOW : 0.1;
@@ -333,53 +333,6 @@ static void publish_shm(struct imu_shm *shm) {
     shm->pitch_rate = g_pitch_rate;
     shm->sample_us = imu_now_us();
     __atomic_store_n(&shm->seq, s + 2, __ATOMIC_RELEASE);
-}
-
-/* Seed initial gyro bias from the glasses' online temperature calibration table
- * (/usrdata/online_calibration/gyro_bias_drift_normal.json, rad/s in sensor frame). */
-static void load_online_gyro_bias(struct imu_shm *shm) {
-    FILE *f = fopen("/usrdata/online_calibration/gyro_bias_drift_normal.json", "r");
-    if (!f) return;
-    char *buf = malloc(65536);
-    if (!buf) { fclose(f); return; }
-    size_t n = 0;
-    while (n + 1 < 65536 && fgets(buf + n, (int)(65536 - n), f)) n += strlen(buf + n);
-    fclose(f);
-    buf[n] = '\0';
-
-    double best_diff = 1e9, best_b[3] = {0.0, 0.0, 0.0};
-    int found = 0;
-    const char *p = buf;
-    while ((p = strstr(p, "\"bias\":[")) != NULL) {
-        p += 8;
-        char *e1 = NULL, *e2 = NULL, *e3 = NULL;
-        double b0 = strtod(p, &e1);
-        if (!e1 || *e1 != ',') continue;
-        double b1 = strtod(e1 + 1, &e2);
-        if (!e2 || *e2 != ',') continue;
-        double b2 = strtod(e2 + 1, &e3);
-        const char *tp = strstr(e3 ? e3 : p, "\"temp\":");
-        if (!tp) break;
-        double temp = strtod(tp + 7, NULL);
-        double diff = dabs(temp - 32.0);
-        if (diff < best_diff) {
-            best_diff = diff;
-            best_b[0] = b0; best_b[1] = b1; best_b[2] = b2;
-            found = 1;
-        }
-        p = tp + 7;
-    }
-    free(buf);
-    if (found) {
-        const double deg = 180.0 / 3.14159265358979323846;
-        /* sensor -> FLU: (-by, bx, bz) */
-        g_bias[0] = dclamp(-best_b[1] * deg, -5.0, 5.0);
-        g_bias[1] = dclamp( best_b[0] * deg, -5.0, 5.0);
-        g_bias[2] = dclamp( best_b[2] * deg, -5.0, 5.0);
-        if (shm) {
-            for (int i = 0; i < 3; i++) shm->dbg_bias[i] = g_bias[i];
-        }
-    }
 }
 
 /* Returns pilot pid if found; sets *stopped = 1 if pilot is in 'T' (SIGSTOP). */
@@ -566,7 +519,6 @@ static void run_imu_child(struct imu_shm *shm) {
     g_child_shm = shm;
     signal(SIGINT, SIG_IGN);
     signal(SIGTERM, SIG_DFL);
-    load_online_gyro_bias(shm);
 
     int pilot_stopped = 0;
     pid_t pilot_pid = find_pilot_state(&pilot_stopped);

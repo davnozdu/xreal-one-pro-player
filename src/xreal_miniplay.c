@@ -1774,16 +1774,14 @@ static void screen_size(const struct display *d, int *w, int *h) {
     double depth = g_cfg.distance_cm / 100.0;
     if (depth < 1.0) depth = 1.0;
     double scale = (4.0 / depth) * tan(half_fov * factor) / tan(half_fov);
-    double max_scale = g_direct ? 1.0 : 1.5;
-    if (scale > max_scale) scale = max_scale;
+    /* Keep scaled image within panel bounds so 1080p CPU scaling never exceeds 1920x1080. */
+    if (scale > 1.0) scale = 1.0;
     *w = ((int)(d->width * scale) + 8) & ~15;
     *h = ((int)(d->height * scale) + 1) & ~1;
     if (*w < 64) *w = 64;
     if (*h < 36) *h = 36;
-    if (g_direct) {
-        if (*w > d->width) *w = d->width;
-        if (*h > d->height) *h = d->height;
-    }
+    if (*w > d->width) *w = d->width;
+    if (*h > d->height) *h = d->height;
 }
 
 /* Firmware optical calibration (direct-gdc-imu.md): IPD = 64.43 mm, fx = 2485.2 px.

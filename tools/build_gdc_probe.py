@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Cross-builder for tools/gdc_probe targeting XREAL One Pro (aarch64 glibc 2.25)."""
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -58,7 +59,7 @@ def make_stub(out_dir: Path, soname: str, version: str, symbols: list[str]) -> N
 
 
 def main() -> None:
-    out = ROOT / 'gdc_probe'
+    targets = sys.argv[1:] or ['gdc_probe', 'vo120_probe']
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
         stubs = td_path / 'stubs'
@@ -67,19 +68,21 @@ def main() -> None:
             make_stub(stubs, soname, ver, syms)
         crt = td_path / 'crt_start.c'
         crt.write_text(CRT_START)
-        subprocess.run([
-            CLANG, '--target=aarch64-linux-gnu', '-std=gnu17', '-O2', '-nostdlib',
-            '-ffreestanding', f'--ld-path={LLD}', '-Wall', '-Wextra', '-Werror',
-            '-mcpu=cortex-a53', '-mfix-cortex-a53-835769', '-Wl,--fix-cortex-a53-843419',
-            '-Wl,--dynamic-linker,/lib/ld-linux-aarch64.so.1',
-            '-Wl,--disable-new-dtags,-rpath,/usrdata/pilot/bin:/lib:/usr/lib',
-            '-Wl,--no-undefined',
-            str(crt), str(ROOT / 'gdc_probe.c'),
-            '-L', str(stubs),
-            *[f'-l:{soname}' for soname, _, _ in STUBS],
-            '-o', str(out),
-        ], check=True)
-    print(f'Built {out} ({out.stat().st_size} bytes)')
+        for name in targets:
+            out = ROOT / name
+            subprocess.run([
+                CLANG, '--target=aarch64-linux-gnu', '-std=gnu17', '-O2', '-nostdlib',
+                '-ffreestanding', f'--ld-path={LLD}', '-Wall', '-Wextra', '-Werror',
+                '-mcpu=cortex-a53', '-mfix-cortex-a53-835769', '-Wl,--fix-cortex-a53-843419',
+                '-Wl,--dynamic-linker,/lib/ld-linux-aarch64.so.1',
+                '-Wl,--disable-new-dtags,-rpath,/usrdata/pilot/bin:/lib:/usr/lib',
+                '-Wl,--no-undefined',
+                str(crt), str(ROOT / f'{name}.c'),
+                '-L', str(stubs),
+                *[f'-l:{soname}' for soname, _, _ in STUBS],
+                '-o', str(out),
+            ], check=True)
+            print(f'Built {out} ({out.stat().st_size} bytes)')
 
 
 if __name__ == '__main__':

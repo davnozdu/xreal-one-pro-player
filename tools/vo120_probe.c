@@ -36,12 +36,12 @@ enum {
 struct display_frame {
     uint32_t width, height, format, stride, size, block, pool;
     uint8_t  driver_data0[0x5c - 0x1c];
-    uint32_t plane_stride;
-    uint8_t  driver_data1[0xf8 - 0x60];
-    uint64_t phys_addr;
-    uint8_t  driver_data2[0x120 - 0x100];
-    void    *pixels;
-    uint8_t  driver_data3[0x2a8 - 0x128];
+    uint32_t plane_stride[3];
+    uint8_t  driver_data1[0xf0 - 0x68];
+    uint64_t phys_addr[3];
+    uint8_t  driver_data2[0x120 - 0x108];
+    void    *pixels[3];
+    uint8_t  driver_data3[0x2a8 - 0x138];
 };
 
 struct display_pool_config {
@@ -51,6 +51,8 @@ struct display_pool_config {
     char     mmz_name[24];
 };
 
+_Static_assert(offsetof(struct display_frame, plane_stride) == 0x5c, "plane_stride offset");
+_Static_assert(offsetof(struct display_frame, phys_addr) == 0xf0, "phys_addr offset");
 _Static_assert(offsetof(struct display_frame, pixels) == 0x120, "pixels offset");
 _Static_assert(sizeof(struct display_frame) == 0x2a8, "frame size");
 _Static_assert(sizeof(struct display_pool_config) == 40, "pool size");
@@ -148,15 +150,25 @@ int main(int argc, char **argv) {
         frames[i].stride = OLED_W;
         frames[i].size = fbytes;
         frames[i].pool = (uint32_t)pool;
-        if (alloc_frame(&frames[i]) != 0) {
-            printf("alloc_frame %d failed\n", i);
+        if (alloc_frame(&frames[i]) != 0 || !frames[i].pixels[0] || !frames[i].phys_addr[0]) {
+            printf("alloc_frame %d failed (virt=%p phys=0x%llx)\n",
+                   i, frames[i].pixels[0], (unsigned long long)frames[i].phys_addr[0]);
             return 4;
         }
         if (use_yuv) {
-            fill_yuv_bars((uint8_t *)frames[i].pixels, i);
+            uint32_t y_bytes = OLED_W * OLED_H;
+            uint32_t uv_bytes = (OLED_W / 2) * (OLED_H / 2);
+            frames[i].plane_stride[0] = OLED_W;
+            frames[i].plane_stride[1] = OLED_W / 2;
+            frames[i].plane_stride[2] = OLED_W / 2;
+            frames[i].phys_addr[1] = frames[i].phys_addr[0] + y_bytes;
+            frames[i].phys_addr[2] = frames[i].phys_addr[0] + y_bytes + uv_bytes;
+            frames[i].pixels[1] = (uint8_t *)frames[i].pixels[0] + y_bytes;
+            frames[i].pixels[2] = (uint8_t *)frames[i].pixels[0] + y_bytes + uv_bytes;
+            fill_yuv_bars((uint8_t *)frames[i].pixels[0], i);
         } else {
-            frames[i].plane_stride = ((OLED_W * 2u) + 127u) & ~127u;
-            fill_rgb565_bars((uint16_t *)frames[i].pixels, i);
+            frames[i].plane_stride[0] = ((OLED_W * 2u) + 127u) & ~127u;
+            fill_rgb565_bars((uint16_t *)frames[i].pixels[0], i);
         }
     }
 

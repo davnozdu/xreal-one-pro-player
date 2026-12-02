@@ -1591,6 +1591,7 @@ static int open_video(struct video *v, const char *path, int prefer_hardware, in
                       int *stream_retry) {
     if (xreal_open_media(&v->format, path, 0) < 0 ||
         avformat_find_stream_info(v->format, NULL) < 0) return -1;
+    printf("[t %lld] video stream opened\n", (long long)(now_us() / 1000));
     const AVCodec *decoder = NULL;
     int index = av_find_best_stream(v->format, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     if (index < 0) return -1;
@@ -2539,6 +2540,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             if (dt > interval + interval / 2) dt_spikes++;
         }
         last_rendered_at = submitted_at;
+        if (!p->have_frame) { printf("[t %lld] first picture on screen\n", (long long)(now_us() / 1000)); fflush(stdout); }
         p->have_frame = 1;
         p->stream_position = pts >= 0 ? pts : 0;
         p->stream_width = v->frame->width;
@@ -2591,6 +2593,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
 }
 
 int main(int argc, char **argv) {
+    printf("[t %lld] player start\n", (long long)(now_us() / 1000));
     load_config();
     xreal_audio_set_delay_ms(g_cfg.audio_delay_ms);
     g_stretch = g_cfg.stretch;

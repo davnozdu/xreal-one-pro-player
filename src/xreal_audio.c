@@ -152,7 +152,12 @@ static int open_source(struct xreal_audio *a, const char *path, int track) {
     if (!a->codec || !a->packet || !a->frame ||
         avcodec_parameters_to_context(a->codec, a->stream->codecpar) < 0 ||
         avcodec_open2(a->codec, decoder, NULL) < 0) goto fail;
-    printf("Audio ready: stream %d, 48 kHz stereo via XREAL audio service\n", index);
+    {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        printf("[t %lld] Audio ready: stream %d, 48 kHz stereo via XREAL audio service\n",
+               (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000, index);
+    }
     fflush(stdout);
     return 1;
 

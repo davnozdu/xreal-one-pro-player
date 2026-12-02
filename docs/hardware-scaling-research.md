@@ -80,3 +80,38 @@
 - После `05107c9` (`vqtbl4q_u8` / `vqtbl2q_u8` на 4 потоках): тормоза исчезли, ~2–3 мс на масштабирование, но:
   - всё ещё выполняется полный пайплайн на CPU: копия VDEC MMZ → RAM (3.1 МБ) + 4 потока YUV→RGB565 (4.1 МБ) + `compose_video` копия (4.1 МБ) + `flush_cache` (4.1 МБ) = **~15 МБ DDR-трафика на каждый кадр**;
   - при 4 активных потоках ощутима нагрузка на SoC и нагрев.
+
+---
+
+## 4. Масштабирование силами VO и блок `mvscaler` (проверено 2026-12-02, второй системой)
+
+Пробники: `tools/vo_scale_probe.c`, `tools/mvscaler_probe.c` (сборка: `python3 tools/build_gdc_probe.py vo_scale_probe mvscaler_probe`).
+
+### 4.1. Почему зависают VO-пробники (важно для всех экспериментов)
+- `/dev/vo`, `/dev/ar_vb`, `/dev/mvscaler_server` и т. д. — это **CUSE-устройства**, их обслуживает процесс `mpp_service.app` (`/usr/lib/libmpp_service.so`).
+- Если `mpp_service` падает (в `dmesg`: `rpc_rpc_main ... unhandled level 2 translation fault`), **любой клиент VO навсегда виснет** в `request_wait_answer` (состояние `D` после `kill -9`). Помогает только переподключение очков.
+- Именно это случилось с первым `/tmp/vo_scale_probe`: висящий процесс в `D` = упавший `mpp_service`.
+
+### 4.2. VO: окно канала меньше слоя
+- Если прямоугольник канала (`AR_MPI_VO_SetChnAttr`: `{priority, x, y, w, h, ...}`) не совпадает с размером слоя, VO отказывается от прямого вывода (bypass) и включает **fusion** — композицию через GE2D.
+- В режиме памяти **LOW** fusion запрещён: `fusion_check_bypass` → `ar_bug_on("low memory mode must be bypass!")`, строка 1342 → **`mpp_service` падает**.
+- Режим памяти = `AR_MPI_VO_SetVideoLayerAttr` `attr+0x64` (0 = DEFAULT, 1 = LOW). Плеер, `vo120_probe` и `libdisplayservice` (`enable_osd_vo_layer`) ставят 1.
+- Режим **фиксируется для пары (устройство, слой) при первом включении слоя после загрузки** (`set_fusion_server_memory_mode` игнорируется, когда fusion-сервер уже запущен). Pilot включает слои 1/17 в LOW → **на слоях 1/17 масштабирование невозможно**, какой бы `attr+0x64` ни передавать.
+- Слой 2/18 в DEFAULT (+ `vbtool down 6`, 78 МБ MMZ свободно): `EnableVideoLayer` возвращает 0, затем `mpp_service` падает в `ar_dma_malloc` (`ion_api.c`) — fusion в DEFAULT нужно больше DMA/CMA, чем есть (`CmaTotal: 16 MB`). Без изменения ядра/dtb путь закрыт.
+- **Не делать:** `SetChnAttr` с размером, отличным от размера слоя, на включённом слое; повторять опыты с режимом памяти слоя.
+
+### 4.3. `mvscaler` (`/usr/lib/libmpi_mvscaler.so`, `/dev/mvscaler_server`)
+- Два аппаратных блока MVSCALER0/1 (IRQ 106/107), API: `AR_MPI_MVSCALER_Init/CropResize/Exit`. Перед `libmpi_mvscaler.so` нужно загрузить `libhal_mvscaler.so` с `RTLD_GLOBAL`.
+- Структура `CropResize` (из `ar_hal_mvscaler_crop_resize`): `+0x04` число выходов (1–4), `+0x08` формат (4/6/7 = YUV420P → MPP 23; 0 → 24; 10 → 3; 15 → YUV400), вход с `+0x10` `{w, h, fmt, …; плоскость j: phys u32 @+0x18+16j, stride @+0x1c+16j, кратен 16}`, вход ≤ 5500 px, обрезка `+0x60 {x, y, w, h}`, выходы с `+0x70 + 0x50*i` (та же раскладка, ≤ 8191 px).
+- Тест 1920×1080 → 1280×720 YUV420P (MMZ → MMZ): `Init` = 0, блок стартует (`/proc/umap/ar_irq`: `mvscaler0 3`), но статус «кадр готов» (бит 27 регистра `+8`) не приходит, **`CropResize` висит навсегда** (`mpp_service` жив, висит только клиент).
+- Даже рабочий `mvscaler` почти ничего бы не дал: NEON-код совмещает уменьшение с YUV→RGB565, само уменьшение в нём почти бесплатно, а RGB565 всё равно делается на CPU.
+
+### 4.4. Итог
+| Вариант | Результат |
+|---|---|
+| VGS | работает, 125 мс/кадр |
+| SCALER | висит (нужен камерный тракт) |
+| GDC | недоступен при работающем Pilot |
+| VO (окно канала) | роняет `mpp_service` (LOW у Pilot, DEFAULT не хватает CMA) |
+| mvscaler | стартует, кадр не завершает |
+| **NEON (`xreal_scale.c`)** | **2–3 мс, используется** |

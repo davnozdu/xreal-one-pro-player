@@ -17,7 +17,7 @@ STUBS = [
         'ioctl', 'signal', 'clock_gettime', '__errno_location', 'mmap', 'munmap',
         'getenv', 'fopen', 'fwrite', 'fclose', 'putchar', 'fprintf', 'stderr',
         'socket', 'connect', 'setsockopt', 'access', 'send', 'recv',
-        'getaddrinfo', 'freeaddrinfo', 'inet_pton', 'getsockopt', 'sleep',
+        'getaddrinfo', 'freeaddrinfo', 'strcspn', 'inet_pton', 'getsockopt', 'sleep',
     ]),
     ('libdl.so.2', 'GLIBC_2.17', ['dlopen', 'dlsym', 'dlerror']),
     ('libm.so.6', 'GLIBC_2.17', ['exp', 'atan2', 'tan', 'cos', 'sin', 'lround', 'sqrt', 'pow']),

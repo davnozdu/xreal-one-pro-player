@@ -407,8 +407,14 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
         };
         int allocated = allocate(frame);
         if (allocated != 0 && !d->pool_owned) {
-            /* The borrowed pool had no free block: give back what we took and use our own. */
-            for (int j = 0; j < d->allocated; j++) d->free_frame(&d->frames[j]);
+            /* The borrowed pool had no free block: give back what we took and use our own.
+             * Unmap the cached views first: the next round reuses the slots. */
+            for (int j = 0; j < d->allocated; j++) {
+                if (d->cached_pixels[j] && d->munmap_cache) d->munmap_cache(d->cached_pixels[j], d->frame_bytes);
+                d->cached_pixels[j] = NULL;
+                d->free_frame(&d->frames[j]);
+            }
+            cached_ok = 0;
             d->allocated = 0;
             d->pool = create_pool(&config);
             if (d->pool < 0 && d->num_buffers > 1) {

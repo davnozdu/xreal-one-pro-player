@@ -376,7 +376,7 @@ static int tick_stream(struct xreal_audio *a, int64_t clock_us) {
         }
         if (a->next_us >= horizon) return 0;
         int available = a->pcm_end - a->pcm_read;
-        int64_t late_us = horizon - 150000 - a->next_us;   /* far behind: drop, stay in sync */
+        int64_t late_us = horizon - (a->pipe_mode ? 500000 : 150000) - a->next_us;   /* far behind: drop, stay in sync */
         if (late_us > 0) {
             int drop = (int)(late_us * RATE / AV_TIME_BASE);
             if (drop > available) drop = available;

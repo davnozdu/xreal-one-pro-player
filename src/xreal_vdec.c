@@ -42,7 +42,7 @@ _Static_assert(sizeof(struct decoder_packet) == 56, "decoder packet ABI");
 _Static_assert(sizeof(struct decoder_frame) == 56, "decoder frame ABI");
 _Static_assert(offsetof(struct frame_metadata, stride_y) == 0x70, "decoder metadata ABI");
 
-enum { VDEC_REORDER_DEPTH = 4, VDEC_READY_CAP = 3, VDEC_SLOTS = 8, VDEC_LOOKAHEAD = 16, VDEC_MAX_PENDING = 16 };
+enum { VDEC_REORDER_DEPTH = 4, VDEC_READY_CAP = 3, VDEC_SLOTS = 8, VDEC_LOOKAHEAD = 32, VDEC_MAX_PENDING = 16 };
 enum { VDEC_TIMESTAMPS = VDEC_LOOKAHEAD + VDEC_MAX_PENDING + VDEC_SLOTS };
 
 struct vdec_slot {
@@ -272,7 +272,7 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
     d->live_idle = env_int("XREAL_LIVE_IDLE", 20);
     d->live_zero = d->live && env_int("XREAL_LIVE_ZERO", 1);
     if (d->live_idle < 1) d->live_idle = 1;
-    d->ahead_limit = d->live ? 1 : params->video_delay > 0 ? VDEC_LOOKAHEAD : 4;
+    d->ahead_limit = d->live ? 1 : VDEC_LOOKAHEAD;
     for (int i = 0; i < d->ahead_limit; i++) {
         d->ahead[i] = av_packet_alloc();
         if (!d->ahead[i]) goto fail;

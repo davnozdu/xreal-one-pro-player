@@ -185,8 +185,8 @@ struct player_config {
 
 static struct player_config g_cfg = {
     .volume = 80, .seek_step = 10, .updown_mode = 1, .stretch = 0, .rgb565 = 1,
-    .dof_mode = XREAL_DOF_FOLLOW, .screen_pct = 100,
-    .distance_cm = 400, .screen_width_cm = 140, .hfov_deg = 50,
+    .dof_mode = XREAL_DOF_OFF, .screen_pct = 100,
+    .distance_cm = 200, .screen_width_cm = 140, .hfov_deg = 50,
 };
 
 static struct xreal_imu *g_imu = NULL;
@@ -195,17 +195,6 @@ static const char *dof_mode_name(int mode) {
     if (mode == XREAL_DOF_FOLLOW) return "FOLLOW";
     if (mode == XREAL_DOF_ANCHOR) return "ANCHOR";
     return "OFF";
-}
-
-static int step_screen_pct(int cur, int dir) {
-    static const int sizes[] = {50, 65, 80, 90, 100};
-    int n = (int)(sizeof(sizes) / sizeof(sizes[0]));
-    int idx = n - 1;
-    for (int i = 0; i < n; i++) {
-        if (sizes[i] == cur) { idx = i; break; }
-    }
-    idx = (idx + (dir > 0 ? 1 : n - 1)) % n;
-    return sizes[idx];
 }
 
 static int starts_with(const char *s, const char *prefix) {
@@ -258,7 +247,9 @@ static void load_config(void) {
             if (pct == 50 || pct == 65 || pct == 80 || pct == 90 || pct == 100) g_cfg.screen_pct = pct;
         } else if (starts_with(line, "distance=")) {
             int cm = (int)strtol(line + 9, NULL, 10);
-            if (cm >= 50 && cm <= 1000) g_cfg.distance_cm = cm < 100 ? 100 : cm;
+            if (cm < 200) cm = 200;
+            if (cm > 600) cm = 600;
+            g_cfg.distance_cm = cm;
         } else if (starts_with(line, "screen_width=")) {
             int cm = (int)strtol(line + 13, NULL, 10);
             if (cm >= 40 && cm <= 400) g_cfg.screen_width_cm = cm;
@@ -1119,7 +1110,7 @@ static void render_argb_demo(uint32_t *px, int w, int stride_px, int h, int fram
     }
 }
 
-enum { MENU_ITEMS = 11 };
+enum { MENU_ITEMS = 10 };
 
 struct btn_state {
     int fd;
@@ -1175,7 +1166,7 @@ static void draw_hud(struct display *d, const struct btn_state *b, int volume) {
 }
 
 static void draw_menu(struct display *d, const struct btn_state *b, const struct player_config *cfg) {
-    int w = 860, h = 690;
+    int w = 860, h = 640;
     int x = (d->width - w) / 2, y = (d->height - h) / 2;
     fill_panel(d, x - 4, y - 4, w + 8, h + 8, 200);
     fill_panel(d, x, y, w, h, 22);
@@ -1184,22 +1175,21 @@ static void draw_menu(struct display *d, const struct btn_state *b, const struct
 
     char lines[MENU_ITEMS][40];
     snprintf(lines[0], sizeof(lines[0]), "GYRO: %s", dof_mode_name(cfg->dof_mode));
-    snprintf(lines[1], sizeof(lines[1]), "SCREEN SIZE: %d%%", cfg->screen_pct);
-    snprintf(lines[2], sizeof(lines[2]), "DISTANCE: %.2f m", cfg->distance_cm / 100.0);
-    snprintf(lines[3], sizeof(lines[3]), "RECENTER SCREEN");
-    snprintf(lines[4], sizeof(lines[4]), "KEYS: %s", cfg->updown_mode ? "VOLUME" : "SEEK");
-    snprintf(lines[5], sizeof(lines[5]), "VOLUME: %3d%%", cfg->volume);
-    if (g_live) snprintf(lines[6], sizeof(lines[6]), "AIRMOUSE: %s",
+    snprintf(lines[1], sizeof(lines[1]), "DISTANCE: %.2f m", cfg->distance_cm / 100.0);
+    snprintf(lines[2], sizeof(lines[2]), "RECENTER SCREEN");
+    snprintf(lines[3], sizeof(lines[3]), "KEYS: %s", cfg->updown_mode ? "VOLUME" : "SEEK");
+    snprintf(lines[4], sizeof(lines[4]), "VOLUME: %3d%%", cfg->volume);
+    if (g_live) snprintf(lines[5], sizeof(lines[5]), "AIRMOUSE: %s",
                          g_airmouse == 2 ? "AUTO-HIDE" : g_airmouse ? "ON" : "OFF");
-    else snprintf(lines[6], sizeof(lines[6]), "SEEK STEP: %ds", cfg->seek_step);
-    snprintf(lines[7], sizeof(lines[7]), "ASPECT: %s", cfg->stretch ? "STRETCH" : "FIT");
-    snprintf(lines[8], sizeof(lines[8]), "AUDIO BOOST: +%d dB", cfg->audio_boost * 3);
-    snprintf(lines[9], sizeof(lines[9]), "AUDIO DELAY: %+d ms", cfg->audio_delay_ms);
-    snprintf(lines[10], sizeof(lines[10]), "EXIT PLAYER");
+    else snprintf(lines[5], sizeof(lines[5]), "SEEK STEP: %ds", cfg->seek_step);
+    snprintf(lines[6], sizeof(lines[6]), "ASPECT: %s", cfg->stretch ? "STRETCH" : "FIT");
+    snprintf(lines[7], sizeof(lines[7]), "AUDIO BOOST: +%d dB", cfg->audio_boost * 3);
+    snprintf(lines[8], sizeof(lines[8]), "AUDIO DELAY: %+d ms", cfg->audio_delay_ms);
+    snprintf(lines[9], sizeof(lines[9]), "EXIT PLAYER");
 
     int row_y = y + 76;
     for (int i = 0; i < MENU_ITEMS; i++) {
-        int row_h = (i == 5) ? 74 : 46;
+        int row_h = (i == 4) ? 74 : 46;
         int selected = (i == b->menu_cursor);
         int editing = (selected && b->menu_edit_vol);
         if (selected) {
@@ -1212,7 +1202,7 @@ static void draw_menu(struct display *d, const struct btn_state *b, const struct
             snprintf(row, sizeof(row), "%c %s", selected ? '>' : ' ', lines[i]);
         draw_text(d, x + 36, row_y + 4, row, 32);
 
-        if (i == 5) {
+        if (i == 4) {
             /* Visual volume slider bar with thumb knob */
             int sx = x + 60, sy = row_y + 42, sw = w - 120, sh = 14;
             fill_panel(d, sx, sy, sw, sh, editing ? 60 : 45);
@@ -1267,14 +1257,14 @@ static void toggle_menu(struct btn_state *b, const char *button) {
 }
 
 static void handle_single_mode_tap(struct btn_state *b) {
-    if (b->menu_cursor == 3) {
+    if (b->menu_cursor == 2) {
         xreal_imu_recenter(g_imu);
         b->menu_open = 0;
         b->menu_edit_vol = 0;
         snprintf(b->hud_text, sizeof(b->hud_text), "RECENTERED");
         b->hud_until = now_us() + 1200000LL;
         puts("[menu] RECENTERED");
-    } else if (b->menu_cursor == 10) {
+    } else if (b->menu_cursor == 9) {
         b->menu_open = 0;
         b->menu_edit_vol = 0;
         g_quit = 1;
@@ -1387,37 +1377,34 @@ static void poll_buttons(struct btn_state *b) {
                         g_cfg.dof_mode = (g_cfg.dof_mode + (up ? 1 : 2)) % 3;
                         xreal_imu_set_mode(g_imu, g_cfg.dof_mode);
                     } else if (b->menu_cursor == 1) {
-                        g_cfg.screen_pct = step_screen_pct(g_cfg.screen_pct, up ? 1 : -1);
-                        b->resize_dirty = 1;
-                    } else if (b->menu_cursor == 2) {
-                        /* 2.0 m = full screen; larger distance moves the TV back with black borders */
-                        g_cfg.distance_cm += up ? 50 : -50;
-                        if (g_cfg.distance_cm < 100) g_cfg.distance_cm = 100;
-                        if (g_cfg.distance_cm > 1000) g_cfg.distance_cm = 1000;
+                        /* 2.00 m = full screen; every +0.10 m moves the virtual TV farther back. */
+                        g_cfg.distance_cm += up ? 10 : -10;
+                        if (g_cfg.distance_cm < 200) g_cfg.distance_cm = 200;
+                        if (g_cfg.distance_cm > 600) g_cfg.distance_cm = 600;
                         b->ui_dirty = 1;
                         b->resize_dirty = 1;
-                    } else if (b->menu_cursor == 4) {
+                    } else if (b->menu_cursor == 3) {
                         g_cfg.updown_mode = !g_cfg.updown_mode;
-                    } else if (b->menu_cursor == 5) {
+                    } else if (b->menu_cursor == 4) {
                         g_cfg.volume += up ? 5 : -5;
                         if (g_cfg.volume < 0) g_cfg.volume = 0;
                         if (g_cfg.volume > 100) g_cfg.volume = 100;
                         b->vol_changed = 1;
-                    } else if (b->menu_cursor == 6 && g_live) {
+                    } else if (b->menu_cursor == 5 && g_live) {
                         g_airmouse = (g_airmouse + 2) % 3;   /* AUTO -> ON -> OFF -> AUTO */
                         g_cursor_hidden = 0;
                         g_cursor_activity = 0;
                         g_cursor_ready = 0;
                         xreal_imu_keep_tracking(g_imu, g_airmouse != 0);
-                    } else if (b->menu_cursor == 6) {
+                    } else if (b->menu_cursor == 5) {
                         g_cfg.seek_step = step_seek_value(g_cfg.seek_step, up ? 1 : -1);
-                    } else if (b->menu_cursor == 7) {
+                    } else if (b->menu_cursor == 6) {
                         g_stretch = !g_stretch;
                         g_cfg.stretch = g_stretch;
-                    } else if (b->menu_cursor == 8) {
+                    } else if (b->menu_cursor == 7) {
                         g_cfg.audio_boost = (g_cfg.audio_boost + (up ? 1 : 4)) % 5;
                         b->vol_changed = 1;
-                    } else if (b->menu_cursor == 9) {
+                    } else if (b->menu_cursor == 8) {
                         g_cfg.audio_delay_ms += up ? 50 : -50;
                         if (g_cfg.audio_delay_ms < -1000) g_cfg.audio_delay_ms = -1000;
                         if (g_cfg.audio_delay_ms > 1000) g_cfg.audio_delay_ms = 1000;
@@ -1776,14 +1763,12 @@ static void compute_fit_rect(int src_w, int src_h, int dst_w, int dst_h, int str
  * false). The panel shows 50 degrees across its diagonal; closer than fills the panel is
  * clamped to full screen. Applies in every 3DoF mode, OFF included. */
 static void screen_size(const struct display *d, int *w, int *h) {
-    double factor = g_cfg.screen_pct / 100.0;
-    if (factor < 0.35 || factor > 1.0) factor = 1.0;
     double depth = g_cfg.distance_cm / 100.0;
     if (depth < 2.0) depth = 2.0;
-    /* 2.0 m = full screen; larger distance pushes the virtual TV back with black borders. */
-    double scale = (2.0 / depth) * factor;
+    /* 2.00 m = full screen; larger distance moves the virtual TV back with black borders. */
+    double scale = 2.0 / depth;
     if (scale > 1.0) scale = 1.0;
-    if (scale < 0.35) scale = 0.35;
+    if (scale < 0.33) scale = 0.33;
     *w = ((int)(d->width * scale) + 8) & ~15;
     *h = ((int)(d->height * scale) + 1) & ~1;
     if (*w < 64) *w = 64;
@@ -2843,16 +2828,17 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
     if (!demo && !g_no_audio) xreal_audio_set_gain(&playback.audio, g_cfg.audio_boost);
-    /* Fork IMU helper BEFORE open_display() so it never inherits displayservice's
-     * /dev/binder mapping, while keeping SIGALRM isolated from the main player.
-     * Direct IIO backend works even when Pilot is paused/stopped. */
-    g_imu = xreal_imu_start();
-    if (g_imu) {
-        xreal_imu_set_mode(g_imu, g_cfg.dof_mode);
-        if (g_airmouse) xreal_imu_keep_tracking(g_imu, 1);
-        printf("3DoF active: mode=%s screen=%d%% distance=%.2fm\n",
-               dof_mode_name(g_cfg.dof_mode), g_cfg.screen_pct, g_cfg.distance_cm / 100.0);
-        fflush(stdout);
+    /* Fork IMU helper BEFORE open_display() only when 3DoF or AirMouse is enabled;
+     * otherwise leave Pilot paused so it never consumes CPU during playback. */
+    if (g_cfg.dof_mode != XREAL_DOF_OFF || g_airmouse) {
+        g_imu = xreal_imu_start();
+        if (g_imu) {
+            xreal_imu_set_mode(g_imu, g_cfg.dof_mode);
+            if (g_airmouse) xreal_imu_keep_tracking(g_imu, 1);
+            printf("3DoF active: mode=%s distance=%.2fm\n",
+                   dof_mode_name(g_cfg.dof_mode), g_cfg.distance_cm / 100.0);
+            fflush(stdout);
+        }
     }
     if (g_live) airmouse_setup(argv[1]);
     if (!demo && open_video(&video, argv[1], hardware_decode, reorder_depth,

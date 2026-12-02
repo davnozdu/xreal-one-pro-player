@@ -56,7 +56,7 @@ struct xreal_audio {
     uint64_t blocked_generation, output_generation;
     int audible, volume, muted, gain;
     /* continuous output through xreal_audiod (/tmp/xreal-audiod.sock), when it runs */
-    int sink, sink_flush;
+    int sink, sink_flush, use_sink, sink_fresh;
     /* shared-demuxer packet pipe (HLS) */
     int pkt_fd, pipe_mode;
     uint32_t min_pkt_gen;
@@ -279,12 +279,23 @@ static int sink_connect(void) {
     return fd;
 }
 
+/* close xreal_audiod cleanly while paused so it does not log producer underruns */
+static void sink_close(struct xreal_audio *a) {
+    if (a->sink >= 0) {
+        close(a->sink);
+        a->sink = -1;
+    }
+    a->sink_fresh = 0;
+}
+
 /* drop what xreal_audiod still holds (seek, pause): it starts fresh on a new connection */
 static void sink_reset(struct xreal_audio *a) {
-    if (a->sink < 0) return;
-    close(a->sink);
+    if (!a->use_sink) return;
+    if (a->sink >= 0) close(a->sink);
     a->sink = sink_connect();
+    a->sink_fresh = (a->sink >= 0);
     if (a->sink < 0) {
+        a->use_sink = 0;
         puts("Audio: xreal_audiod went away, back to clips");
         fflush(stdout);
     }
@@ -354,12 +365,38 @@ static int sink_write(struct xreal_audio *a, const int32_t *pcm, int samples) {
 
 static int64_t audio_now_us(void);
 
+static int sink_write_silence(struct xreal_audio *a, int samples) {
+    static const int32_t zeros[1024];
+    while (samples > 0) {
+        int chunk = samples > 512 ? 512 : samples;
+        if (write_all(a->sink, zeros, (size_t)chunk * CHANNELS * sizeof(int32_t)) != 0) return -1;
+        samples -= chunk;
+    }
+    return 0;
+}
+
 /* Writes decoded PCM so that the sample for time T reaches the speaker at about T:
  * it is sent when the video clock is at T - latency (xreal_audiod + audio_service). */
 static int tick_stream(struct xreal_audio *a, int64_t clock_us) {
-    if (__atomic_exchange_n(&a->sink_flush, 0, __ATOMIC_ACQ_REL)) sink_reset(a);
+    if (a->sink < 0 || __atomic_exchange_n(&a->sink_flush, 0, __ATOMIC_ACQ_REL)) sink_reset(a);
     if (a->sink < 0) return 0;
     int64_t position_us = audio_now_us() - clock_us;
+    if (a->sink_fresh) {
+        a->sink_fresh = 0;
+        /* After pause/resume in shared-demuxer mode, next_us is already ~latency ahead of
+         * position_us because the pre-pause audiod buffer was discarded. Pre-fill silence for
+         * that lead so xreal_audiod starts with a full buffer and exact lip-sync. */
+        int64_t lead_us = a->next_us - position_us;
+        int64_t max_lead = sink_latency_us();
+        if (lead_us > max_lead) lead_us = max_lead;
+        if (lead_us > 10000) {
+            int lead_samples = (int)(lead_us * RATE / AV_TIME_BASE);
+            if (sink_write_silence(a, lead_samples) != 0) {
+                sink_reset(a);
+                return 0;
+            }
+        }
+    }
     int64_t horizon = position_us + sink_latency_us() -
                       (int64_t)__atomic_load_n(&g_audio_delay_ms, __ATOMIC_RELAXED) * 1000;
     for (int rounds = 0; rounds < 64; rounds++) {
@@ -425,7 +462,9 @@ static int open_output(struct xreal_audio *a) {
     a->set_wav_vol = dlsym(library, "NRAudioPlayWavFileVol");
     if (!a->play_wav) return -1;
     a->sink = getenv("XREAL_AUDIO_CLIPS") ? -1 : sink_connect();
-    printf("Audio output: %s\n", a->sink >= 0 ? "continuous stream (xreal_audiod)" : "WAV clips");
+    a->use_sink = (a->sink >= 0);
+    a->sink_fresh = (a->sink >= 0);
+    printf("Audio output: %s\n", a->use_sink ? "continuous stream (xreal_audiod)" : "WAV clips");
     fflush(stdout);
     if (g_worker_dir[0]) {
         /* made by the parent (xreal_audio_start): it removes it even after a SIGKILL */
@@ -634,7 +673,7 @@ static void set_output_volume(struct xreal_audio *a, int volume) {
 static int64_t audio_now_us(void);
 
 static int tick_audio(struct xreal_audio *a, int64_t clock_us, uint64_t generation) {
-    if (a->sink >= 0) {
+    if (a->use_sink) {
         if (generation <= a->blocked_generation) return 0;   /* muted (pause/seek pending) */
         return tick_stream(a, clock_us);
     }
@@ -707,7 +746,7 @@ static int seek_audio(struct xreal_audio *a, int64_t position_us, uint32_t pkt_g
         a->filled_samples = 0;
         a->first_clip = 1;
         a->next_us = a->skip_until_us = position_us;
-        sink_reset(a);
+        sink_close(a);
         return 0;
     }
     /* Containers such as Matroska typically index video keyframes only. Seek
@@ -721,7 +760,7 @@ static int seek_audio(struct xreal_audio *a, int64_t position_us, uint32_t pkt_g
     a->filled_samples = 0;
     a->first_clip = 1;
     a->next_us = a->skip_until_us = position_us;
-    sink_reset(a);
+    sink_close(a);
     return 0;
 }
 
@@ -781,8 +820,8 @@ static void *interrupt_output(void *opaque) {
         }
         if (request.generation > audio->blocked_generation)
             audio->blocked_generation = request.generation;
-        if (audio->sink >= 0) {
-            /* stream: drop the buffered audio at once (the worker reconnects) */
+        if (audio->use_sink) {
+            /* stream: drop the buffered audio at once (the worker closes/reconnects) */
             __atomic_store_n(&audio->sink_flush, 1, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&audio->output_lock);
             if (shutting_down) return NULL;
@@ -837,6 +876,10 @@ static int run_worker(int control, int urgent, int pkt_fd, const char *path, int
             }
             if (next.seek_us < 0 && !next.release_source) next.seek_us = command.seek_us;
             command = next;
+            if (!command.playing && audio->use_sink && audio->sink >= 0) {
+                sink_close(audio);
+                __atomic_store_n(&audio->sink_flush, 0, __ATOMIC_RELEASE);
+            }
             if (poll(&event, 1, 0) > 0) continue;
         }
         int pipe_ready = 0;
@@ -861,7 +904,7 @@ static int run_worker(int control, int urgent, int pkt_fd, const char *path, int
                     audio->next_us = position > 0 ? position : 0;
                     /* live network audio: hold a jitter buffer before it reaches the speaker,
                      * or late packets leave gaps (heard as stutter) */
-                    if (audio->sink >= 0 && audio->streaming) {
+                    if (audio->use_sink && audio->streaming) {
                         const char *j = getenv("XREAL_AUDIO_JITTER_MS");
                         audio->next_us += (j && *j ? strtol(j, NULL, 10) : 200) * 1000LL;
                     }
@@ -875,7 +918,7 @@ static int run_worker(int control, int urgent, int pkt_fd, const char *path, int
         }
         if (command.prepare) {
             command.prepare = 0;
-            if (audio->sink >= 0) continue;          /* streaming needs no first clip */
+            if (audio->use_sink) continue;          /* streaming needs no first clip */
             if (prepare_next_clip(audio, FIRST_CLIP_SAMPLES, 0) == 0) continue;
             close_source(audio);
             opened = 0;
@@ -888,7 +931,7 @@ static int run_worker(int control, int urgent, int pkt_fd, const char *path, int
         }
         if (!failed) {
             int result = command.playing ? tick_audio(audio, command.clock_us, command.generation) :
-                         audio->sink >= 0 ? 0 : prepare_next_clip(audio, FIRST_CLIP_SAMPLES, 0);
+                         audio->use_sink ? 0 : prepare_next_clip(audio, FIRST_CLIP_SAMPLES, 0);
             if (result == 0) continue;
         }
         if (audio->pipe_mode) break;

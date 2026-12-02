@@ -6,13 +6,24 @@
 
 struct xreal_audio_worker {
     pid_t pid;
-    int control, urgent;
+    int control, urgent, pkt_fd;
     uint64_t generation;
+    uint32_t pkt_gen;
     char dir[32];   /* the WAV clip folder, made by the parent so it can clean up after a kill */
 };
 
 /* Starts the worker without waiting for its network input. */
 int xreal_audio_start(struct xreal_audio_worker *worker, const char *path, int track);
+/* Shared-demuxer mode (HLS): feed audio packets from the video demuxer so HLS/Plex
+ * streams are opened and downloaded only once. */
+int xreal_audio_attach_stream(struct xreal_audio_worker *worker,
+                              int codec_id, int sample_rate, int channels,
+                              int tb_num, int tb_den, int64_t origin_us,
+                              int64_t start_us,
+                              const uint8_t *extradata, int extradata_size);
+void xreal_audio_feed_packet(struct xreal_audio_worker *worker,
+                             int64_t pts, const uint8_t *data, int size);
+void xreal_audio_flush_packets(struct xreal_audio_worker *worker);
 int xreal_audio_update(struct xreal_audio_worker *worker, int64_t clock_us,
                        int playing, int64_t seek_us);
 int xreal_audio_set_volume(const struct xreal_audio_worker *worker, int volume);

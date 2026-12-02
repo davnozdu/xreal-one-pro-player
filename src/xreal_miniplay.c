@@ -1585,10 +1585,18 @@ struct video {
     int decoded, draining;
     int64_t origin_us;
     int prefetched; /* result of a decode_video() call made before the display was opened */
+    int audio_stream_index;
+    struct xreal_audio_worker *audio_sink;
 };
 
+static void forward_audio_packet(void *opaque, int64_t pts, const uint8_t *data, int size) {
+    xreal_audio_feed_packet((struct xreal_audio_worker *)opaque, pts, data, size);
+}
+
 static int open_video(struct video *v, const char *path, int prefer_hardware, int reorder_depth,
-                      int *stream_retry) {
+                      int *stream_retry, struct xreal_audio_worker *audio_sink, int audio_track) {
+    v->audio_stream_index = -1;
+    v->audio_sink = NULL;
     if (xreal_open_media(&v->format, path, 0) < 0 ||
         avformat_find_stream_info(v->format, NULL) < 0) return -1;
     printf("[t %lld] video stream opened\n", (long long)(now_us() / 1000));
@@ -1596,11 +1604,39 @@ static int open_video(struct video *v, const char *path, int prefer_hardware, in
     int index = av_find_best_stream(v->format, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     if (index < 0) return -1;
     v->stream = v->format->streams[index];
-    /* HLS opens every variant and audio rendition; without this the glasses kept
-     * downloading all of them (4 video variants + audio, 4.0 Mbit/s for a 1.5 Mbit/s
-     * stream) and opened five segments in a row at every boundary on this thread. */
+    v->origin_us = v->format->start_time == AV_NOPTS_VALUE ? 0 : v->format->start_time;
+    int hls = v->format->iformat && !strcmp(v->format->iformat->name, "hls");
+    int audio_idx = -1;
+    if (hls && audio_sink && !g_audio_url && !g_no_audio) {
+        if (audio_track < 0) {
+            audio_idx = av_find_best_stream(v->format, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
+        } else {
+            int rem = audio_track;
+            for (unsigned i = 0; i < v->format->nb_streams; i++) {
+                if (v->format->streams[i]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) continue;
+                if (rem-- == 0) { audio_idx = (int)i; break; }
+            }
+        }
+        if (audio_idx >= 0) {
+            AVStream *ast = v->format->streams[audio_idx];
+            AVCodecParameters *ap = ast->codecpar;
+            int64_t start_us = ast->start_time != AV_NOPTS_VALUE
+                ? av_rescale_q(ast->start_time, ast->time_base, AV_TIME_BASE_Q) - v->origin_us : 0;
+            if (xreal_audio_attach_stream(audio_sink, (int)ap->codec_id, ap->sample_rate,
+                                          ap->ch_layout.nb_channels, ast->time_base.num,
+                                          ast->time_base.den, v->origin_us, start_us,
+                                          ap->extradata, ap->extradata_size) == 0) {
+                v->audio_stream_index = audio_idx;
+                v->audio_sink = audio_sink;
+            } else {
+                audio_idx = -1;
+            }
+        }
+    }
+    /* HLS opens every variant and audio rendition; keep only the chosen video (and
+     * shared audio) streams so FFmpeg never downloads unused variants. */
     for (unsigned i = 0; i < v->format->nb_streams; i++)
-        if ((int)i != index) v->format->streams[i]->discard = AVDISCARD_ALL;
+        if ((int)i != index && (int)i != audio_idx) v->format->streams[i]->discard = AVDISCARD_ALL;
     AVCodecParameters *params = v->stream->codecpar;
     if (stream_retry && (params->width > OLED_WIDTH || params->height > OLED_HEIGHT)) {
         *stream_retry = STREAM_NEEDS_SCALE;
@@ -1613,12 +1649,16 @@ static int open_video(struct video *v, const char *path, int prefer_hardware, in
     } else {
         decoder = avcodec_find_decoder(params->codec_id);
     }
-    v->origin_us = v->format->start_time == AV_NOPTS_VALUE ? 0 : v->format->start_time;
     v->frame = av_frame_alloc();
     if (!v->frame) return -1;
     if (prefer_hardware) {
         v->hardware_decoder = xreal_vdec_open(v->stream, reorder_depth);
-        if (v->hardware_decoder) return 0;
+        if (v->hardware_decoder) {
+            if (v->audio_sink && v->audio_stream_index >= 0)
+                xreal_vdec_set_audio_sink(v->hardware_decoder, v->audio_stream_index,
+                                          forward_audio_packet, v->audio_sink);
+            return 0;
+        }
     }
     if (!decoder) {
         if (stream_retry) *stream_retry = STREAM_NEEDS_CODEC;
@@ -1682,6 +1722,9 @@ static int decode_video(struct video *v) {
         do {
             av_packet_unref(v->packet);
             result = av_read_frame(v->format, v->packet);
+            if (result == 0 && v->audio_sink && v->packet->stream_index == v->audio_stream_index) {
+                xreal_audio_feed_packet(v->audio_sink, v->packet->pts, v->packet->data, v->packet->size);
+            }
         } while (result == 0 && v->packet->stream_index != v->stream->index);
         v->draining = result < 0;
         if (result < 0 && result != AVERROR_EOF) return -1;
@@ -2388,6 +2431,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             if (v->hardware_decoder) xreal_vdec_prepare_seek(v->hardware_decoder);
             if (av_seek_frame(v->format, v->stream->index, ts, AVSEEK_FLAG_BACKWARD) == 0) {
                 __atomic_store_n(&p->presenter.next_video_us, 0, __ATOMIC_RELAXED);
+                if (v->audio_sink) xreal_audio_flush_packets(v->audio_sink);
                 if (v->hardware_decoder) {
                     if (v->decoded && xreal_vdec_reset(v->hardware_decoder) != 0) return -1;
                     next_hw_pts = target;
@@ -2677,7 +2721,7 @@ int main(int argc, char **argv) {
     };
     const char *basename = strrchr(argv[1], '/');
     struct playback playback = {
-        .buttons = &btn, .display = &display, .audio = {.control = -1, .urgent = -1},
+        .buttons = &btn, .display = &display, .audio = {.control = -1, .urgent = -1, .pkt_fd = -1},
         .title = stream_control >= 0 ? "USB stream" : (basename ? basename + 1 : argv[1]),
         .stream_status = stream_status,
     };
@@ -2725,7 +2769,8 @@ int main(int argc, char **argv) {
     }
     if (g_live) airmouse_setup(argv[1]);
     if (!demo && open_video(&video, argv[1], hardware_decode, reorder_depth,
-                            report_tracks ? &playback.stream_retry : NULL) != 0) {
+                            report_tracks ? &playback.stream_retry : NULL,
+                            &playback.audio, audio_track) != 0) {
         printf("Cannot decode video from %s\n", playback.title);
         goto cleanup;
     }
@@ -2790,7 +2835,7 @@ int main(int argc, char **argv) {
             playback.stream_report_at = 0;
             playback.decoder_start_failed = 0;
             if (open_video(&video, argv[1], 0, reorder_depth,
-                           report_tracks ? &playback.stream_retry : NULL) != 0) goto cleanup;
+                           report_tracks ? &playback.stream_retry : NULL, NULL, -1) != 0) goto cleanup;
             result = play_video(&video, &display, &playback, max_secs);
         }
         if (result != 0) goto cleanup;

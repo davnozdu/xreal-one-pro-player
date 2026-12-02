@@ -93,6 +93,9 @@ struct xreal_vdec {
     void *(*mmap_cache)(uint64_t, uint32_t);
     int (*munmap_cache)(void *, uint32_t);
     int (*invalid_cache_pa)(uint64_t, uint32_t);
+    int audio_stream_index;
+    xreal_audio_pkt_cb audio_cb;
+    void *audio_opaque;
 };
 
 static int vdbg_on(void) {
@@ -260,6 +263,7 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
     struct xreal_vdec *d = calloc(1, sizeof(*d));
     if (!d) return NULL;
     d->stream = stream;
+    d->audio_stream_index = -1;
     d->width = params->width;
     d->height = params->height;
     d->level = params->level;
@@ -332,12 +336,23 @@ fail:
     return NULL;
 }
 
+void xreal_vdec_set_audio_sink(struct xreal_vdec *d, int stream_index,
+                               xreal_audio_pkt_cb cb, void *opaque) {
+    if (!d) return;
+    d->audio_stream_index = stream_index;
+    d->audio_cb = cb;
+    d->audio_opaque = opaque;
+}
+
 static int read_packet(struct xreal_vdec *d, AVFormatContext *format, AVPacket *output) {
     int result = av_bsf_receive_packet(d->filter, output);
     while (result == AVERROR(EAGAIN)) {
         do {
             av_packet_unref(d->packet);
             result = av_read_frame(format, d->packet);
+            if (result == 0 && d->audio_cb && d->packet->stream_index == d->audio_stream_index) {
+                d->audio_cb(d->audio_opaque, d->packet->pts, d->packet->data, d->packet->size);
+            }
         } while (result == 0 && d->packet->stream_index != d->stream->index);
         if (result < 0 && result != AVERROR_EOF) return -1;
         if (av_bsf_send_packet(d->filter, result == AVERROR_EOF ? NULL : d->packet) < 0) return -1;

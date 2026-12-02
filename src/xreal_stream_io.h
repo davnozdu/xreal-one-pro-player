@@ -54,6 +54,9 @@ static inline int xreal_open_media(AVFormatContext **format, const char *path, i
         av_dict_set(&options, "reconnect_on_http_error", "502,503,504", 0);
         av_dict_set(&options, "reconnect_delay_max", "2", 0);
         av_dict_set(&options, "protocol_whitelist", "http,https,tcp,tls,crypto", 0);
+        /* Avoid FFmpeg's 5 MB / 5 s default probe downloading multiple HLS segments before start. */
+        av_dict_set(&options, "probesize", "524288", 0);
+        av_dict_set(&options, "analyzeduration", "1000000", 0);
     }
     const AVInputFormat *input = 0;
     const char *live = getenv("XREAL_LIVE");

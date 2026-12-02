@@ -1539,6 +1539,7 @@ static struct {
     int x, y, valid;
 } g_patch[OSD_MAX_BUFFERS];
 static int g_direct_rect[OSD_MAX_BUFFERS][4];
+static int g_direct_dirty[OSD_MAX_BUFFERS];
 
 static void save_cursor_patch(struct display *d, const struct video_image *image) {
     int b = d->current;
@@ -1817,9 +1818,11 @@ static int prepare_video(struct video *v, struct display *d, struct video_image 
         uint8_t *base = (uint8_t *)d->cached_pixels[b];
         int stride = (int)d->frames[b].plane_stride;
         int *rect = g_direct_rect[b];
-        if (rect[0] != image->x || rect[1] != image->y || rect[2] != image->width || rect[3] != image->height) {
-            memset(base, 0, d->frame_bytes);   /* black borders around a smaller picture */
+        if (g_direct_dirty[b] || rect[0] != image->x || rect[1] != image->y ||
+            rect[2] != image->width || rect[3] != image->height) {
+            memset(base, 0, d->frame_bytes);   /* black borders & clear previous OSD overlay */
             rect[0] = image->x; rect[1] = image->y; rect[2] = image->width; rect[3] = image->height;
+            g_direct_dirty[b] = 0;
         }
         g_patch[b].valid = 0;
         if (xreal_scale_yuv420_rgb565(&v->fast_scaler, f, (uint16_t *)(base + (size_t)image->y * stride + image->x * 2),
@@ -1988,6 +1991,7 @@ static void *present_video_thread(void *opaque) {
                     if (progress) draw_progress(d, p->title, position, duration);
                     if (buttons.menu_open) draw_menu(d, &buttons, &config);
                     else if (hud) draw_hud(d, &buttons, config.volume);
+                    if (image->buffer >= 0 && overlay) g_direct_dirty[d->current] = 1;
                     int64_t t_flush = now_us();
                     g_st_compose += t_flush - t_compose;
                     flush_display_frame(d);
@@ -1998,6 +2002,7 @@ static void *present_video_thread(void *opaque) {
                     if (progress) draw_progress(d, p->title, position, duration);
                     if (buttons.menu_open) draw_menu(d, &buttons, &config);
                     else if (hud) draw_hud(d, &buttons, config.volume);
+                    if (image->buffer >= 0 && overlay) g_direct_dirty[d->current] = 1;
                     int64_t t_f2 = now_us();
                     g_st_compose += t_f2 - t_c2;
                     flush_display_frame(d);
@@ -2027,6 +2032,7 @@ static void *present_video_thread(void *opaque) {
                     if (progress) draw_progress(d, p->title, position, duration);
                     if (buttons.menu_open) draw_menu(d, &buttons, &config);
                     else if (hud) draw_hud(d, &buttons, config.volume);
+                    if (image->buffer >= 0 && overlay) g_direct_dirty[d->current] = 1;
                     if (g_airmouse && !g_cursor_hidden && !buttons.menu_open) {
                         if (image->buffer >= 0) save_cursor_patch(d, image);
                         draw_cursor(d, image->x, image->y, image->width, image->height);
@@ -2321,7 +2327,7 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
         report_stream(p, p->paused_at_us ? STREAM_PAUSED : STREAM_PLAYING, now);
         if (g_quit || (p->end_us && now >= p->end_us) || p->buttons->seek_delta ||
             p->buttons->seek_absolute_us >= 0) return 0;
-        if (p->paused_at_us && p->buttons->resize_dirty) {
+        if (p->paused_at_us && (p->buttons->resize_dirty || (g_direct && ui_changed))) {
             p->buttons->resize_dirty = 0;
             return 2;
         }
@@ -2445,13 +2451,13 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     p->cpu_floor = v->stream->codecpar->width <= 1280 && v->stream->codecpar->height <= 720 ? 0 : 1;
     if (p->adaptive_cpu && p->paused_at_us && g_cfg.dof_mode == XREAL_DOF_OFF)
         playback_cpu_step(p, CPU_IDLE);
-    g_direct = g_live && d->rgb565 && d->num_buffers >= 3 && access("/usrdata/opt/var/nodirect", F_OK) != 0;
+    g_direct = (g_live || g_cfg.dof_mode == XREAL_DOF_OFF) && d->rgb565 && d->num_buffers >= 3 &&
+               access("/usrdata/opt/var/nodirect", F_OK) != 0;
     for (int i = 0; i < d->num_buffers; i++) if (!d->cached_pixels[i]) g_direct = 0;
-    if (g_live) {
-        printf("[live] %s (%d display buffers)\n", g_direct ? "direct conversion into the display buffers" : "copy path",
-               d->num_buffers);
-        fflush(stdout);
-    }
+    printf("[player] %s (%d display buffers)\n",
+           g_direct ? "direct conversion into display buffers (no compose copy)" : "copy path",
+           d->num_buffers);
+    fflush(stdout);
     p->shared_audio = v->audio_sink != NULL;
     int64_t last_pts = -interval;
     int64_t next_hw_pts = 0;
@@ -2608,13 +2614,18 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
                 result = wait_for_position(p, due);
                 if (result < 0) return -1;
                 if (result == 2) {
-                    /* Screen size / distance changed while paused: re-scale and show immediately. */
+                    /* Screen size / distance or overlay changed while paused: re-scale and show immediately. */
+                    if (g_direct) {
+                        direct_next = (direct_next + 1) % d->num_buffers;
+                        image->buffer = direct_next;
+                    }
                     if (prepare_video(v, d, image) != 0) return -1;
                     if (p->presenter.started) {
                         if (present_new_image(&p->presenter, image, p->buttons, last_pts,
                                               duration, p->progress_until) != 0) return -1;
                         image_index ^= 1;
                         image = &v->images[image_index];
+                        if (g_direct) direct_next = (direct_next + 1) % d->num_buffers;
                         image->buffer = g_direct ? direct_next : -1;
                         resized = 1;
                     } else if (show_frame(d) != 0) {

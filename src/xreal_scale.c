@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { SCALE_THREADS = 4 };
+enum { SCALE_THREADS = 2 };
 
 struct pixel_group {
     uint8x16_t luma_idx0, luma_idx1;
@@ -136,6 +136,31 @@ static void render_band_rgb565(const struct xreal_scale *s, int row_begin, int r
     const struct yuv_matrix m = j->matrix;
     const size_t row_bytes = (size_t)width * 2;
     const size_t dst_stride = (size_t)j->dst_stride;
+
+    if (f->width == width && f->height == height) {
+        /* Fast 1:1 native RGB565 path (e.g. 1920x1080 -> 1920x1080): zero vqtbl, zero vrhadd. */
+        for (int row = row_begin; row < row_end; row++) {
+            const uint8_t *luma = f->data[0] + row * f->linesize[0];
+            const uint8_t *cb = f->data[1] + (row >> 1) * f->linesize[1];
+            const uint8_t *cr = f->data[2] + (row >> 1) * f->linesize[2];
+            uint8x8_t dith = (row & 1) ? d_odd : d_even;
+            uint16_t *dst = (uint16_t *)(j->pixels + (size_t)row * dst_stride);
+            for (int g = 0; g < groups; g++) {
+                uint8x16_t yy = vld1q_u8(luma);
+                uint8x8_t u8 = vld1_u8(cb);
+                uint8x8_t v8 = vld1_u8(cr);
+                uint8x8x2_t uu = vzip_u8(u8, u8);
+                uint8x8x2_t vv = vzip_u8(v8, v8);
+                vst1q_u16(dst,     to_rgb565(vget_low_u8(yy),  uu.val[0], vv.val[0], m, dith));
+                vst1q_u16(dst + 8, to_rgb565(vget_high_u8(yy), uu.val[1], vv.val[1], m, dith));
+                luma += 16;
+                cb += 8;
+                cr += 8;
+                dst += 16;
+            }
+        }
+        return;
+    }
 
     int previous = -1;
     uint8_t *prev_out = NULL;

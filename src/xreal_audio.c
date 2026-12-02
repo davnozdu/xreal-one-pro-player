@@ -201,11 +201,26 @@ void xreal_audio_set_delay_ms(int ms) {
 }
 
 
+/* Time from handing a sample to xreal_audiod to hearing it: the daemon keeps its lead
+ * (/usrdata/opt/var/audiod-lead-ms, 400 since the crackle fix) ahead of audio_service,
+ * which adds about 60 ms of its own. A fixed 220 ms left the sound ~240 ms behind the
+ * lips once the lead went to 400, and made audiod report "producer late" underruns. */
 static int64_t sink_latency_us(void) {
     static int64_t latency = -1;
     if (latency < 0) {
         const char *env = getenv("XREAL_AUDIO_LATENCY_MS");
-        latency = (env && *env ? strtol(env, NULL, 10) : 220) * 1000LL;
+        if (env && *env) {
+            latency = strtol(env, NULL, 10) * 1000LL;
+        } else {
+            long lead = 100;   /* xreal_audiod's default */
+            FILE *f = fopen("/usrdata/opt/var/audiod-lead-ms", "r");
+            if (f) {
+                long v = 0;
+                if (fscanf(f, "%ld", &v) == 1 && v >= 20 && v <= 3000) lead = v;
+                fclose(f);
+            }
+            latency = (lead + 60) * 1000LL;
+        }
     }
     return latency;
 }

@@ -522,38 +522,22 @@ static void run_imu_child(struct imu_shm *shm) {
 
     int pilot_stopped = 0;
     pid_t pilot_pid = find_pilot_state(&pilot_stopped);
-    pid_t resumed_pilot = 0;
-    if (pilot_pid <= 0 || pilot_stopped) {
+    if (pilot_pid <= 0) {
+        /* Pilot is completely unloaded: read /dev/icm45600_* directly via IIO,
+         * or fall through to /lib/libimu.so (which also starts IIO natively without Pilot). */
         if (run_direct_iio(shm) == 0) _exit(0);
-        /* Pilot holds /dev/icm45600_* open while SIGSTOPped (EBUSY). Temporarily
-         * resume pilot so libimu.so receives live 1 kHz IMU, then re-stop on exit. */
-        if (pilot_pid > 0 && pilot_stopped && kill(pilot_pid, SIGCONT) == 0) {
-            resumed_pilot = pilot_pid;
-            printf("[imu] resumed stopped pilot (pid %d) for live IMU\n", (int)pilot_pid);
-            fflush(stdout);
-            usleep(100000);
-        }
     }
 
     void *lib = dlopen("/lib/libimu.so", RTLD_LAZY);
-    if (!lib) {
-        if (resumed_pilot > 0) kill(resumed_pilot, SIGSTOP);
-        _exit(1);
-    }
+    if (!lib) _exit(1);
 
     int (*set_cb_eis)(void (*)(const void *, int)) = dlsym(lib, "NRImuSetCallback_EIS");
     int (*set_cb)(void (*)(const void *, int))     = dlsym(lib, "NRImuSetCallback");
     int (*start)(void) = dlsym(lib, "NRImuStart");
     int (*stop)(void)  = dlsym(lib, "NRImuStop");
-    if ((!set_cb_eis && !set_cb) || !start || !stop) {
-        if (resumed_pilot > 0) kill(resumed_pilot, SIGSTOP);
-        _exit(2);
-    }
+    if ((!set_cb_eis && !set_cb) || !start || !stop) _exit(2);
 
-    if (start() != 0) {
-        if (resumed_pilot > 0) kill(resumed_pilot, SIGSTOP);
-        _exit(3);
-    }
+    if (start() != 0) _exit(3);
     __atomic_store_n(&shm->ready, 1, __ATOMIC_RELEASE);
 
     int subscribed = 0;
@@ -571,7 +555,6 @@ static void run_imu_child(struct imu_shm *shm) {
     if (set_cb_eis) set_cb_eis(NULL);
     if (set_cb)     set_cb(NULL);
     stop();
-    if (resumed_pilot > 0) kill(resumed_pilot, SIGSTOP);
     _exit(0);
 }
 

@@ -294,6 +294,9 @@ static void save_config(void) {
     close(fd);
 }
 
+static int (*g_disp_set_screen)(int) = NULL;
+static int (*g_disp_set_lum)(int) = NULL;
+
 static int open_display(struct display *d, int native_yuv, int req_w, int req_h, int phone_stream) {
     void *library = dlopen("/lib/libdisplayservice.so", RTLD_NOW | RTLD_GLOBAL);
     if (!library) {
@@ -318,6 +321,10 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
         return 0;
     }
     int (*init)(void) = dlsym(library, "AR_MPI_SYS_Init");
+    int (*set_screen)(int) = dlsym(library, "NRDisplaySetScreenEnableBsp");
+    int (*set_lum)(int) = dlsym(library, "NRDisplaySetLuminanceValue");
+    g_disp_set_screen = set_screen;
+    g_disp_set_lum = set_lum;
     int (*create_pool)(struct display_pool_config *) = dlsym(library, "AR_MPI_VB_CreatePool");
     int (*allocate)(struct display_frame *) = dlsym(library, "get_osd_vb_frame");
     int (*enable)(int, int, int, int, int, int) = dlsym(library, "enable_osd_vo_layer");
@@ -337,6 +344,8 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
         puts("Full-screen display API unavailable");
         return -1;
     }
+    /* Ensure Sony Micro-OLED panels stay powered on when Pilot has been unloaded. */
+    if (set_screen) (void)set_screen(1);
 
     int can_vo_scale = (set_layer_attr && set_layer_pos && enable_layer && set_chn_attr && enable_chn);
     d->width = OLED_WIDTH;
@@ -551,7 +560,9 @@ static void flush_display_frame(struct display *d) {
 
 static volatile sig_atomic_t g_quit = 0;
 volatile int xreal_io_abort = 0;   /* see xreal_stream_io.h */
-static volatile pid_t g_pilot_pid = -1;
+static volatile sig_atomic_t g_pilot_unloaded = 0;
+#define PILOT_SV_CTL "/etc/services/pilot/supervise/control"
+#define PILOT_OFF_MARK "/tmp/pilot-off"
 static int64_t g_lead_us;
 static int g_live; /* XREAL_LIVE=1: raw H.264 screen stream, present on decode */
 /* AirMouse (live only): head motion moves a cursor drawn over the picture; the temple keys
@@ -569,9 +580,16 @@ static uint16_t g_input_port; /* network order */
 static char g_input_path[192];
 static int g_stretch = 0;
 static int64_t g_guard_us = 8200;
+static int pilot_sv_send(const char *cmd) {
+    int fd = open(PILOT_SV_CTL, O_WRONLY | O_NONBLOCK);
+    if (fd < 0) return -1;
+    ssize_t n = write(fd, cmd, strlen(cmd));
+    close(fd);
+    return n == (ssize_t)strlen(cmd) ? 0 : -1;
+}
 static void on_sig(int sig) { (void)sig; g_quit = 1; xreal_io_abort = 1; }
 static void on_fatal(int sig) {
-    if (g_pilot_pid > 0) kill(g_pilot_pid, SIGCONT);
+    if (g_pilot_unloaded && access(PILOT_OFF_MARK, F_OK) != 0) (void)pilot_sv_send("o");
     _exit(128 + sig);
 }
 
@@ -602,22 +620,63 @@ static pid_t find_pilot_pid(void) {
     struct dirent *de;
     while ((de = readdir(dir)) != NULL) {
         if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
-        char path[64], comm[32];
-        snprintf(path, sizeof(path), "/proc/%.20s/comm", de->d_name);
+        char path[64], buf[128];
+        snprintf(path, sizeof(path), "/proc/%.20s/stat", de->d_name);
         int fd = open(path, O_RDONLY);
         if (fd < 0) continue;
-        ssize_t n = read(fd, comm, sizeof(comm) - 1);
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
         close(fd);
         if (n > 0) {
-            comm[n] = '\0';
-            if (strcmp(comm, "pilot\n") == 0 || strcmp(comm, "pilot") == 0) {
-                found = (pid_t)strtol(de->d_name, NULL, 10);
-                break;
+            buf[n] = '\0';
+            char *lp = strchr(buf, '(');
+            char *rp = strrchr(buf, ')');
+            if (lp && rp && rp > lp && (size_t)(rp - lp - 1) == 5 && strncmp(lp + 1, "pilot", 5) == 0) {
+                char state = (rp[1] == ' ') ? rp[2] : '\0';
+                if (state != 'Z' && state != 'X') {
+                    found = (pid_t)strtol(de->d_name, NULL, 10);
+                    break;
+                }
             }
         }
     }
     closedir(dir);
     return found;
+}
+
+static int unload_pilot_for_playback(void) {
+    pid_t pid = find_pilot_pid();
+    if (pid <= 0) return 0;
+    if (pilot_sv_send("d") == 0) {
+        for (int i = 0; i < 16; i++) {
+            usleep(50000);
+            if (find_pilot_pid() <= 0) break;
+        }
+        if (find_pilot_pid() > 0) {
+            pilot_sv_send("dk");
+            for (int i = 0; i < 20; i++) {
+                usleep(50000);
+                if (find_pilot_pid() <= 0) break;
+            }
+        }
+    } else {
+        kill(pid, SIGTERM);
+        usleep(300000);
+        if (find_pilot_pid() > 0) kill(pid, SIGKILL);
+    }
+    g_pilot_unloaded = 1;
+    printf("Unloaded Pilot (was pid %d) for playback\n", (int)pid);
+    fflush(stdout);
+    return 1;
+}
+
+static void reload_pilot_after_playback(void) {
+    if (!g_pilot_unloaded) return;
+    g_pilot_unloaded = 0;
+    if (access(PILOT_OFF_MARK, F_OK) == 0) return;
+    if (pilot_sv_send("o") == 0) {
+        puts("Reloaded Pilot (sv once)");
+        fflush(stdout);
+    }
 }
 
 static int64_t now_us(void) {
@@ -2177,6 +2236,8 @@ struct playback {
     int64_t stream_report_at, stream_position;
     int adaptive_cpu, cpu_step, cpu_floor;
     int64_t cpu_headroom_since;
+    int prox_off, prox_paused;
+    int64_t prox_next_us, prox_off_since_us;
 };
 
 /* Measured on One Pro (hardware decoder, clock pinned): 1080p30 had 0 of 149 frames
@@ -2271,6 +2332,88 @@ static void wait_for_paused_input(const struct playback *p, int64_t now) {
     }
 }
 
+static void load_glasses_hw_prefs(int *brightness, int *dimming) {
+    *brightness = 500;
+    *dimming = 253;
+    FILE *f = fopen("/usrdata/opt/var/glasses.conf", "r");
+    if (!f) return;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        if (line[0] == '#') continue;
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        int v = (int)strtol(eq + 1, NULL, 10);
+        if (strcmp(line, "brightness") == 0 && v >= 0 && v <= 500) *brightness = v;
+        else if (strcmp(line, "dimming") == 0 && v >= 1 && v <= 253) *dimming = v;
+    }
+    fclose(f);
+}
+
+static void player_set_ec(int duty) {
+    if (duty < 1) duty = 1;
+    if (duty > 253) duty = 253;
+    int fd = open("/dev/ec", O_RDWR);
+    if (fd < 0) return;
+    uint8_t cmd[2] = {(uint8_t)duty, 1};
+    (void)ioctl(fd, 0x40026502UL, cmd);
+    (void)ioctl(fd, 0x40026503UL, cmd);
+    close(fd);
+}
+
+static int player_is_worn(void) {
+    int fd = open("/dev/cap_sensor", O_RDWR);
+    if (fd < 0) return -1;
+    uint8_t state = 0;
+    int rc = ioctl(fd, 0x80014901UL, &state);
+    close(fd);
+    if (rc != 0) return -1;
+    if (state == 1) return 1;
+    if (state == 2) return 0;
+    return -1;
+}
+
+static void poll_proximity(struct playback *p, int64_t now) {
+    if (now < p->prox_next_us) return;
+    p->prox_next_us = now + 250000;
+
+    int worn = player_is_worn();
+    if (worn < 0) return;
+
+    if (worn == 1) {
+        p->prox_off_since_us = 0;
+        if (p->prox_off) {
+            p->prox_off = 0;
+            int bright = 500, dim = 253;
+            load_glasses_hw_prefs(&bright, &dim);
+            if (p->adaptive_cpu) playback_cpu_step(p, CPU_FAST);
+            if (g_disp_set_screen) (void)g_disp_set_screen(1);
+            if (g_disp_set_lum) (void)g_disp_set_lum(bright);
+            player_set_ec(dim);
+            if (p->prox_paused) {
+                p->prox_paused = 0;
+                p->buttons->paused = 0;
+            }
+            puts("[prox] glasses worn: OLED on, EC restored, playback active");
+            fflush(stdout);
+        }
+    } else {
+        if (!p->prox_off_since_us) p->prox_off_since_us = now;
+        if (!p->prox_off && now - p->prox_off_since_us >= 600000) {
+            p->prox_off = 1;
+            if (!p->buttons->paused && !g_live) {
+                p->buttons->paused = 1;
+                p->prox_paused = 1;
+            }
+            player_set_ec(1);
+            if (g_disp_set_screen) (void)g_disp_set_screen(0);
+            if (p->adaptive_cpu) (void)set_cpu_max_freq("504000\n", NULL, 0);
+            puts("[prox] glasses removed: EC clear, OLED off, power-save");
+            fflush(stdout);
+        }
+    }
+}
+
 /* Return early for control requests, including seeks while paused. */
 static int wait_for_position(struct playback *p, int64_t due_us) {
     struct video_presenter *presenter = &p->presenter;
@@ -2278,6 +2421,7 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
         if (__atomic_load_n(&presenter->failed, __ATOMIC_ACQUIRE)) return -1;
         poll_buttons(p->buttons);
         int64_t now = now_us();
+        poll_proximity(p, now);
         int phase_changed = p->buttons->paused != (p->paused_at_us != 0);
         int ui_changed = p->buttons->ui_dirty || p->buttons->vol_changed || phase_changed;
         if (phase_changed) p->stream_report_at = 0;
@@ -2819,16 +2963,8 @@ int main(int argc, char **argv) {
     int boosted = (set_cpu_max_freq(playback_frequencies[CPU_FAST], saved_freq, sizeof(saved_freq)) == 0);
     playback.adaptive_cpu = boosted;
     playback.cpu_step = CPU_FAST;
-    pid_t pilot_pid = -1;
     if (pause_pilot) {
-        pilot_pid = find_pilot_pid();
-        if (pilot_pid > 0 && kill(pilot_pid, SIGSTOP) == 0) {
-            g_pilot_pid = pilot_pid;
-            printf("Paused Pilot (pid %d) during playback\n", (int)pilot_pid);
-            fflush(stdout);
-        } else {
-            pilot_pid = -1;
-        }
+        (void)unload_pilot_for_playback();
     }
 
     /* --audio-url: audio from its own stream (XREAL Cloud: the video is raw H.264) */
@@ -2942,13 +3078,10 @@ cleanup:
     close_display(&display);
     if (!g_no_audio) xreal_audio_stop(&playback.audio);
     close_video(&video);
-    if (pilot_pid > 0) {
-        g_pilot_pid = -1;
-        kill(pilot_pid, SIGCONT);
-        printf("Resumed Pilot (pid %d)\n", (int)pilot_pid);
-    }
+    reload_pilot_after_playback();
     if (boosted && saved_freq[0]) {
         set_cpu_max_freq(saved_freq, NULL, 0);
     }
-    return status;
+    fflush(stdout);
+    _exit(status);
 }

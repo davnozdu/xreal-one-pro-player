@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parent
 STUBS = [
     ('libc.so.6', 'GLIBC_2.17', [
         '__libc_start_main', 'printf', 'puts', 'fflush', 'stdout', 'malloc', 'calloc', 'realloc', 'free',
-        'memset', 'memcpy', 'memmove', 'strcmp', 'strncmp', 'strlen', 'strrchr', 'strtol', 'strtod', 'strstr', 'open', 'read', 'write',
+        'memset', 'memcpy', 'memmove', 'strcmp', 'strncmp', 'strlen', 'strchr', 'strrchr', 'strtol', 'strtod', 'strstr', 'open', 'read', 'write',
         'close', 'usleep',
         'mkdtemp', 'snprintf', 'unlink', 'rmdir', 'pipe', 'poll', 'fork', 'getpid', 'getppid', 'prctl', 'waitpid',
         'fcntl', 'flock', 'kill', '_exit', 'execl', 'execv', 'alarm', 'opendir', 'readdir', 'closedir',

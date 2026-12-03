@@ -2595,7 +2595,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     p->cpu_floor = v->stream->codecpar->width <= 1280 && v->stream->codecpar->height <= 720 ? 0 : 1;
     if (p->adaptive_cpu && p->paused_at_us && g_cfg.dof_mode == XREAL_DOF_OFF)
         playback_cpu_step(p, CPU_IDLE);
-    g_direct = (g_live || g_cfg.dof_mode == XREAL_DOF_OFF) && d->rgb565 && d->num_buffers >= 3 &&
+    g_direct = g_live && d->rgb565 && d->num_buffers >= 4 &&
                access("/usrdata/opt/var/nodirect", F_OK) != 0;
     for (int i = 0; i < d->num_buffers; i++) if (!d->cached_pixels[i]) g_direct = 0;
     printf("[player] %s (%d display buffers)\n",

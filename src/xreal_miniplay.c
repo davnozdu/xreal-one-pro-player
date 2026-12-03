@@ -361,8 +361,11 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
     int reserve_decoder_memory = phone_stream || (int64_t)req_w * req_h > 1280 * 720;
     /* Live: the picture is converted straight into a display buffer, and the VO keeps two
      * queued; with two buffers the one being written was still on screen (torn picture). */
+    /* Use 2 display buffers for normal playback (8.3 MB MMZ, default VO double-buffering
+     * with 8.2 ms guard). Keep 4 buffers only for live direct-to-display streams. */
+    (void)reserve_decoder_memory;
     d->num_buffers = g_zerocopy ? 1
-                   : d->rgb565 ? ((reserve_decoder_memory && !g_live) ? 3 : OSD_MAX_BUFFERS)
+                   : (d->rgb565 && g_live) ? OSD_MAX_BUFFERS
                    : 2;
     struct display_pool_config config = {.block_size = d->frame_bytes, .block_count = (uint32_t)d->num_buffers};
     /* XREAL_DISPLAY_POOL borrows blocks from an existing firmware VB pool (e.g. the idle

@@ -2505,13 +2505,19 @@ static int player_is_worn(void) {
 /* The panel comes back from power-save with only one eye's channel running. */
 static void restore_eye_layers(struct playback *p) {
     if (!p->display || !g_vo_enable_layer) return;
+    int failed = 0;
     for (int eye = 0; eye < 2; eye++) {
         int layer = display_layers[eye];
-        (void)g_vo_enable_layer(layer);
-        if (g_vo_enable_chn) (void)g_vo_enable_chn(layer, 0);
+        int layer_rc = g_vo_enable_layer(layer);
+        int chn_rc = g_vo_enable_chn ? g_vo_enable_chn(layer, 0) : -1;
+        if (layer_rc != 0 || chn_rc != 0) {
+            printf("[prox] eye %d restore failed: layer=%d channel=%d\n", eye, layer_rc, chn_rc);
+            failed = 1;
+        }
     }
-    p->display->enabled = 1;
-    printf("[prox] eye layers re-enabled after power-save\n");
+    /* Keep both entries for close_display even if one enable call failed. */
+    p->display->enabled = 2;
+    if (!failed) puts("[prox] both eye layers re-enabled after power-save");
     fflush(stdout);
 }
 
@@ -2740,7 +2746,8 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
      * not converted. 60 fps material is rare here, so halve by default. */
     int present_stride = 1;
     double src_fps = fps.num > 0 && fps.den > 0 ? (double)fps.num / (double)fps.den : 0;
-    if (src_fps > 34.0) present_stride = 2;
+    /* Keep the live stream path's low-latency every-frame presentation intact. */
+    if (!g_live && src_fps > 34.0) present_stride = 2;
     const char *stride_env = getenv("XREAL_PRESENT_STRIDE");
     if (stride_env && *stride_env) {
         int s = atoi(stride_env);

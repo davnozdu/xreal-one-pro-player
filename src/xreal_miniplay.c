@@ -519,7 +519,10 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
             }
             int r_attr = set_layer_attr(layer, attr);
             if (g_vo_scale) { printf("vo: attr rc=%d img=%ux%u disp=%ux%u\n", r_attr, img_w, img_h, disp_w, disp_h); fflush(stdout); }
-            int r_pos = r_attr == 0 ? set_layer_pos(layer, pos) : -1;
+            /* The video layer position call blocks when the image size differs from the
+             * display size; with the scaler the attribute already carries both sizes. */
+            const char *skip_pos = getenv("XREAL_VO_SKIP_POS");
+            int r_pos = (r_attr == 0 && !(skip_pos && skip_pos[0] == '1')) ? set_layer_pos(layer, pos) : 0;
             int r_en = r_pos == 0 ? enable_layer(layer) : -1;
             int r_chn = r_en == 0 ? set_chn_attr(layer, 0, chn) : -1;
             int r_ech = r_chn == 0 ? enable_chn(layer, 0) : -1;
@@ -531,6 +534,13 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
                 printf("VO90 setup eye %d failed: attr=%d pos=%d en=%d chn=%d ech=%d\n",
                        eye, r_attr, r_pos, r_en, r_chn, r_ech);
             }
+        }
+        /* With the VO scaler the layer is set up with its own image size and channel attrs;
+         * falling back to enable_osd_vo_layer on a half-configured layer wedges the driver
+         * (only a reboot clears it), so fail cleanly instead. */
+        if (!ok && vo_scale) {
+            printf("VO scaler: eye %d channel refused, leaving the layer alone\n", eye);
+            return -1;
         }
         if (!ok && enable(eye, 0, 0, d->width, d->height, OLED_FORMAT) != 0) {
             printf("Cannot enable OLED layer %d\n", eye);
@@ -2723,6 +2733,24 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     int64_t interval = fps.num > 0 && fps.den > 0 ?
         av_rescale_q(1, av_inv_q(fps), AV_TIME_BASE_Q) : AV_TIME_BASE / 30;
     if (interval < 10000 || interval > AV_TIME_BASE) interval = AV_TIME_BASE / 30;
+    /* A presented frame costs about 17 ms at the clock this box is pinned to (1584 MHz):
+     * scaling to the panel plus handing it to the VO. That is the whole budget of a 60 Hz
+     * source, so frames came and went at random. Presenting every second frame of a 50/60
+     * stream gives each picture 33 ms and costs half the CPU; the decoded frame is simply
+     * not converted. 60 fps material is rare here, so halve by default. */
+    int present_stride = 1;
+    double src_fps = fps.num > 0 && fps.den > 0 ? (double)fps.num / (double)fps.den : 0;
+    if (src_fps > 34.0) present_stride = 2;
+    const char *stride_env = getenv("XREAL_PRESENT_STRIDE");
+    if (stride_env && *stride_env) {
+        int s = atoi(stride_env);
+        if (s >= 1 && s <= 4) present_stride = s;
+    }
+    if (present_stride > 1) {
+        printf("Presenting every %d%s frame of a %.2f fps source\n",
+               present_stride, present_stride == 2 ? "nd" : "th", src_fps);
+        fflush(stdout);
+    }
     p->adaptive_cpu = p->adaptive_cpu && v->hardware_decoder && !d->planar &&
         fps.num > 0 && fps.den > 0 && (int64_t)fps.num <= 30LL * fps.den;
     p->cpu_floor = v->stream->codecpar->width <= 1280 && v->stream->codecpar->height <= 720 ? 0 : 1;
@@ -2755,7 +2783,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     int64_t seek_to = 0;
     int64_t dt_min = INT64_MAX, dt_max = 0, dt_sum = 0;
     int dt_count = 0, dt_spikes = 0;
-    int shown = 0, dropped = 0;
+    int shown = 0, dropped = 0, present_index = 0;
     int result = 0, image_index = 0, paused_seek = 0, sync_stream_seek = 0;
 
     while (!g_quit && (!p->end_us || now_us() < p->end_us)) {
@@ -2853,13 +2881,19 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             p->clock_us = now_us() - pts;
         } else {
             int64_t now = now_us();
-            if (now - p->clock_us - pts > 2 * interval &&
-                now - last_rendered_at < 2 * interval) {
+            if (now - p->clock_us - pts > (int64_t)present_stride * 2 * interval &&
+                now - last_rendered_at < (int64_t)present_stride * 2 * interval) {
                 boost_playback_cpu(p);
                 dropped++;
                 last_pts = pts;
                 continue;
             }
+        }
+        /* Halved presentation: the decoded frame is dropped before the expensive scale,
+         * so a 60 fps stream costs the same CPU as a 30 fps one. */
+        if (present_stride > 1 && (present_index++ % present_stride) != 0) {
+            last_pts = pts;
+            continue;
         }
         /* Scale the next frame while the presenter keeps tracking on the current image. */
         struct video_image *image = &v->images[image_index];

@@ -2749,7 +2749,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     /* Keep the live stream path's low-latency every-frame presentation intact. */
     if (!g_live && src_fps > 34.0) present_stride = 2;
     const char *stride_env = getenv("XREAL_PRESENT_STRIDE");
-    if (stride_env && *stride_env) {
+    if (!g_live && stride_env && *stride_env) {
         int s = atoi(stride_env);
         if (s >= 1 && s <= 4) present_stride = s;
     }

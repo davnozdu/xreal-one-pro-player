@@ -70,6 +70,8 @@ struct xreal_vdec {
     int ready_q[VDEC_READY_CAP];
     int q_count, reorder_depth, ready_head, ready_tail, ready_count, current_slot;
     int active, fps, width, height, bitrate, pending, max_pending, eof, pts_logged, live, level;
+    int vendor_codec;   /* 1 = H.264, 2 = HEVC in the vendor API */
+    const char *codec_name;
     int skipped;   /* live: decoded pictures dropped because a newer one was already ready */
     int live_aud, live_idle, live_zero;
     int64_t st_read_us, st_hw_us, st_copy_us;   /* live stats, taken by xreal_vdec_take_stats */
@@ -129,8 +131,7 @@ static int env_int(const char *name, int fallback) {
 }
 
 static int start_decoder(struct xreal_vdec *d) {
-    const int h264 = 1;
-    int profile = env_int("XREAL_VDEC_PROFILE", 3);
+    int profile = env_int("XREAL_VDEC_PROFILE", d->vendor_codec == 2 ? 1 : 3);
     int high_res = (d->width * d->height) > (1280 * 720);
     int queued_frames = env_int("XREAL_VDEC_QUEUE", high_res ? 4 : 10);
     int references = env_int("XREAL_VDEC_REFS", high_res ? 2 : 4);
@@ -141,7 +142,8 @@ static int start_decoder(struct xreal_vdec *d) {
     /* A stream without VUI bitstream_restriction makes the decoder hold a full DPB before its
      * first picture: MaxDpbFrames from the level and frame size (H.264 table A-1). A WhatsApp
      * Baseline 768x576 L3.1 video needs 10 and never started with 8 packets in flight. */
-    int dpb = dpb_frames(d->level, d->width, d->height);
+    /* dpb_frames() reads the H.264 level table; an HEVC level has other numbers. */
+    int dpb = d->vendor_codec == 2 ? 8 : dpb_frames(d->level, d->width, d->height);
     int pending = dpb + 2 > 8 ? dpb + 2 : 8;
     if (pending > VDEC_MAX_PENDING) pending = VDEC_MAX_PENDING;
     d->max_pending = env_int("XREAL_VDEC_PENDING", d->live ? 1 : pending);
@@ -149,7 +151,7 @@ static int start_decoder(struct xreal_vdec *d) {
     printf("[vdec] start profile=%d queue=%d refs=%d %dx%d br=%d fps=%d level=%d pending=%d\n",
             profile, queued_frames, references, d->width, d->height, d->bitrate, d->fps, d->level, d->max_pending);
     {
-        int rc = d->start(d->handle, h264, profile, d->width, d->height,
+        int rc = d->start(d->handle, d->vendor_codec, profile, d->width, d->height,
                           d->bitrate, d->fps, queued_frames, references);
         if (vdbg_on()) { printf("[vdbg] start rc=%d %dx%d q=%d refs=%d\n", rc, d->width, d->height, queued_frames, references); fflush(stdout); }
         if (rc != 0) return -1;
@@ -256,13 +258,21 @@ void xreal_vdec_close(struct xreal_vdec *d) {
 
 struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
     const AVCodecParameters *params = stream->codecpar;
-    if (params->codec_id != AV_CODEC_ID_H264 || params->width <= 0 || params->height <= 0 ||
+    if ((params->codec_id != AV_CODEC_ID_H264 && params->codec_id != AV_CODEC_ID_HEVC) ||
+        params->width <= 0 || params->height <= 0 ||
         params->width > 1920 || params->height > 1080) return NULL;
-    const AVBitStreamFilter *bsf = av_bsf_get_by_name("h264_mp4toannexb");
+    /* The vendor HEVC channel starts but never returns a picture, and a start it does
+     * not finish keeps the VDEC module busy for the rest of the boot, which would cost
+     * us the working H.264 path. Kept behind an environment switch as an experiment. */
+    if (params->codec_id == AV_CODEC_ID_HEVC && !env_int("XREAL_VDEC_HEVC", 0)) return NULL;
+    const AVBitStreamFilter *bsf = av_bsf_get_by_name(
+        params->codec_id == AV_CODEC_ID_HEVC ? "hevc_mp4toannexb" : "h264_mp4toannexb");
     if (!bsf) return NULL;
     struct xreal_vdec *d = calloc(1, sizeof(*d));
     if (!d) return NULL;
     d->stream = stream;
+    d->vendor_codec = params->codec_id == AV_CODEC_ID_HEVC ? 2 : 1;
+    d->codec_name = params->codec_id == AV_CODEC_ID_HEVC ? "HEVC" : "H.264";
     d->audio_stream_index = -1;
     d->width = params->width;
     d->height = params->height;
@@ -326,7 +336,7 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
     }
     d->sync_init = 1;
     if (create(&d->handle) != 0 || !d->handle || start_decoder(d) != 0) goto fail;
-    printf("Hardware H.264 decoder ready: %dx%d at %d fps (cached=%d)\n",
+    printf("Hardware %s decoder ready: %dx%d at %d fps (cached=%d)\n", d->codec_name,
            d->width, d->height, d->fps, !!(d->mmap_cache && d->munmap_cache && d->invalid_cache_pa));
     fflush(stdout);
     return d;
@@ -487,6 +497,16 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
                        n, rc, hw.metadata ? "yes" : "no", d->pending, d->eof);
                 fflush(stdout);
             }
+        }
+        /* HEVC reports -1 while its DPB is still filling, H.264 reports 0; both mean
+         * "no picture yet". Give the decoder a few more packets before calling it dead:
+         * a 1280x720 HEVC stream needs more than the 10 packets the queue allows. */
+        for (int tries = 0; rc != 0 && !hw.metadata && !d->eof && !d->stop_thread && tries < 40; tries++) {
+            /* Keep feeding past the queue limit while the first picture is missing:
+             * a 720p HEVC stream had nothing after the 10 packets the limit allows. */
+            if (send_packet(d, format) < 0) break;
+            usleep(2000);
+            rc = d->receive(d->handle, &hw, 0);
         }
         if (rc != 0 || !hw.metadata) return d->eof ? 0 : -1;
     }

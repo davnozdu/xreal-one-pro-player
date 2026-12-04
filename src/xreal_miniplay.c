@@ -1729,6 +1729,12 @@ static int open_video(struct video *v, const char *path, int prefer_hardware, in
     if (!v->codec || !v->packet || !v->frame ||
         avcodec_parameters_to_context(v->codec, v->stream->codecpar) < 0) return -1;
     v->codec->thread_count = 4;
+    /* Frame threading, never slice threading. Measured at 1.92 GHz on the device
+     * (bench, 4 threads): VP9 1080p is 25.8 ms/frame with frame threading and 140 ms
+     * with slice, VP9 720p 13.6 against 25.8, H.264 1080p 23.0 against 56.8. The
+     * default FRAME|SLICE lets the decoder pick slice for VP9, which is how 1080p
+     * ended up at 30-50 ms and dropping frames. */
+    v->codec->thread_type = FF_THREAD_FRAME;
     int result = avcodec_open2(v->codec, decoder, NULL);
     if (result == AVERROR(ENOSYS) && stream_retry) *stream_retry = STREAM_NEEDS_CODEC;
     return result;

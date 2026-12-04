@@ -309,13 +309,10 @@ void xreal_audio_set_delay_ms(int ms) {
 }
 
 
-/* Time from handing a sample to xreal_audiod to hearing it, measured end to end on the
- * glasses: 350 ms. It used to be derived as "lead + 60" from
- * /usrdata/opt/var/audiod-lead-ms (400 since the crackle fix), which overstated the
- * real delay by ~110 ms and left the sound ahead of the lips. The daemon's lead is a
- * buffer fill level, not the delay the ear hears, so the two are kept apart now.
- * Override: XREAL_AUDIO_LATENCY_MS, or a number in /usrdata/opt/var/audio-latency-ms. */
-#define SINK_LATENCY_MS 350
+/* Default compensation for the configured 400 ms daemon buffer plus 60 ms
+ * output allowance. Override with XREAL_AUDIO_LATENCY_MS or
+ * /usrdata/opt/var/audio-latency-ms when calibrating the output path. */
+#define SINK_LATENCY_MS 460
 static int64_t sink_latency_us(void) {
     static int64_t latency = -1;
     if (latency < 0) {

@@ -174,7 +174,7 @@ static int g_rgb565 = 1;
 
 struct player_config {
     int volume;      /* 0..100 */
-    int seek_step;   /* seconds: 5, 10, 15, 30, 60 */
+    int seek_step;   /* seconds */
     int updown_mode; /* 0 = seek, 1 = volume */
     int stretch;     /* 0 = fit aspect, 1 = stretch */
     int rgb565;      /* 1 = 4-buffer RGB565 (default), 0 = ARGB8888 */
@@ -231,7 +231,7 @@ static void load_config(void) {
             if (v >= 0 && v <= 4) g_cfg.audio_boost = v;
         } else if (starts_with(line, "seek_step=")) {
             int s = (int)strtol(line + 10, NULL, 10);
-            if (s >= 1 && s <= 300) g_cfg.seek_step = s;
+            if (s >= 1 && s <= 1200) g_cfg.seek_step = s;
         } else if (starts_with(line, "updown_mode=")) {
             g_cfg.updown_mode = (starts_with(line + 12, "vol") || line[12] == '1') ? 1 : 0;
         } else if (starts_with(line, "stretch=")) {
@@ -1236,7 +1236,7 @@ struct btn_state {
 };
 
 static int step_seek_value(int cur, int dir) {
-    static const int steps[] = {5, 10, 15, 30, 60};
+    static const int steps[] = {5, 10, 15, 30, 60, 600, 1200};
     int n = (int)(sizeof(steps) / sizeof(steps[0]));
     int idx = 1;
     for (int i = 0; i < n; i++) {
@@ -1280,6 +1280,7 @@ static void draw_menu(struct display *d, const struct btn_state *b, const struct
     snprintf(lines[4], sizeof(lines[4]), "VOLUME: %3d%%", cfg->volume);
     if (g_live) snprintf(lines[5], sizeof(lines[5]), "AIRMOUSE: %s",
                          g_airmouse == 2 ? "AUTO-HIDE" : g_airmouse ? "ON" : "OFF");
+    else if (cfg->seek_step >= 60) snprintf(lines[5], sizeof(lines[5]), "SEEK STEP: %d min", cfg->seek_step / 60);
     else snprintf(lines[5], sizeof(lines[5]), "SEEK STEP: %ds", cfg->seek_step);
     snprintf(lines[6], sizeof(lines[6]), "ASPECT: %s", cfg->stretch ? "STRETCH" : "FIT");
     snprintf(lines[7], sizeof(lines[7]), "AUDIO BOOST: +%d dB", cfg->audio_boost * 3);
@@ -2812,6 +2813,10 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             }
             int64_t ts = av_rescale_q(target + v->origin_us, AV_TIME_BASE_Q, v->stream->time_base);
             boost_playback_cpu(p);
+            /* Drain shared audio while joining the demux worker. Its packet pipe
+             * can otherwise fill while audio is paused during a seek. */
+            if (p->shared_audio && audio_update(&p->audio, now_us() - target, 1, target) != 0)
+                return -1;
             v->prefetched = 0;
             if (v->hardware_decoder) xreal_vdec_prepare_seek(v->hardware_decoder);
             else sw_stop(v);   /* the worker owns the codec and the format context */
@@ -2830,11 +2835,11 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
                 last_rendered_at = 0;
                 seek_to = target;
                 paused_seek = p->paused_at_us != 0;
-                sync_stream_seek = p->stream_status >= 0;
+                sync_stream_seek = p->shared_audio || p->stream_status >= 0;
                 p->progress_until = now_us() + 3 * (int64_t)AV_TIME_BASE;
                 p->clock_us = (p->paused_at_us ? p->paused_at_us : now_us()) - target;
                 if (audio_update(&p->audio, p->clock_us,
-                                       !p->paused_at_us && !sync_stream_seek, target) != 0) {
+                                       p->shared_audio || (!p->paused_at_us && !sync_stream_seek), target) != 0) {
                     puts("Cannot send seek to the XREAL audio worker");
                     return -1;
                 }
@@ -2875,7 +2880,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         if (sync_stream_seek) {
             sync_stream_seek = 0;
             p->clock_us = (p->paused_at_us ? p->paused_at_us : now_us()) - pts;
-            if (p->have_frame && audio_update(&p->audio, p->clock_us, !p->paused_at_us, -1) != 0)
+            if (audio_update(&p->audio, p->clock_us, !p->paused_at_us, -1) != 0)
                 return -1;
         }
         if (!p->have_frame) {

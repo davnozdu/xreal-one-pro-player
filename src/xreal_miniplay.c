@@ -103,6 +103,9 @@ enum { OSD_MAX_BUFFERS = 4 };
 /* XREAL_ZEROCOPY=1 (live only, experimental): the decoder's YUV420P buffer goes straight to
  * the VO layers by physical address, no CPU conversion or copy. */
 static int g_zerocopy;
+/* XREAL_VO_SCALE=1: hand the display service a buffer at the video's own size and let
+ * the VO stretch it to the panel, instead of scaling on the CPU into a full-size one. */
+static int g_vo_scale;
 static int g_live;   /* tentative definition; set in main from XREAL_LIVE */
 /* Live stage timing (us totals since the last report), printed every 5 s. */
 static volatile int64_t g_st_compose, g_st_flush, g_st_show, g_st_shown, g_st_poses;
@@ -348,8 +351,17 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
     if (set_screen) (void)set_screen(1);
 
     int can_vo_scale = (set_layer_attr && set_layer_pos && enable_layer && set_chn_attr && enable_chn);
-    d->width = OLED_WIDTH;
-    d->height = OLED_HEIGHT;
+    /* A buffer the size of the video lets the VO do the upscale: the copy then costs one
+     * pass over 1280x720 instead of a table-gather over 1920x1080. */
+    int vo_scale = g_vo_scale && can_vo_scale && req_w > 1 && req_h > 1 &&
+                   req_w <= OLED_WIDTH && req_h <= OLED_HEIGHT &&
+                   (req_w < OLED_WIDTH || req_h < OLED_HEIGHT);
+    d->width = vo_scale ? ((req_w + 1) & ~1) : OLED_WIDTH;
+    d->height = vo_scale ? ((req_h + 1) & ~1) : OLED_HEIGHT;
+    if (vo_scale) {
+        printf("VO scaler: %dx%d buffer stretched to %dx%d\n", d->width, d->height, OLED_WIDTH, OLED_HEIGHT);
+        fflush(stdout);
+    }
     d->rgb565 = (g_rgb565 && can_vo_scale && !g_zerocopy) ? 1 : 0;
     uint32_t osd_fmt = g_zerocopy ? OLED_YUV_FORMAT : d->rgb565 ? OLED_RGB565_FORMAT : OLED_FORMAT;
     uint32_t bpp = d->rgb565 ? 2u : 4u;
@@ -394,6 +406,7 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
         config.block_count = 1;
         d->pool = create_pool(&config);
     }
+    if (g_vo_scale) { printf("vo: pool=%d blocks=%d block_bytes=%u\n", d->pool, d->num_buffers, d->frame_bytes); fflush(stdout); }
     if (d->pool < 0) {
         puts("Cannot create the display buffer pool");
         return -1;
@@ -445,6 +458,7 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
             return -1;
         }
         d->allocated++;
+        if (g_vo_scale) { printf("vo: frame %d %ux%u stride=%u\n", i, frame->width, frame->height, frame->plane_stride); fflush(stdout); }
         if (d->rgb565) {
             frame->plane_stride = (((uint32_t)d->width * 2u) + 127u) & ~127u;
         }
@@ -468,17 +482,20 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
         if (can_vo_scale) {
             uint8_t attr[0x68] = {0};
             uint32_t disp_w = OLED_WIDTH, disp_h = OLED_HEIGHT;
+            uint32_t img_w = (uint32_t)d->width, img_h = (uint32_t)d->height;
             uint32_t fmt = osd_fmt;
             /* The layer rate must match the panel/content rate: driving a 90 Hz
              * layer with 60 fps frames repeats frames unevenly (11/22 ms) and
              * shows up as judder. Measured scanout on this panel is 121.9 Hz. */
             float fps = 120.0f;
-            uint32_t stride = g_zerocopy ? disp_w : ((disp_w * bpp) + 127u) & ~127u;
+            uint32_t stride = g_zerocopy ? disp_w : ((img_w * bpp) + 127u) & ~127u;
             uint32_t one = 1;
+            /* 0x08/0x0c is the rectangle on the panel, 0x10/0x14 the size of the frames we
+             * queue; keeping them apart is what makes the VO stretch the picture. */
             memcpy(attr + 0x08, &disp_w, 4);
             memcpy(attr + 0x0c, &disp_h, 4);
-            memcpy(attr + 0x10, &disp_w, 4);
-            memcpy(attr + 0x14, &disp_h, 4);
+            memcpy(attr + 0x10, &img_w, 4);
+            memcpy(attr + 0x14, &img_h, 4);
             memcpy(attr + 0x18, &fps, 4);
             memcpy(attr + 0x1c, &fmt, 4);
             memcpy(attr + 0x34, &stride, 4);
@@ -494,10 +511,12 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
                 printf("VO layer %d SetDisplayBufLen(2) rc=0x%x\n", layer, (unsigned)r_bl);
             }
             int r_attr = set_layer_attr(layer, attr);
+            if (g_vo_scale) { printf("vo: attr rc=%d img=%ux%u disp=%ux%u\n", r_attr, img_w, img_h, disp_w, disp_h); fflush(stdout); }
             int r_pos = r_attr == 0 ? set_layer_pos(layer, pos) : -1;
             int r_en = r_pos == 0 ? enable_layer(layer) : -1;
             int r_chn = r_en == 0 ? set_chn_attr(layer, 0, chn) : -1;
             int r_ech = r_chn == 0 ? enable_chn(layer, 0) : -1;
+            if (g_vo_scale) { printf("vo: pos=%d en=%d chn=%d ech=%d\n", r_pos, r_en, r_chn, r_ech); fflush(stdout); }
             if (r_ech == 0) {
                 ok = 1;
                 high_fps_osd++;
@@ -2984,6 +3003,7 @@ int main(int argc, char **argv) {
     g_live = getenv("XREAL_LIVE") && getenv("XREAL_LIVE")[0] == '1';
     g_airmouse = g_live ? 2 : 0;
     if (g_live && access("/usrdata/opt/var/nocache", F_OK) == 0) g_nocache = 1;
+    g_vo_scale = getenv("XREAL_VO_SCALE") && getenv("XREAL_VO_SCALE")[0] == '1';
     g_zerocopy = g_live && ((getenv("XREAL_ZEROCOPY") && getenv("XREAL_ZEROCOPY")[0] == '1') ||
                             access("/usrdata/opt/var/zerocopy", F_OK) == 0);   /* before the IMU starts: it must keep the gyro running */
     while (argc > 1) {

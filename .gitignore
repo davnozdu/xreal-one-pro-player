@@ -1,2 +1,4 @@
 dist/
 __pycache__/
+tools/mvscaler_probe
+tools/vo_scale_probe

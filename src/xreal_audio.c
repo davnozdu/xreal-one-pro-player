@@ -309,29 +309,33 @@ void xreal_audio_set_delay_ms(int ms) {
 }
 
 
-/* Time from handing a sample to xreal_audiod to hearing it: the daemon keeps its lead
- * (/usrdata/opt/var/audiod-lead-ms, 400 since the crackle fix) ahead of audio_service,
- * which adds about 60 ms of its own. A fixed 220 ms left the sound ~240 ms behind the
- * lips once the lead went to 400, and made audiod report "producer late" underruns. */
+/* Time from handing a sample to xreal_audiod to hearing it, measured end to end on the
+ * glasses: 350 ms. It used to be derived as "lead + 60" from
+ * /usrdata/opt/var/audiod-lead-ms (400 since the crackle fix), which overstated the
+ * real delay by ~110 ms and left the sound ahead of the lips. The daemon's lead is a
+ * buffer fill level, not the delay the ear hears, so the two are kept apart now.
+ * Override: XREAL_AUDIO_LATENCY_MS, or a number in /usrdata/opt/var/audio-latency-ms. */
+#define SINK_LATENCY_MS 350
 static int64_t sink_latency_us(void) {
     static int64_t latency = -1;
     if (latency < 0) {
+        long ms = SINK_LATENCY_MS;
         const char *env = getenv("XREAL_AUDIO_LATENCY_MS");
         if (env && *env) {
-            latency = strtol(env, NULL, 10) * 1000LL;
+            ms = strtol(env, NULL, 10);
         } else {
-            long lead = 100;   /* xreal_audiod's default */
-            FILE *f = fopen("/usrdata/opt/var/audiod-lead-ms", "r");
+            FILE *f = fopen("/usrdata/opt/var/audio-latency-ms", "r");
             if (f) {
                 char line[16];
                 if (fgets(line, sizeof(line), f)) {
                     long v = strtol(line, NULL, 10);
-                    if (v >= 20 && v <= 3000) lead = v;
+                    if (v >= 20 && v <= 3000) ms = v;
                 }
                 fclose(f);
             }
-            latency = (lead + 60) * 1000LL;
         }
+        if (ms < 20 || ms > 3000) ms = SINK_LATENCY_MS;
+        latency = (int64_t)ms * 1000LL;
     }
     return latency;
 }

@@ -44,6 +44,9 @@ _Static_assert(offsetof(struct frame_metadata, stride_y) == 0x70, "decoder metad
 
 enum { VDEC_REORDER_DEPTH = 4, VDEC_READY_CAP = 3, VDEC_SLOTS = 8, VDEC_LOOKAHEAD = 32, VDEC_MAX_PENDING = 16 };
 enum { VDEC_TIMESTAMPS = VDEC_LOOKAHEAD + VDEC_MAX_PENDING + VDEC_SLOTS };
+/* Bound the decoder's reference surfaces independently of the torrent ring.
+ * 12.5 MiB fits four aligned 1080p NV12 surfaces, with a little headroom. */
+#define VDEC_REFERENCE_BUDGET (12u * 1024u * 1024u + 512u * 1024u)
 
 struct vdec_slot {
     int64_t pts;
@@ -134,7 +137,21 @@ static int start_decoder(struct xreal_vdec *d) {
     int profile = env_int("XREAL_VDEC_PROFILE", d->vendor_codec == 2 ? 1 : 3);
     int high_res = (d->width * d->height) > (1280 * 720);
     int queued_frames = env_int("XREAL_VDEC_QUEUE", high_res ? 4 : 10);
-    int references = env_int("XREAL_VDEC_REFS", high_res ? 2 : 4);
+    /* Size the reference pool from the H.264 level and frame size, while
+     * keeping it within a fixed memory budget. 1080p Level 4.1 allows four
+     * DPB pictures, which fit in the budget after stride alignment. */
+    int dpb = d->vendor_codec == 2 ? 8 : dpb_frames(d->level, d->width, d->height);
+    int default_references = dpb > 0 ? dpb : (high_res ? 2 : 4);
+    if (!high_res && default_references > 8) default_references -= 2;
+    int aligned_w = (d->width + 63) & ~63;
+    int aligned_h = (d->height + 15) & ~15;
+    uint64_t surface_bytes = (uint64_t)aligned_w * aligned_h * 3 / 2;
+    int budget_references = surface_bytes ? (int)(VDEC_REFERENCE_BUDGET / surface_bytes) : 1;
+    if (budget_references < 1) budget_references = 1;
+    if (default_references > budget_references) default_references = budget_references;
+    int references = env_int("XREAL_VDEC_REFS", default_references);
+    if (references < 1) references = default_references;
+    if (references > budget_references) references = budget_references;
     /* AcquireFrameBuffer is polled without waiting, and a stream with B-frames
      * needs several packets before the first picture leaves the decoder. With 3
      * in flight a 1080p start failed on the first poll; 8 starts and plays it
@@ -143,7 +160,6 @@ static int start_decoder(struct xreal_vdec *d) {
      * first picture: MaxDpbFrames from the level and frame size (H.264 table A-1). A WhatsApp
      * Baseline 768x576 L3.1 video needs 10 and never started with 8 packets in flight. */
     /* dpb_frames() reads the H.264 level table; an HEVC level has other numbers. */
-    int dpb = d->vendor_codec == 2 ? 8 : dpb_frames(d->level, d->width, d->height);
     int pending = dpb + 2 > 8 ? dpb + 2 : 8;
     if (pending > VDEC_MAX_PENDING) pending = VDEC_MAX_PENDING;
     d->max_pending = env_int("XREAL_VDEC_PENDING", d->live ? 1 : pending);

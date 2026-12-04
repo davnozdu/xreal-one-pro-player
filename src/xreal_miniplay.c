@@ -2596,6 +2596,16 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     p->adaptive_cpu = p->adaptive_cpu && v->hardware_decoder && !d->planar &&
         fps.num > 0 && fps.den > 0 && (int64_t)fps.num <= 30LL * fps.den;
     p->cpu_floor = v->stream->codecpar->width <= 1280 && v->stream->codecpar->height <= 720 ? 0 : 1;
+    /* The adaptive ladder above was measured with the hardware decoder, where even
+     * 504 MHz kept 1080p30 on time. Software decoding lives on another planet: the
+     * same 1080p H.264 needs 95 ms/frame at 504 MHz and 40 ms at 1584, VP9 1080p
+     * 123 vs 48, VP9 720p 63 vs 22 (bench, 4 threads). The daemon leaves DP video
+     * at 504, so pin the top step and never step down while decoding in software. */
+    if (!v->hardware_decoder) {
+        p->adaptive_cpu = 1;
+        p->cpu_floor = CPU_FAST;
+        playback_cpu_step(p, CPU_FAST);
+    }
     if (p->adaptive_cpu && p->paused_at_us && g_cfg.dof_mode == XREAL_DOF_OFF)
         playback_cpu_step(p, CPU_IDLE);
     g_direct = g_live && d->rgb565 && d->num_buffers >= 4 &&

@@ -31,6 +31,7 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -3066,7 +3067,7 @@ int main(int argc, char **argv) {
 
     int stream_control = -1, stream_status = -1, audio_track = -1, start_paused = 0, report_tracks = 0;
     int64_t start_ms = -1;
-    int native_yuv = 0, hardware_decode = 1, reorder_depth = 1, pause_pilot = 0;
+    int native_yuv = 0, hardware_decode = 1, reorder_depth = 1;
     g_live = getenv("XREAL_LIVE") && getenv("XREAL_LIVE")[0] == '1';
     g_airmouse = g_live ? 2 : 0;
     if (g_live && access("/usrdata/opt/var/nocache", F_OK) == 0) g_nocache = 1;
@@ -3084,7 +3085,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[1], "--nocache") == 0) g_nocache = 1;
         else if (strcmp(argv[1], "--rgb565") == 0) g_rgb565 = 1;
         else if (strcmp(argv[1], "--argb") == 0) g_rgb565 = 0;
-        else if (strcmp(argv[1], "--pause-pilot") == 0) pause_pilot = 1;
+        else if (strcmp(argv[1], "--pause-pilot") == 0) { /* Compatibility: now the default. */ }
         else if (strcmp(argv[1], "--start-paused") == 0) start_paused = 1;
         else if (strcmp(argv[1], "--report-audio") == 0) report_tracks = 1;
         else if (strcmp(argv[1], "--no-audio") == 0) g_no_audio = 1;
@@ -3157,8 +3158,19 @@ int main(int argc, char **argv) {
     int boosted = (set_cpu_max_freq(playback_frequencies[CPU_FAST], saved_freq, sizeof(saved_freq)) == 0);
     playback.adaptive_cpu = boosted;
     playback.cpu_step = CPU_FAST;
-    if (pause_pilot) {
-        (void)unload_pilot_for_playback();
+    (void)unload_pilot_for_playback();
+    const char *prepare = "/usrdata/opt/bin/pilot-off.sh";
+    if (hardware_decode && !demo && access(prepare, R_OK) == 0) {
+        pid_t child = fork();
+        if (child == 0) {
+            execl("/bin/sh", "sh", prepare, (char *)NULL);
+            _exit(127);
+        }
+        int rc = -1;
+        if (child > 0) {
+            while (waitpid(child, &rc, 0) < 0 && errno == EINTR) {}
+        }
+        if (rc != 0) puts("Could not prepare the decoder memory pool");
     }
 
     /* --audio-url: audio from its own stream (XREAL Cloud: the video is raw H.264) */

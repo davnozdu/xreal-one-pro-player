@@ -1629,7 +1629,16 @@ static void restore_cursor_patch(struct display *d) {
 }
 
 
+struct sw_decode {
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t wake;
+    int started, stop, ready, eof, failed;
+    AVFrame *frame;      /* the frame being decoded while the main loop works on the last one */
+};
+
 struct video {
+    struct sw_decode sw;
     AVFormatContext *format;
     AVCodecContext *codec;
     AVPacket *packet;
@@ -1710,6 +1719,8 @@ static int open_video(struct video *v, const char *path, int prefer_hardware, in
     }
     v->frame = av_frame_alloc();
     if (!v->frame) return -1;
+    pthread_mutex_init(&v->sw.lock, NULL);
+    pthread_cond_init(&v->sw.wake, NULL);
     if (prefer_hardware) {
         v->hardware_decoder = xreal_vdec_open(v->stream, reorder_depth);
         if (v->hardware_decoder) {
@@ -1771,15 +1782,9 @@ static void close_video(struct video *v) {
     avformat_close_input(&v->format);
 }
 
-static int decode_video(struct video *v) {
-    if (v->prefetched) {
-        int result = v->prefetched;
-        v->prefetched = 0;
-        return result;
-    }
-    if (v->hardware_decoder) return xreal_vdec_next(v->hardware_decoder, v->format, v->frame);
+static int decode_into(struct video *v, AVFrame *out) {
     while (1) {
-        int result = avcodec_receive_frame(v->codec, v->frame);
+        int result = avcodec_receive_frame(v->codec, out);
         if (result == 0) return 1;
         if (result == AVERROR_EOF) return 0;
         if (result != AVERROR(EAGAIN)) return -1;
@@ -1796,6 +1801,76 @@ static int decode_video(struct video *v) {
         result = avcodec_send_packet(v->codec, v->draining ? NULL : v->packet);
         if (result < 0 && result != AVERROR_EOF) return -1;
     }
+}
+
+static int decode_video(struct video *v) {
+    if (v->prefetched) {
+        int result = v->prefetched;
+        v->prefetched = 0;
+        return result;
+    }
+    if (v->hardware_decoder) return xreal_vdec_next(v->hardware_decoder, v->format, v->frame);
+    return decode_into(v, v->frame);
+}
+
+/* Software decoding ran in the playback loop, so preparing the picture waited for the
+ * next decode and vice versa: 31 ms of decode plus 8.6 ms of conversion per 1080p frame,
+ * about 25 fps. The worker below decodes one frame ahead, which overlaps the two. */
+static void *sw_decode_thread(void *opaque) {
+    struct video *v = opaque;
+    struct sw_decode *s = &v->sw;
+    pthread_mutex_lock(&s->lock);
+    while (!s->stop) {
+        while (s->ready && !s->stop) pthread_cond_wait(&s->wake, &s->lock);
+        if (s->stop) break;
+        pthread_mutex_unlock(&s->lock);
+        int result = decode_into(v, s->frame);
+        pthread_mutex_lock(&s->lock);
+        if (result > 0) s->ready = 1;
+        else if (result == 0) s->eof = 1;
+        else s->failed = 1;
+        pthread_cond_broadcast(&s->wake);
+        if (result <= 0) break;
+    }
+    pthread_mutex_unlock(&s->lock);
+    return NULL;
+}
+
+static int sw_take(struct video *v) {
+    struct sw_decode *s = &v->sw;
+    if (!s->started) {
+        s->stop = s->ready = s->eof = s->failed = 0;
+        if (!s->frame) s->frame = av_frame_alloc();
+        if (!s->frame) return -1;
+        if (pthread_create(&s->thread, NULL, sw_decode_thread, v) != 0) return -1;
+        s->started = 1;
+    }
+    pthread_mutex_lock(&s->lock);
+    while (!s->ready && !s->eof && !s->failed) pthread_cond_wait(&s->wake, &s->lock);
+    int result;
+    if (s->ready) {
+        AVFrame *swap = v->frame;
+        v->frame = s->frame;
+        s->frame = swap;
+        s->ready = 0;
+        pthread_cond_broadcast(&s->wake);   /* the worker starts the next frame at once */
+        result = 1;
+    } else {
+        result = s->eof ? 0 : -1;
+    }
+    pthread_mutex_unlock(&s->lock);
+    return result;
+}
+
+static void sw_stop(struct video *v) {
+    struct sw_decode *s = &v->sw;
+    if (!s->started) return;
+    pthread_mutex_lock(&s->lock);
+    s->stop = 1;
+    pthread_cond_broadcast(&s->wake);
+    pthread_mutex_unlock(&s->lock);
+    pthread_join(s->thread, NULL);
+    s->started = 0;
 }
 
 static void compute_fit_rect(int src_w, int src_h, int dst_w, int dst_h, int stretch,
@@ -2255,11 +2330,17 @@ struct playback {
  * 792, 42 ms at 600. Steady playback settles at 792 MHz for 1080p and 600 MHz up to
  * 720p; start, seek, menu and 3DoF use the top step, and a late frame boosts again. */
 static const char *const playback_frequencies[] = {
-    "600000\n", "792000\n", "1008000\n", "1272000\n", "1584000\n",
+    "600000\n", "792000\n", "1008000\n", "1272000\n", "1584000\n", "1920000\n",
 };
-enum { CPU_IDLE = 1, CPU_FAST = sizeof(playback_frequencies) / sizeof(playback_frequencies[0]) - 1 };
+/* CPU_FAST is the top step the hardware decoder needs (1584). Software decoding of a
+ * 1080p VP9 stream is the one case measured to want more: 25.8 ms/frame at 1920 against
+ * 27-30 at 1584, which is 56 dropped frames instead of 23 over 12 s. */
+enum { CPU_IDLE = 1, CPU_FAST = 4, CPU_SW_HD = 5 };
 
 static void playback_cpu_step(struct playback *p, int step) {
+    /* Never below the floor: the idle step (792 MHz) suits a picture the hardware decoder
+     * produces anyway, while a software decode drops to a couple of frames per second. */
+    if (step < p->cpu_floor) step = p->cpu_floor;
     if (!p->adaptive_cpu || p->cpu_step == step) return;
     int64_t start = now_us();
     if (set_cpu_max_freq(playback_frequencies[step], NULL, 0) != 0) {
@@ -2608,9 +2689,11 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
      * 123 vs 48, VP9 720p 63 vs 22 (bench, 4 threads). The daemon leaves DP video
      * at 504, so pin the top step and never step down while decoding in software. */
     if (!v->hardware_decoder) {
+        int step = v->stream->codecpar->width <= 1280 && v->stream->codecpar->height <= 720
+            ? CPU_FAST : CPU_SW_HD;
         p->adaptive_cpu = 1;
-        p->cpu_floor = CPU_FAST;
-        playback_cpu_step(p, CPU_FAST);
+        p->cpu_floor = step;
+        playback_cpu_step(p, step);
     }
     if (p->adaptive_cpu && p->paused_at_us && g_cfg.dof_mode == XREAL_DOF_OFF)
         playback_cpu_step(p, CPU_IDLE);
@@ -2651,6 +2734,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             boost_playback_cpu(p);
             v->prefetched = 0;
             if (v->hardware_decoder) xreal_vdec_prepare_seek(v->hardware_decoder);
+            else sw_stop(v);   /* the worker owns the codec and the format context */
             if (av_seek_frame(v->format, v->stream->index, ts, AVSEEK_FLAG_BACKWARD) == 0) {
                 __atomic_store_n(&p->presenter.next_video_us, 0, __ATOMIC_RELAXED);
                 if (v->audio_sink) xreal_audio_flush_packets(v->audio_sink);
@@ -2687,7 +2771,10 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             if (g_quit) break;
         }
         int64_t decode_start = now_us();
-        result = decode_video(v);
+        /* Live screens and the hardware path keep their own pacing; only ordinary file
+         * playback decodes one frame ahead in the worker. */
+        if (!v->hardware_decoder && !g_live) result = sw_take(v);
+        else result = decode_video(v);
         v->decode_us += now_us() - decode_start;
         if (result > 0) v->decoded++;
         if (result <= 0) break;
@@ -2865,6 +2952,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         pthread_mutex_unlock(&presenter->lock);
         if (failed) return -1;
     }
+    sw_stop(v);
     if (shown && v->decoded && !d->planar)
         printf("Mean milliseconds: acquire %.1f, prepare %.1f, submit %.1f\n",
                v->decode_us / (1000.0 * v->decoded), v->prepare_us / (1000.0 * shown),

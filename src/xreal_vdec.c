@@ -335,6 +335,20 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
         goto fail;
     }
     d->sync_init = 1;
+    /* The vendor pool is sized by mpp_vb_config at boot; a 1080p channel then dies with
+     * AR_ERR_VDEC_NOMEM. XrlinuxTestVbInit creates a dedicated pool for exactly this
+     * size, so the channel has frames to hand out. Off unless asked: a pool created
+     * here lives until the process exits and a botched start leaves VDEC unusable. */
+    if (env_int("XREAL_VDEC_VBINIT", 0)) {
+        int (*vbinit)(int *, int, int, int, int) = dlsym(library, "XrlinuxTestVbInit");
+        if (vbinit) {
+            int pool = -1;
+            int blocks = env_int("XREAL_VDEC_VBBLOCKS", 12);
+            int rc = vbinit(&pool, d->width, d->height, 0, blocks);
+            printf("[vdec] vbinit %dx%d blocks=%d rc=%d pool=%d\n", d->width, d->height, blocks, rc, pool);
+            fflush(stdout);
+        }
+    }
     if (create(&d->handle) != 0 || !d->handle || start_decoder(d) != 0) goto fail;
     printf("Hardware %s decoder ready: %dx%d at %d fps (cached=%d)\n", d->codec_name,
            d->width, d->height, d->fps, !!(d->mmap_cache && d->munmap_cache && d->invalid_cache_pa));

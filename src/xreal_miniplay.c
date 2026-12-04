@@ -299,6 +299,11 @@ static void save_config(void) {
 
 static int (*g_disp_set_screen)(int) = NULL;
 static int (*g_disp_set_lum)(int) = NULL;
+/* Kept so the eye layers can be brought back after the power-save that the
+ * proximity sensor triggers: NRDisplaySetScreenEnableBsp(1) powers the panel up
+ * but leaves the second eye's VO channel disabled, so that eye stays black. */
+static int (*g_vo_enable_layer)(int) = NULL;
+static int (*g_vo_enable_chn)(int, int) = NULL;
 
 static int open_display(struct display *d, int native_yuv, int req_w, int req_h, int phone_stream) {
     void *library = dlopen("/lib/libdisplayservice.so", RTLD_NOW | RTLD_GLOBAL);
@@ -335,8 +340,10 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
     int (*set_layer_pos)(int, const void *) = dlsym(library, "AR_MPI_VO_SetVideoLayerPos");
     int (*set_buf_len)(int, uint32_t) = dlsym(library, "AR_MPI_VO_SetDisplayBufLen");
     int (*enable_layer)(int) = dlsym(library, "AR_MPI_VO_EnableVideoLayer");
+    g_vo_enable_layer = enable_layer;
     int (*set_chn_attr)(int, int, const void *) = dlsym(library, "AR_MPI_VO_SetChnAttr");
     int (*enable_chn)(int, int) = dlsym(library, "AR_MPI_VO_EnableChn");
+    g_vo_enable_chn = enable_chn;
     d->destroy_pool = dlsym(library, "AR_MPI_VB_DestroyPool");
     d->free_frame = dlsym(library, "put_osd_vb_frame");
     d->disable_channel = dlsym(library, "AR_MPI_VO_DisableChn");
@@ -2471,6 +2478,9 @@ static void player_set_ec(int duty) {
 }
 
 static int player_is_worn(void) {
+    /* Test hook: keep the panel awake even when the capacitive sensor reads "removed". */
+    const char *always = getenv("XREAL_WORN_ALWAYS");
+    if (always && always[0] == '1') return 1;
     int fd = open("/dev/cap_sensor", O_RDWR);
     if (fd < 0) return -1;
     uint8_t state = 0;
@@ -2480,6 +2490,19 @@ static int player_is_worn(void) {
     if (state == 1) return 1;
     if (state == 2) return 0;
     return -1;
+}
+
+/* The panel comes back from power-save with only one eye's channel running. */
+static void restore_eye_layers(struct playback *p) {
+    if (!p->display || !g_vo_enable_layer) return;
+    for (int eye = 0; eye < 2; eye++) {
+        int layer = display_layers[eye];
+        (void)g_vo_enable_layer(layer);
+        if (g_vo_enable_chn) (void)g_vo_enable_chn(layer, 0);
+    }
+    p->display->enabled = 1;
+    printf("[prox] eye layers re-enabled after power-save\n");
+    fflush(stdout);
 }
 
 static void poll_proximity(struct playback *p, int64_t now) {
@@ -2498,6 +2521,7 @@ static void poll_proximity(struct playback *p, int64_t now) {
             if (p->adaptive_cpu) playback_cpu_step(p, CPU_FAST);
             if (g_disp_set_screen) (void)g_disp_set_screen(1);
             if (g_disp_set_lum) (void)g_disp_set_lum(bright);
+            restore_eye_layers(p);
             player_set_ec(dim);
             if (p->prox_paused) {
                 p->prox_paused = 0;

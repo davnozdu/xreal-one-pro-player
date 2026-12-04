@@ -600,9 +600,7 @@ static void flush_display_frame(struct display *d) {
 
 static volatile sig_atomic_t g_quit = 0;
 volatile int xreal_io_abort = 0;   /* see xreal_stream_io.h */
-static volatile sig_atomic_t g_pilot_unloaded = 0;
 #define PILOT_SV_CTL "/etc/services/pilot/supervise/control"
-#define PILOT_OFF_MARK "/tmp/pilot-off"
 static int64_t g_lead_us;
 static int g_live; /* XREAL_LIVE=1: raw H.264 screen stream, present on decode */
 /* AirMouse (live only): head motion moves a cursor drawn over the picture; the temple keys
@@ -628,10 +626,7 @@ static int pilot_sv_send(const char *cmd) {
     return n == (ssize_t)strlen(cmd) ? 0 : -1;
 }
 static void on_sig(int sig) { (void)sig; g_quit = 1; xreal_io_abort = 1; }
-static void on_fatal(int sig) {
-    if (g_pilot_unloaded && access(PILOT_OFF_MARK, F_OK) != 0) (void)pilot_sv_send("o");
-    _exit(128 + sig);
-}
+static void on_fatal(int sig) { _exit(128 + sig); }
 
 static int set_cpu_max_freq(const char *freq_khz, char *saved, size_t saved_sz) {
     const char *path = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq";
@@ -656,7 +651,7 @@ static int set_cpu_max_freq(const char *freq_khz, char *saved, size_t saved_sz) 
 static pid_t find_pilot_pid(void) {
     DIR *dir = opendir("/proc");
     if (!dir) return -1;
-    pid_t found = -1;
+    pid_t found = 0;
     struct dirent *de;
     while ((de = readdir(dir)) != NULL) {
         if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
@@ -685,38 +680,59 @@ static pid_t find_pilot_pid(void) {
 
 static int unload_pilot_for_playback(void) {
     pid_t pid = find_pilot_pid();
-    if (pid <= 0) return 0;
+    if (pid < 0) return -1;
+    if (pid == 0) return 0;
+    pid_t original = pid;
     if (pilot_sv_send("d") == 0) {
         for (int i = 0; i < 16; i++) {
             usleep(50000);
-            if (find_pilot_pid() <= 0) break;
+            pid = find_pilot_pid();
+            if (pid <= 0) break;
         }
-        if (find_pilot_pid() > 0) {
-            pilot_sv_send("dk");
+        pid = find_pilot_pid();
+        if (pid > 0) {
+            (void)pilot_sv_send("dk");
             for (int i = 0; i < 20; i++) {
                 usleep(50000);
-                if (find_pilot_pid() <= 0) break;
+                pid = find_pilot_pid();
+                if (pid <= 0) break;
             }
         }
-    } else {
-        kill(pid, SIGTERM);
-        usleep(300000);
-        if (find_pilot_pid() > 0) kill(pid, SIGKILL);
     }
-    g_pilot_unloaded = 1;
-    printf("Unloaded Pilot (was pid %d) for playback\n", (int)pid);
+    /* A successful write to runit's FIFO does not prove that Pilot exited. */
+    for (int attempt = 0; attempt < 10; attempt++) {
+        pid = find_pilot_pid();
+        if (pid <= 0) break;
+        (void)kill(pid, SIGTERM);
+        usleep(50000);
+    }
+    pid = find_pilot_pid();
+    if (pid < 0) {
+        puts("Cannot verify that Pilot exited; refusing to start playback");
+        fflush(stdout);
+        return -1;
+    }
+    if (pid > 0) {
+        (void)kill(pid, SIGKILL);
+        for (int attempt = 0; attempt < 40; attempt++) {
+            usleep(50000);
+            pid = find_pilot_pid();
+            if (pid <= 0) break;
+        }
+    }
+    if (pid < 0) {
+        puts("Cannot verify that Pilot exited; refusing to start playback");
+        fflush(stdout);
+        return -1;
+    }
+    if (pid > 0) {
+        printf("Pilot is still running (pid %d); refusing to start playback\n", (int)pid);
+        fflush(stdout);
+        return -1;
+    }
+    printf("Unloaded Pilot (was pid %d) for playback\n", (int)original);
     fflush(stdout);
     return 1;
-}
-
-static void reload_pilot_after_playback(void) {
-    if (!g_pilot_unloaded) return;
-    g_pilot_unloaded = 0;
-    if (access(PILOT_OFF_MARK, F_OK) == 0) return;
-    if (pilot_sv_send("o") == 0) {
-        puts("Reloaded Pilot (sv once)");
-        fflush(stdout);
-    }
 }
 
 static int64_t now_us(void) {
@@ -1209,7 +1225,7 @@ static void render_argb_demo(uint32_t *px, int w, int stride_px, int h, int fram
     }
 }
 
-enum { MENU_ITEMS = 10 };
+enum { MENU_ITEMS = 10, MENU_ITEMS_INTRO = 11 };
 
 struct btn_state {
     int fd;
@@ -1226,6 +1242,9 @@ struct btn_state {
     int menu_open;
     int64_t menu_activity_us;   /* last key press while the menu was open */
     int menu_cursor;
+    int64_t intro_start_ms;
+    int64_t intro_end_ms;
+    int64_t position_ms;
     int menu_edit_vol;
     int vol_changed;
     int ui_dirty;
@@ -1234,6 +1253,15 @@ struct btn_state {
     char hud_text[32];
     int mode_chord;   /* +/- pressed while X is held: that X press is a modifier, not a tap */
 };
+
+static int intro_button_available(const struct btn_state *b) {
+    int64_t pos = __atomic_load_n(&b->position_ms, __ATOMIC_RELAXED);
+    return b->intro_start_ms >= 0 && b->intro_end_ms > b->intro_start_ms && pos < b->intro_end_ms;
+}
+
+static int menu_item_count(const struct btn_state *b) {
+    return MENU_ITEMS + (intro_button_available(b) ? 1 : 0);
+}
 
 static int step_seek_value(int cur, int dir) {
     static const int steps[] = {5, 10, 15, 30, 60, 600, 1200};
@@ -1265,14 +1293,15 @@ static void draw_hud(struct display *d, const struct btn_state *b, int volume) {
 }
 
 static void draw_menu(struct display *d, const struct btn_state *b, const struct player_config *cfg) {
-    int w = 860, h = 640;
+    int count = menu_item_count(b);
+    int w = 860, h = count == MENU_ITEMS_INTRO ? 700 : 640;
     int x = (d->width - w) / 2, y = (d->height - h) / 2;
     fill_panel(d, x - 4, y - 4, w + 8, h + 8, 200);
     fill_panel(d, x, y, w, h, 22);
     draw_text(d, x + 36, y + 22, "XREAL MENU (2x X/ALT=CLOSE)", 30);
     fill_panel(d, x + 24, y + 58, w - 48, 3, 120);
 
-    char lines[MENU_ITEMS][40];
+    char lines[MENU_ITEMS_INTRO][40];
     snprintf(lines[0], sizeof(lines[0]), "GYRO: %s", dof_mode_name(cfg->dof_mode));
     snprintf(lines[1], sizeof(lines[1]), "DISTANCE: %.2f m", cfg->distance_cm / 100.0);
     snprintf(lines[2], sizeof(lines[2]), "RECENTER SCREEN");
@@ -1285,10 +1314,14 @@ static void draw_menu(struct display *d, const struct btn_state *b, const struct
     snprintf(lines[6], sizeof(lines[6]), "ASPECT: %s", cfg->stretch ? "STRETCH" : "FIT");
     snprintf(lines[7], sizeof(lines[7]), "AUDIO BOOST: +%d dB", cfg->audio_boost * 3);
     snprintf(lines[8], sizeof(lines[8]), "AUDIO DELAY: %+d ms", cfg->audio_delay_ms);
-    snprintf(lines[9], sizeof(lines[9]), "EXIT PLAYER");
+    if (count == MENU_ITEMS_INTRO) {
+        /* The native player's bitmap font is ASCII only. */
+        snprintf(lines[9], sizeof(lines[9]), "SKIP INTRO");
+        snprintf(lines[10], sizeof(lines[10]), "EXIT PLAYER");
+    } else snprintf(lines[9], sizeof(lines[9]), "EXIT PLAYER");
 
     int row_y = y + 76;
-    for (int i = 0; i < MENU_ITEMS; i++) {
+    for (int i = 0; i < count; i++) {
         int row_h = (i == 4) ? 74 : 46;
         int selected = (i == b->menu_cursor);
         int editing = (selected && b->menu_edit_vol);
@@ -1349,6 +1382,7 @@ static void toggle_pause(struct btn_state *b) {
 
 static void toggle_menu(struct btn_state *b, const char *button) {
     b->menu_open = !b->menu_open;
+    if (b->menu_open) b->menu_cursor = intro_button_available(b) ? 9 : 0;
     b->menu_activity_us = now_us();
     b->menu_edit_vol = 0;
     b->ui_dirty = 1;
@@ -1357,14 +1391,22 @@ static void toggle_menu(struct btn_state *b, const char *button) {
 }
 
 static void handle_single_mode_tap(struct btn_state *b) {
-    if (b->menu_cursor == 2) {
+    int count = menu_item_count(b);
+    if (count == MENU_ITEMS_INTRO && b->menu_cursor == 9) {
+        b->seek_absolute_us = b->intro_end_ms * 1000;
+        b->seek_delta = 0;
+        b->menu_open = 0;
+        b->menu_edit_vol = 0;
+        snprintf(b->hud_text, sizeof(b->hud_text), "INTRO SKIPPED");
+        b->hud_until = now_us() + 1200000LL;
+    } else if (b->menu_cursor == 2) {
         xreal_imu_recenter(g_imu);
         b->menu_open = 0;
         b->menu_edit_vol = 0;
         snprintf(b->hud_text, sizeof(b->hud_text), "RECENTERED");
         b->hud_until = now_us() + 1200000LL;
         puts("[menu] RECENTERED");
-    } else if (b->menu_cursor == 9) {
+    } else if (b->menu_cursor == count - 1) {
         b->menu_open = 0;
         b->menu_edit_vol = 0;
         g_quit = 1;
@@ -1515,7 +1557,8 @@ static void poll_buttons(struct btn_state *b) {
                     save_config();
                     b->ui_dirty = 1;
                 } else {
-                    b->menu_cursor = (b->menu_cursor + (up ? MENU_ITEMS - 1 : 1)) % MENU_ITEMS;
+                    int count = menu_item_count(b);
+                    b->menu_cursor = (b->menu_cursor + (up ? count - 1 : 1)) % count;
                     b->ui_dirty = 1;
                 }
             } else if (g_airmouse) {
@@ -2421,6 +2464,7 @@ static void tune_playback_cpu(struct playback *p, int64_t due_us, int64_t interv
 }
 
 static void report_stream(struct playback *p, int phase, int64_t now) {
+    __atomic_store_n(&p->buttons->position_ms, p->stream_position / 1000, __ATOMIC_RELAXED);
     if (p->stream_status < 0) return;
     if (phase <= STREAM_PAUSED && now < p->stream_report_at) return;
     p->stream_report_at = now + 250000;
@@ -3071,7 +3115,7 @@ int main(int argc, char **argv) {
     g_rgb565 = g_cfg.rgb565;
 
     int stream_control = -1, stream_status = -1, audio_track = -1, start_paused = 0, report_tracks = 0;
-    int64_t start_ms = -1;
+    int64_t start_ms = -1, intro_start_ms = -1, intro_end_ms = -1;
     int native_yuv = 0, hardware_decode = 1, reorder_depth = 1;
     g_live = getenv("XREAL_LIVE") && getenv("XREAL_LIVE")[0] == '1';
     g_airmouse = g_live ? 2 : 0;
@@ -3097,13 +3141,16 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[1], "--audio-url") == 0 && argc > 2) { g_audio_url = argv[2]; argv++; argc--; }
         else if (argc > 2 && (!strcmp(argv[1], "--control-fd") ||
                  !strcmp(argv[1], "--status-fd") || !strcmp(argv[1], "--start-ms") ||
-                 !strcmp(argv[1], "--audio-track"))) {
+                 !strcmp(argv[1], "--audio-track") || !strcmp(argv[1], "--intro-start-ms") ||
+                 !strcmp(argv[1], "--intro-end-ms"))) {
             char *end;
             long value = strtol(argv[2], &end, 10);
             if (!argv[2][0] || *end || value < 0 || value > INT32_MAX) return 1;
             if (!strcmp(argv[1], "--control-fd")) stream_control = (int)value;
             else if (!strcmp(argv[1], "--status-fd")) stream_status = (int)value;
             else if (!strcmp(argv[1], "--audio-track")) audio_track = (int)value;
+            else if (!strcmp(argv[1], "--intro-start-ms")) intro_start_ms = value;
+            else if (!strcmp(argv[1], "--intro-end-ms")) intro_end_ms = value;
             else start_ms = value;
             argc--;
             argv++;
@@ -3145,6 +3192,9 @@ int main(int argc, char **argv) {
     struct btn_state btn = {
         .fd = -1, .stream_control = stream_control,
         .seek_absolute_us = start_ms > 0 ? start_ms * 1000 : -1,
+        .intro_start_ms = intro_start_ms,
+        .intro_end_ms = intro_end_ms,
+        .position_ms = start_ms > 0 ? start_ms : 0,
         .paused = start_paused,
     };
     const char *basename = strrchr(argv[1], '/');
@@ -3163,7 +3213,7 @@ int main(int argc, char **argv) {
     int boosted = (set_cpu_max_freq(playback_frequencies[CPU_FAST], saved_freq, sizeof(saved_freq)) == 0);
     playback.adaptive_cpu = boosted;
     playback.cpu_step = CPU_FAST;
-    (void)unload_pilot_for_playback();
+    if (unload_pilot_for_playback() < 0) goto cleanup;
     const char *prepare = "/usrdata/opt/bin/pilot-off.sh";
     if (hardware_decode && !demo && access(prepare, R_OK) == 0) {
         pid_t child = fork();
@@ -3308,7 +3358,6 @@ cleanup:
     close_display(&display);
     if (!g_no_audio) xreal_audio_stop(&playback.audio);
     close_video(&video);
-    reload_pilot_after_playback();
     if (boosted && saved_freq[0]) {
         set_cpu_max_freq(saved_freq, NULL, 0);
     }

@@ -523,7 +523,7 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
              * display size; with the scaler the attribute already carries both sizes. */
             const char *skip_pos = getenv("XREAL_VO_SKIP_POS");
             int r_pos = (r_attr == 0 && !(skip_pos && skip_pos[0] == '1')) ? set_layer_pos(layer, pos) : 0;
-            int r_en = r_pos == 0 ? enable_layer(layer) : -1;
+            int r_en = r_attr == 0 && r_pos == 0 ? enable_layer(layer) : -1;
             int r_chn = r_en == 0 ? set_chn_attr(layer, 0, chn) : -1;
             int r_ech = r_chn == 0 ? enable_chn(layer, 0) : -1;
             if (g_vo_scale) { printf("vo: pos=%d en=%d chn=%d ech=%d\n", r_pos, r_en, r_chn, r_ech); fflush(stdout); }
@@ -2351,7 +2351,7 @@ struct playback {
     struct video_presenter presenter;
     const char *title;
     int64_t duration, progress_until;
-    int have_frame, decoder_start_failed, shared_audio;
+    int have_frame, hardware_decode_failed, shared_audio;
     int stream_status, stream_width, stream_height, stream_seekable, stream_retry;
     int64_t stream_report_at, stream_position;
     int adaptive_cpu, cpu_step, cpu_floor;
@@ -2556,7 +2556,8 @@ static void poll_proximity(struct playback *p, int64_t now) {
             }
             player_set_ec(1);
             if (g_disp_set_screen) (void)g_disp_set_screen(0);
-            if (p->adaptive_cpu) (void)set_cpu_max_freq("504000\n", NULL, 0);
+            if (p->adaptive_cpu && set_cpu_max_freq("504000\n", NULL, 0) == 0)
+                p->cpu_step = -1;
             puts("[prox] glasses removed: EC clear, OLED off, power-save");
             fflush(stdout);
         }
@@ -2999,7 +3000,8 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             if (dt > dt_max) dt_max = dt;
             dt_sum += dt;
             dt_count++;
-            if (dt > interval + interval / 2) dt_spikes++;
+            int64_t expected = interval * present_stride;
+            if (dt > expected + expected / 2) dt_spikes++;
         }
         last_rendered_at = submitted_at;
         if (!p->have_frame) { printf("[t %lld] first picture on screen\n", (long long)(now_us() / 1000)); fflush(stdout); }
@@ -3011,7 +3013,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         shown++;
     }
     if (result < 0) {
-        p->decoder_start_failed = v->hardware_decoder && !p->have_frame;
+        p->hardware_decode_failed = v->hardware_decoder != NULL;
         puts("Video decoder failed");
         return -1;
     }
@@ -3237,17 +3239,33 @@ int main(int argc, char **argv) {
         int64_t initial_seek = btn.seek_absolute_us;
         int result = g_zerocopy ? play_zero_copy(&video, &display, &playback)
                                 : play_video(&video, &display, &playback, max_secs);
-        if (result != 0 && playback.decoder_start_failed && !g_quit) {
-            puts("Hardware decoder failed at startup; retrying with software at source resolution");
-            fflush(stdout);
+        if (result != 0 && playback.hardware_decode_failed && !g_quit) {
+            int64_t resume = playback.have_frame && playback.stream_seekable
+                ? playback.stream_position : initial_seek;
+            printf("Hardware decode failed; reopening in software at %lld ms\n",
+                   (long long)(resume > 0 ? resume / 1000 : 0));
+            int had_presenter = playback.presenter.started;
+            stop_presenter(&playback.presenter);
+            memset(&playback.presenter, 0, sizeof(playback.presenter));
             close_video(&video);
             memset(&video, 0, sizeof(video));
-            btn.seek_absolute_us = initial_seek;
+            if (!g_no_audio) {
+                xreal_audio_stop(&playback.audio);
+                if (xreal_audio_start(&playback.audio, g_audio_url ? g_audio_url : argv[1],
+                                      g_audio_url ? -1 : audio_track) < 0) goto cleanup;
+                xreal_audio_set_gain(&playback.audio, g_cfg.audio_boost);
+                xreal_audio_send_delay(&playback.audio, g_cfg.audio_delay_ms);
+            }
+            btn.seek_absolute_us = resume;
+            playback.have_frame = 0;
             playback.paused_at_us = 0;
             playback.stream_report_at = 0;
-            playback.decoder_start_failed = 0;
+            playback.hardware_decode_failed = 0;
             if (open_video(&video, argv[1], 0, reorder_depth,
-                           report_tracks ? &playback.stream_retry : NULL, NULL, -1) != 0) goto cleanup;
+                           report_tracks ? &playback.stream_retry : NULL,
+                           &playback.audio, audio_track) != 0) goto cleanup;
+            if (had_presenter &&
+                start_presenter(&playback.presenter, &display, playback.title) != 0) goto cleanup;
             result = play_video(&video, &display, &playback, max_secs);
         }
         if (result != 0) goto cleanup;
@@ -3267,6 +3285,9 @@ cleanup:
         g_imu = NULL;
     }
     if (btn.fd >= 0) close(btn.fd);
+    xreal_io_abort = 1;
+    sw_stop(&video);
+    av_frame_free(&video.sw.frame);
     close_display(&display);
     if (!g_no_audio) xreal_audio_stop(&playback.audio);
     close_video(&video);

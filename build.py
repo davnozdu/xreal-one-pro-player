@@ -16,7 +16,7 @@ STUBS = [
         'fcntl', 'flock', 'kill', '_exit', 'execl', 'execv', 'alarm', 'opendir', 'readdir', 'closedir',
         'ioctl', 'signal', 'clock_gettime', '__errno_location', 'mmap', 'munmap',
         'getenv', 'fopen', 'fwrite', 'fclose', 'putchar', 'fprintf', 'stderr',
-        'socket', 'connect', 'setsockopt', 'access', 'send', 'recv',
+        'socket', 'bind', 'connect', 'setsockopt', 'access', 'send', 'recv',
         'getaddrinfo', 'freeaddrinfo', 'strcspn', 'fgets', 'inet_pton', 'getsockopt', 'sleep',
     ]),
     ('libdl.so.2', 'GLIBC_2.17', ['dlopen', 'dlsym', 'dlerror']),

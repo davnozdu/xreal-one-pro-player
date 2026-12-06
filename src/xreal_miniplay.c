@@ -1229,8 +1229,11 @@ enum { MENU_ITEMS = 10, MENU_ITEMS_INTRO = 11 };
 
 struct btn_state {
     int fd;
+    int rc_fd;
+    int rc_init;
     int paused;
     int seek_delta; /* seconds */
+    int64_t seek_last_tap_us;
     int stream_control;
     int64_t seek_absolute_us; /* -1 when idle */
     int64_t mode_down_us;
@@ -1419,6 +1422,66 @@ static void handle_single_mode_tap(struct btn_state *b) {
     fflush(stdout);
 }
 
+struct rc_udp_pkt {
+    uint32_t magic;
+    uint16_t code;
+    uint16_t value;
+};
+
+static int rc_udp_open_player(void) {
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return -1;
+    int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    fcntl(s, F_SETFL, O_NONBLOCK);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons(8770);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0) {
+        close(s);
+        return -1;
+    }
+    return s;
+}
+
+static int next_btn_event(struct btn_state *b, struct input_event_64 *ev) {
+    if (b->fd >= 0 && read(b->fd, ev, sizeof(*ev)) == (ssize_t)sizeof(*ev)) return 1;
+    if (!b->rc_init) {
+        b->rc_init = 1;
+        b->rc_fd = rc_udp_open_player();
+    }
+    struct rc_udp_pkt pkt;
+    while (b->rc_fd >= 0 && recv(b->rc_fd, &pkt, sizeof(pkt), 0) == (ssize_t)sizeof(pkt)) {
+        if (ntohl(pkt.magic) != 0x58524331u) continue;
+        uint16_t code = ntohs(pkt.code);
+        uint16_t val = ntohs(pkt.value);
+        if (code == 0xFF10 && val >= 1 && val <= 1200) {
+            g_cfg.seek_step = (int)val;
+            continue;
+        }
+        memset(ev, 0, sizeof(*ev));
+        ev->type = EV_KEY;
+        ev->code = code;
+        ev->value = (int32_t)val;
+        return 1;
+    }
+    return 0;
+}
+
+static void format_seek_hud(char *buf, size_t cap, int delta) {
+    int a = delta < 0 ? -delta : delta;
+    const char *sign = delta < 0 ? "-" : "+";
+    if (a >= 60) {
+        int m = a / 60, s = a % 60;
+        if (s == 0) snprintf(buf, cap, "SEEK %s%dm", sign, m);
+        else snprintf(buf, cap, "SEEK %s%dm%ds", sign, m, s);
+    } else {
+        snprintf(buf, cap, "SEEK %s%ds", sign, a);
+    }
+}
+
 static void poll_buttons(struct btn_state *b) {
     struct stream_command command;
     while (b->stream_control >= 0 &&
@@ -1450,10 +1513,10 @@ static void poll_buttons(struct btn_state *b) {
         puts("[menu] CLOSE (idle 5 s)");
         fflush(stdout);
     }
-    if (b->fd < 0) return;
+    if (b->fd < 0 && b->rc_fd < 0 && b->rc_init) return;
     int64_t now = now_us();
     struct input_event_64 ev;
-    while (read(b->fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+    while (next_btn_event(b, &ev)) {
         if (ev.type != EV_KEY) continue;
         now = now_us();
         if (b->menu_open) b->menu_activity_us = now;
@@ -1511,7 +1574,11 @@ static void poll_buttons(struct btn_state *b) {
                 int step = g_cfg.seek_step;
                 b->mode_chord = 1;
                 b->seek_delta += up ? step : -step;
-                printf("[btn] X+%s seek %+ds\n", up ? "+" : "-", up ? step : -step);
+                b->seek_last_tap_us = now;
+                format_seek_hud(b->hud_text, sizeof(b->hud_text), b->seek_delta);
+                b->hud_until = now + 1500000LL;
+                b->ui_dirty = 1;
+                printf("[btn] X+%s seek %+ds (total %+ds)\n", up ? "+" : "-", up ? step : -step, b->seek_delta);
                 fflush(stdout);
             } else if (b->menu_open) {
                 if (b->menu_edit_vol) {
@@ -1576,7 +1643,11 @@ static void poll_buttons(struct btn_state *b) {
             } else if (!g_live) {
                 int step = g_cfg.seek_step;
                 b->seek_delta += up ? step : -step;
-                printf("[btn] seek %+ds\n", up ? step : -step);
+                b->seek_last_tap_us = now;
+                format_seek_hud(b->hud_text, sizeof(b->hud_text), b->seek_delta);
+                b->hud_until = now + 1500000LL;
+                b->ui_dirty = 1;
+                printf("[btn] seek %+ds (total %+ds)\n", up ? step : -step, b->seek_delta);
                 fflush(stdout);
             }
         } else if (ev.code == KEY_ALT_CODE) {
@@ -2846,9 +2917,21 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             p->buttons->seek_absolute_us = -1;
         }
         if (p->buttons->seek_delta || p->buttons->seek_absolute_us >= 0) {
+            /* Coalesce rapid multi-tap seeks (~140 ms window) so multiple taps perform
+             * ONE single hardware decoder reset + NFS seek instead of N resets. */
+            if (p->buttons->seek_absolute_us < 0 && p->buttons->seek_delta != 0) {
+                while (!g_quit && p->buttons->seek_absolute_us < 0 &&
+                       now_us() - p->buttons->seek_last_tap_us < 140000LL) {
+                    set_presenter_ui(&p->presenter, p->buttons);
+                    usleep(15000);
+                    poll_buttons(p->buttons);
+                }
+            }
+            int is_relative = (p->buttons->seek_absolute_us < 0);
+            int delta_sec = p->buttons->seek_delta;
             int64_t at = (p->paused_at_us ? p->paused_at_us : now_us()) - p->clock_us;
-            int64_t target = p->buttons->seek_absolute_us >= 0 ? p->buttons->seek_absolute_us :
-                at + p->buttons->seek_delta * (int64_t)AV_TIME_BASE;
+            int64_t target = !is_relative ? p->buttons->seek_absolute_us :
+                at + (int64_t)delta_sec * (int64_t)AV_TIME_BASE;
             p->buttons->seek_delta = 0;
             p->buttons->seek_absolute_us = -1;
             if (target < 0) target = 0;
@@ -2864,7 +2947,14 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             v->prefetched = 0;
             if (v->hardware_decoder) xreal_vdec_prepare_seek(v->hardware_decoder);
             else sw_stop(v);   /* the worker owns the codec and the format context */
-            if (av_seek_frame(v->format, v->stream->index, ts, AVSEEK_FLAG_BACKWARD) == 0) {
+            /* Fast keyframe seek: forward interactive seeks use flag=0 (next keyframe >= target)
+             * so wide GOPs never snap backwards; backward seeks use AVSEEK_FLAG_BACKWARD. */
+            int seek_flags = (is_relative && delta_sec > 0) ? 0 : AVSEEK_FLAG_BACKWARD;
+            int seek_ok = (av_seek_frame(v->format, v->stream->index, ts, seek_flags) == 0);
+            if (!seek_ok && seek_flags == 0) {
+                seek_ok = (av_seek_frame(v->format, v->stream->index, ts, AVSEEK_FLAG_BACKWARD) == 0);
+            }
+            if (seek_ok) {
                 __atomic_store_n(&p->presenter.next_video_us, 0, __ATOMIC_RELAXED);
                 if (v->audio_sink) xreal_audio_flush_packets(v->audio_sink);
                 if (v->hardware_decoder) {
@@ -2877,15 +2967,23 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
                 v->draining = 0;
                 last_pts = target - interval;
                 last_rendered_at = 0;
-                seek_to = target;
+                /* For interactive relative seeks: display the VERY FIRST decoded keyframe
+                 * immediately (desktop-fast seek, no 150-300 discarded frames!) and anchor
+                 * audio + clock to that keyframe's exact pts via sync_stream_seek = 1. */
+                seek_to = is_relative ? 0 : target;
                 paused_seek = p->paused_at_us != 0;
-                sync_stream_seek = p->shared_audio || p->stream_status >= 0;
+                sync_stream_seek = is_relative || p->shared_audio || p->stream_status >= 0;
                 p->progress_until = now_us() + 3 * (int64_t)AV_TIME_BASE;
                 p->clock_us = (p->paused_at_us ? p->paused_at_us : now_us()) - target;
-                if (audio_update(&p->audio, p->clock_us,
-                                       p->shared_audio || (!p->paused_at_us && !sync_stream_seek), target) != 0) {
-                    puts("Cannot send seek to the XREAL audio worker");
-                    return -1;
+                /* For relative keyframe seeks on standalone files, defer the audio seek
+                 * until the first keyframe arrives (below) so we do ONE exact audio seek
+                 * instead of two. */
+                if (!is_relative || p->shared_audio) {
+                    if (audio_update(&p->audio, p->clock_us,
+                                           p->shared_audio || (!p->paused_at_us && !sync_stream_seek), target) != 0) {
+                        puts("Cannot send seek to the XREAL audio worker");
+                        return -1;
+                    }
                 }
             }
         }
@@ -2924,7 +3022,8 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         if (sync_stream_seek) {
             sync_stream_seek = 0;
             p->clock_us = (p->paused_at_us ? p->paused_at_us : now_us()) - pts;
-            if (audio_update(&p->audio, p->clock_us, !p->paused_at_us, -1) != 0)
+            if (audio_update(&p->audio, p->clock_us, !p->paused_at_us,
+                             p->shared_audio ? -1 : pts) != 0)
                 return -1;
         }
         if (!p->have_frame) {

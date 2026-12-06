@@ -133,7 +133,7 @@ def main():
             '-isystem', f'{args.sysroot}/include',
             '-I', str(ff_inc),
             '-Wl,--dynamic-linker,/lib/ld-linux-aarch64.so.1',
-            '-Wl,--disable-new-dtags,-rpath,/usrdata/pilot/bin:/lib:/usr/lib',
+            '-Wl,--disable-new-dtags,-rpath,/usrdata/opt/ffmpeg60/lib:/usrdata/pilot/bin:/lib:/usr/lib',
             '-Wl,--no-undefined',
             str(crt), *[str(ROOT / 'src' / source) for source in sources],
             '-L', str(stubs),

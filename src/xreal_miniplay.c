@@ -1234,6 +1234,9 @@ struct btn_state {
     int paused;
     int seek_delta; /* seconds */
     int64_t seek_last_tap_us;
+    int seek_streak;
+    int seek_streak_dir;
+    int64_t seek_streak_us;
     int stream_control;
     int64_t seek_absolute_us; /* -1 when idle */
     int64_t mode_down_us;
@@ -1459,6 +1462,14 @@ static int next_btn_event(struct btn_state *b, struct input_event_64 *ev) {
         uint16_t val = ntohs(pkt.value);
         if (code == 0xFF10 && val >= 1 && val <= 1200) {
             g_cfg.seek_step = (int)val;
+            if (val >= 60 && val % 60 == 0)
+                snprintf(b->hud_text, sizeof(b->hud_text), "STEP %dm", (int)(val / 60));
+            else if (val >= 60)
+                snprintf(b->hud_text, sizeof(b->hud_text), "STEP %dm%ds", (int)(val / 60), (int)(val % 60));
+            else
+                snprintf(b->hud_text, sizeof(b->hud_text), "STEP %ds", (int)val);
+            b->hud_until = now_us() + 1800000LL;
+            b->ui_dirty = 1;
             continue;
         }
         memset(ev, 0, sizeof(*ev));
@@ -1480,6 +1491,31 @@ static void format_seek_hud(char *buf, size_t cap, int delta) {
     } else {
         snprintf(buf, cap, "SEEK %s%ds", sign, a);
     }
+}
+
+static void queue_accelerated_seek(struct btn_state *b, int dir, int base_step, int64_t now) {
+    if (b->seek_streak_dir == dir && now - b->seek_streak_us < 1500000LL) {
+        b->seek_streak++;
+    } else {
+        b->seek_streak = 1;
+        b->seek_streak_dir = dir;
+    }
+    b->seek_streak_us = now;
+
+    int step = base_step;
+    if (b->seek_streak == 2 && step < 30) step = 30;
+    else if (b->seek_streak == 3 && step < 60) step = 60;
+    else if (b->seek_streak == 4 && step < 120) step = 120;
+    else if (b->seek_streak == 5 && step < 180) step = 180;
+    else if (b->seek_streak >= 6 && step < 300) step = 300;
+
+    b->seek_delta += dir * step;
+    b->seek_last_tap_us = now;
+    format_seek_hud(b->hud_text, sizeof(b->hud_text), b->seek_delta);
+    b->hud_until = now + 1500000LL;
+    b->ui_dirty = 1;
+    printf("[btn] seek %+ds (streak=%d, total %+ds)\n", dir * step, b->seek_streak, b->seek_delta);
+    fflush(stdout);
 }
 
 static void poll_buttons(struct btn_state *b) {
@@ -1567,19 +1603,29 @@ static void poll_buttons(struct btn_state *b) {
                     }
                 }
             }
+        } else if ((ev.code == 0xFF03 || ev.code == 0xFF04) && (ev.value == 1 || ev.value == 2)) {
+            /* Remote Left/Right: seek by configured seek_step (with hold/tap acceleration) */
+            if (!b->menu_open && !g_live) {
+                queue_accelerated_seek(b, ev.code == 0xFF03 ? 1 : -1, g_cfg.seek_step, now);
+            }
+        } else if ((ev.code == 0xFF05 || ev.code == 0xFF06) && (ev.value == 1 || ev.value == 2)) {
+            /* Remote D-pad Up/Down: +/- 1 min seek in player (or navigate when menu is open) */
+            int up = (ev.code == 0xFF05);
+            if (b->menu_open) {
+                if (ev.value == 1) {
+                    int count = menu_item_count(b);
+                    b->menu_cursor = (b->menu_cursor + (up ? count - 1 : 1)) % count;
+                    b->ui_dirty = 1;
+                }
+            } else if (!g_live) {
+                queue_accelerated_seek(b, up ? 1 : -1, 60, now);
+            }
         } else if ((ev.code == KEY_UP_CODE || ev.code == KEY_DOWN_CODE) && ev.value == 1) {
             int up = (ev.code == KEY_UP_CODE);
             if (!b->menu_open && b->mode_down_us > 0 && !g_live) {
                 /* X held + "+"/"-": seek, whatever KEYS says the buttons do alone */
-                int step = g_cfg.seek_step;
                 b->mode_chord = 1;
-                b->seek_delta += up ? step : -step;
-                b->seek_last_tap_us = now;
-                format_seek_hud(b->hud_text, sizeof(b->hud_text), b->seek_delta);
-                b->hud_until = now + 1500000LL;
-                b->ui_dirty = 1;
-                printf("[btn] X+%s seek %+ds (total %+ds)\n", up ? "+" : "-", up ? step : -step, b->seek_delta);
-                fflush(stdout);
+                queue_accelerated_seek(b, up ? 1 : -1, g_cfg.seek_step, now);
             } else if (b->menu_open) {
                 if (b->menu_edit_vol) {
                     if (b->menu_cursor == 0) {
@@ -1641,14 +1687,7 @@ static void poll_buttons(struct btn_state *b) {
                 printf("[btn] volume %d%%\n", g_cfg.volume);
                 fflush(stdout);
             } else if (!g_live) {
-                int step = g_cfg.seek_step;
-                b->seek_delta += up ? step : -step;
-                b->seek_last_tap_us = now;
-                format_seek_hud(b->hud_text, sizeof(b->hud_text), b->seek_delta);
-                b->hud_until = now + 1500000LL;
-                b->ui_dirty = 1;
-                printf("[btn] seek %+ds (total %+ds)\n", up ? step : -step, b->seek_delta);
-                fflush(stdout);
+                queue_accelerated_seek(b, up ? 1 : -1, g_cfg.seek_step, now);
             }
         } else if (ev.code == KEY_ALT_CODE) {
             if (ev.value == 1) {

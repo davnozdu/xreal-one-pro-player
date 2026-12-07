@@ -239,10 +239,8 @@ static void load_config(void) {
         } else if (starts_with(line, "rgb565=")) {
             g_cfg.rgb565 = (int)strtol(line + 7, NULL, 10) ? 1 : 0;
         } else if (starts_with(line, "dof_mode=")) {
-            const char *v = line + 9;
-            if (starts_with(v, "anchor") || v[0] == '2') g_cfg.dof_mode = XREAL_DOF_ANCHOR;
-            else if (starts_with(v, "follow") || v[0] == '1') g_cfg.dof_mode = XREAL_DOF_FOLLOW;
-            else g_cfg.dof_mode = XREAL_DOF_OFF;
+            /* 3DoF is now handled globally; ignore stale per-player dof_mode. */
+            g_cfg.dof_mode = XREAL_DOF_OFF;
         } else if (starts_with(line, "screen_pct=")) {
             int pct = (int)strtol(line + 11, NULL, 10);
             /* old steps 75/85 map to Pilot's 80/90 */
@@ -1225,7 +1223,7 @@ static void render_argb_demo(uint32_t *px, int w, int stride_px, int h, int fram
     }
 }
 
-enum { MENU_ITEMS = 10, MENU_ITEMS_INTRO = 11 };
+enum { MENU_ITEMS = 9, MENU_ITEMS_INTRO = 10 };
 
 struct btn_state {
     int fd;
@@ -1300,7 +1298,7 @@ static void draw_hud(struct display *d, const struct btn_state *b, int volume) {
 
 static void draw_menu(struct display *d, const struct btn_state *b, const struct player_config *cfg) {
     int count = menu_item_count(b);
-    int w = 860, h = count == MENU_ITEMS_INTRO ? 700 : 640;
+    int w = 860, h = count == MENU_ITEMS_INTRO ? 640 : 588;
     int x = (d->width - w) / 2, y = (d->height - h) / 2;
     fill_panel(d, x - 4, y - 4, w + 8, h + 8, 200);
     fill_panel(d, x, y, w, h, 22);
@@ -1308,27 +1306,26 @@ static void draw_menu(struct display *d, const struct btn_state *b, const struct
     fill_panel(d, x + 24, y + 58, w - 48, 3, 120);
 
     char lines[MENU_ITEMS_INTRO][40];
-    snprintf(lines[0], sizeof(lines[0]), "GYRO: %s", dof_mode_name(cfg->dof_mode));
-    snprintf(lines[1], sizeof(lines[1]), "DISTANCE: %.2f m", cfg->distance_cm / 100.0);
-    snprintf(lines[2], sizeof(lines[2]), "RECENTER SCREEN");
-    snprintf(lines[3], sizeof(lines[3]), "KEYS: %s", cfg->updown_mode ? "VOLUME" : "SEEK");
-    snprintf(lines[4], sizeof(lines[4]), "VOLUME: %3d%%", cfg->volume);
-    if (g_live) snprintf(lines[5], sizeof(lines[5]), "AIRMOUSE: %s",
+    snprintf(lines[0], sizeof(lines[0]), "DISTANCE: %.2f m", cfg->distance_cm / 100.0);
+    snprintf(lines[1], sizeof(lines[1]), "RECENTER SCREEN");
+    snprintf(lines[2], sizeof(lines[2]), "KEYS: %s", cfg->updown_mode ? "VOLUME" : "SEEK");
+    snprintf(lines[3], sizeof(lines[3]), "VOLUME: %3d%%", cfg->volume);
+    if (g_live) snprintf(lines[4], sizeof(lines[4]), "AIRMOUSE: %s",
                          g_airmouse == 2 ? "AUTO-HIDE" : g_airmouse ? "ON" : "OFF");
-    else if (cfg->seek_step >= 60) snprintf(lines[5], sizeof(lines[5]), "SEEK STEP: %d min", cfg->seek_step / 60);
-    else snprintf(lines[5], sizeof(lines[5]), "SEEK STEP: %ds", cfg->seek_step);
-    snprintf(lines[6], sizeof(lines[6]), "ASPECT: %s", cfg->stretch ? "STRETCH" : "FIT");
-    snprintf(lines[7], sizeof(lines[7]), "AUDIO BOOST: +%d dB", cfg->audio_boost * 3);
-    snprintf(lines[8], sizeof(lines[8]), "AUDIO DELAY: %+d ms", cfg->audio_delay_ms);
+    else if (cfg->seek_step >= 60) snprintf(lines[4], sizeof(lines[4]), "SEEK STEP: %d min", cfg->seek_step / 60);
+    else snprintf(lines[4], sizeof(lines[4]), "SEEK STEP: %ds", cfg->seek_step);
+    snprintf(lines[5], sizeof(lines[5]), "ASPECT: %s", cfg->stretch ? "STRETCH" : "FIT");
+    snprintf(lines[6], sizeof(lines[6]), "AUDIO BOOST: +%d dB", cfg->audio_boost * 3);
+    snprintf(lines[7], sizeof(lines[7]), "AUDIO DELAY: %+d ms", cfg->audio_delay_ms);
     if (count == MENU_ITEMS_INTRO) {
         /* The native player's bitmap font is ASCII only. */
-        snprintf(lines[9], sizeof(lines[9]), "SKIP INTRO");
-        snprintf(lines[10], sizeof(lines[10]), "EXIT PLAYER");
-    } else snprintf(lines[9], sizeof(lines[9]), "EXIT PLAYER");
+        snprintf(lines[8], sizeof(lines[8]), "SKIP INTRO");
+        snprintf(lines[9], sizeof(lines[9]), "EXIT PLAYER");
+    } else snprintf(lines[8], sizeof(lines[8]), "EXIT PLAYER");
 
     int row_y = y + 76;
     for (int i = 0; i < count; i++) {
-        int row_h = (i == 4) ? 74 : 46;
+        int row_h = (i == 3) ? 74 : 46;
         int selected = (i == b->menu_cursor);
         int editing = (selected && b->menu_edit_vol);
         if (selected) {
@@ -1341,7 +1338,7 @@ static void draw_menu(struct display *d, const struct btn_state *b, const struct
             snprintf(row, sizeof(row), "%c %s", selected ? '>' : ' ', lines[i]);
         draw_text(d, x + 36, row_y + 4, row, 32);
 
-        if (i == 4) {
+        if (i == 3) {
             /* Visual volume slider bar with thumb knob */
             int sx = x + 60, sy = row_y + 42, sw = w - 120, sh = 14;
             fill_panel(d, sx, sy, sw, sh, editing ? 60 : 45);
@@ -1388,7 +1385,7 @@ static void toggle_pause(struct btn_state *b) {
 
 static void toggle_menu(struct btn_state *b, const char *button) {
     b->menu_open = !b->menu_open;
-    if (b->menu_open) b->menu_cursor = intro_button_available(b) ? 9 : 0;
+    if (b->menu_open) b->menu_cursor = intro_button_available(b) ? 8 : 0;
     b->menu_activity_us = now_us();
     b->menu_edit_vol = 0;
     b->ui_dirty = 1;
@@ -1398,15 +1395,17 @@ static void toggle_menu(struct btn_state *b, const char *button) {
 
 static void handle_single_mode_tap(struct btn_state *b) {
     int count = menu_item_count(b);
-    if (count == MENU_ITEMS_INTRO && b->menu_cursor == 9) {
+    if (count == MENU_ITEMS_INTRO && b->menu_cursor == 8) {
         b->seek_absolute_us = b->intro_end_ms * 1000;
         b->seek_delta = 0;
         b->menu_open = 0;
         b->menu_edit_vol = 0;
         snprintf(b->hud_text, sizeof(b->hud_text), "INTRO SKIPPED");
         b->hud_until = now_us() + 1200000LL;
-    } else if (b->menu_cursor == 2) {
+    } else if (b->menu_cursor == 1) {
         xreal_imu_recenter(g_imu);
+        int rfd = open("/tmp/pose_recenter", O_WRONLY | O_CREAT, 0644);
+        if (rfd >= 0) close(rfd);
         b->menu_open = 0;
         b->menu_edit_vol = 0;
         snprintf(b->hud_text, sizeof(b->hud_text), "RECENTERED");
@@ -1638,37 +1637,34 @@ static void poll_buttons(struct btn_state *b) {
             } else if (b->menu_open) {
                 if (b->menu_edit_vol) {
                     if (b->menu_cursor == 0) {
-                        g_cfg.dof_mode = (g_cfg.dof_mode + (up ? 1 : 2)) % 3;
-                        xreal_imu_set_mode(g_imu, g_cfg.dof_mode);
-                    } else if (b->menu_cursor == 1) {
                         /* 2.00 m = full screen; every +0.10 m moves the virtual TV farther back. */
                         g_cfg.distance_cm += up ? 10 : -10;
                         if (g_cfg.distance_cm < 200) g_cfg.distance_cm = 200;
                         if (g_cfg.distance_cm > 600) g_cfg.distance_cm = 600;
                         b->ui_dirty = 1;
                         b->resize_dirty = 1;
-                    } else if (b->menu_cursor == 3) {
+                    } else if (b->menu_cursor == 2) {
                         g_cfg.updown_mode = !g_cfg.updown_mode;
-                    } else if (b->menu_cursor == 4) {
+                    } else if (b->menu_cursor == 3) {
                         g_cfg.volume += up ? 5 : -5;
                         if (g_cfg.volume < 0) g_cfg.volume = 0;
                         if (g_cfg.volume > 100) g_cfg.volume = 100;
                         b->vol_changed = 1;
-                    } else if (b->menu_cursor == 5 && g_live) {
+                    } else if (b->menu_cursor == 4 && g_live) {
                         g_airmouse = (g_airmouse + 2) % 3;   /* AUTO -> ON -> OFF -> AUTO */
                         g_cursor_hidden = 0;
                         g_cursor_activity = 0;
                         g_cursor_ready = 0;
                         xreal_imu_keep_tracking(g_imu, g_airmouse != 0);
-                    } else if (b->menu_cursor == 5) {
+                    } else if (b->menu_cursor == 4) {
                         g_cfg.seek_step = step_seek_value(g_cfg.seek_step, up ? 1 : -1);
-                    } else if (b->menu_cursor == 6) {
+                    } else if (b->menu_cursor == 5) {
                         g_stretch = !g_stretch;
                         g_cfg.stretch = g_stretch;
-                    } else if (b->menu_cursor == 7) {
+                    } else if (b->menu_cursor == 6) {
                         g_cfg.audio_boost = (g_cfg.audio_boost + (up ? 1 : 4)) % 5;
                         b->vol_changed = 1;
-                    } else if (b->menu_cursor == 8) {
+                    } else if (b->menu_cursor == 7) {
                         g_cfg.audio_delay_ms += up ? 50 : -50;
                         if (g_cfg.audio_delay_ms < -1000) g_cfg.audio_delay_ms = -1000;
                         if (g_cfg.audio_delay_ms > 1000) g_cfg.audio_delay_ms = 1000;

@@ -402,7 +402,15 @@ static int read_packet(struct xreal_vdec *d, AVFormatContext *format, AVPacket *
 }
 
 static int send_packet(struct xreal_vdec *d, AVFormatContext *format) {
-    while (!d->input_eof && d->ahead_count < d->ahead_limit) {
+    /* On open/seek, only pre-read enough packets for B-frame PTS reordering
+     * (8 packets) so the first keyframe hits the HW decoder immediately, then
+     * grow the lookahead buffer up to ahead_limit (+2 packets per frame) in
+     * the background with zero startup/seek stall. */
+    int min_fill = d->live ? 1 : 8;
+    if (min_fill > d->ahead_limit) min_fill = d->ahead_limit;
+    int target = d->ahead_count < min_fill ? min_fill : d->ahead_count + 2;
+    if (target > d->ahead_limit) target = d->ahead_limit;
+    while (!d->input_eof && d->ahead_count < target) {
         int tail = (d->ahead_head + d->ahead_count) % d->ahead_limit;
         int result = read_packet(d, format, d->ahead[tail]);
         if (result == AVERROR_EOF) {

@@ -46,6 +46,9 @@ static inline int xreal_open_media(AVFormatContext **format, const char *path, i
     if (*format) {
         (*format)->interrupt_callback.callback = xreal_io_interrupt;
         (*format)->interrupt_callback.opaque = 0;
+        /* Use container keyframe index (MKV Cues / MP4 stss) directly on seeks
+         * instead of binary-searching bytes over NFS/SMB/HTTP. */
+        (*format)->flags |= AVFMT_FLAG_FAST_SEEK;
     }
     if (!strncmp(path, "http://", 7) || !strncmp(path, "https://", 8)) {
         av_dict_set(&options, "rw_timeout", audio ? "6000000" : "12000000", 0);

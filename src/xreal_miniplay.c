@@ -1873,9 +1873,8 @@ static int open_video(struct video *v, const char *path, int prefer_hardware, in
     if (index < 0) return -1;
     v->stream = v->format->streams[index];
     v->origin_us = v->format->start_time == AV_NOPTS_VALUE ? 0 : v->format->start_time;
-    int hls = v->format->iformat && !strcmp(v->format->iformat->name, "hls");
     int audio_idx = -1;
-    if (hls && audio_sink && !g_audio_url && !g_no_audio) {
+    if (audio_sink && !g_audio_url && !g_no_audio && !g_live) {
         if (audio_track < 0) {
             audio_idx = av_find_best_stream(v->format, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
         } else {

@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -2517,6 +2518,7 @@ struct playback {
     int64_t cpu_headroom_since;
     int prox_off, prox_paused;
     int64_t prox_next_us, prox_off_since_us;
+    int peek, peek_paused; /* see-through "peek": panel off + clear lenses, 2x tap left temple */
 };
 
 /* Measured on One Pro (hardware decoder, clock pinned): 1080p30 had 0 of 149 frames
@@ -2703,6 +2705,11 @@ static void poll_proximity(struct playback *p, int64_t now) {
                 p->prox_paused = 0;
                 p->buttons->paused = 0;
             }
+            if (p->peek) { /* the panel is back on: peek is over */
+                p->peek = 0;
+                if (p->peek_paused) p->buttons->paused = 0;
+                p->peek_paused = 0;
+            }
             puts("[prox] glasses worn: OLED on, EC restored, playback active");
             fflush(stdout);
         }
@@ -2724,6 +2731,98 @@ static void poll_proximity(struct playback *p, int64_t now) {
     }
 }
 
+/* Temple-tap gestures published by phost in /dev/shm/xreal_pose (appended fields). */
+struct tap_pose_shm {
+    volatile uint32_t seq;
+    volatile uint32_t valid;
+    volatile uint64_t t_ns;
+    volatile uint64_t mono_ns;
+    volatile float q[4];
+    volatile float pos[3];
+    volatile uint64_t packets;
+    volatile uint32_t tap_seq, tap_count, tap_side;
+    volatile float tap_peak, tap_hx;
+};
+
+/* Returns 1 for a new gesture. The first call only remembers the current sequence so a
+ * gesture made before the player started is not replayed. */
+static int poll_temple_tap(int64_t now, int *count, char *side) {
+    static struct tap_pose_shm *sh;
+    static int64_t next_open_us;
+    static uint32_t last_seq;
+    static int primed;
+    if (!sh) {
+        if (now < next_open_us) return 0;
+        next_open_us = now + 2000000;
+        int fd = open("/dev/shm/xreal_pose", O_RDONLY);
+        if (fd < 0) return 0;
+        void *m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+        close(fd);
+        if (m == MAP_FAILED) return 0;
+        sh = m;
+    }
+    uint32_t s1, s2, tseq, cnt, sd;
+    int tries = 0;
+    do {
+        s1 = sh->seq;
+        __sync_synchronize();
+        tseq = sh->tap_seq;
+        cnt = sh->tap_count;
+        sd = sh->tap_side;
+        __sync_synchronize();
+        s2 = sh->seq;
+    } while ((s1 != s2 || (s1 & 1)) && ++tries < 8);
+    if (tries >= 8) return 0;
+    if (!primed) { primed = 1; last_seq = tseq; return 0; }
+    if (tseq == last_seq) return 0;
+    last_seq = tseq;
+    *count = (int)cnt;
+    *side = (char)sd;
+    return 1;
+}
+
+static void peek_set(struct playback *p, int on) {
+    if (on == p->peek) return;
+    if (on) {
+        p->peek = 1;
+        p->peek_paused = 0;
+        if (!p->buttons->paused && !g_live) {
+            p->buttons->paused = 1;
+            p->peek_paused = 1;
+        }
+        player_set_ec(1); /* clearest lenses */
+        if (g_disp_set_screen) (void)g_disp_set_screen(0); /* black = see-through optics */
+        puts("[peek] ON: OLED off, EC clear");
+    } else {
+        int bright = 500, dim = 253;
+        load_glasses_hw_prefs(&bright, &dim);
+        if (g_disp_set_screen) (void)g_disp_set_screen(1);
+        if (g_disp_set_lum) (void)g_disp_set_lum(bright);
+        restore_eye_layers(p);
+        player_set_ec(dim);
+        if (p->peek_paused) p->buttons->paused = 0;
+        p->peek = 0;
+        p->peek_paused = 0;
+        puts("[peek] OFF: OLED on, EC restored");
+    }
+    fflush(stdout);
+}
+
+/* 2x tap on the LEFT temple toggles peek while a video plays. Resuming playback with a
+ * button while peeking also ends the peek (otherwise the film runs on a dark panel). */
+static void poll_peek(struct playback *p, int64_t now) {
+    int count = 0;
+    char side = 0;
+    if (poll_temple_tap(now, &count, &side)) {
+        printf("[peek] temple tap %dx %c (worn=%d)\n", count, side, !p->prox_off);
+        if (count == 2 && side == 'L' && !p->prox_off) peek_set(p, !p->peek);
+    }
+    if (p->peek && p->peek_paused && !p->buttons->paused) {
+        p->peek_paused = 0;
+        peek_set(p, 0);
+    }
+}
+
 /* Return early for control requests, including seeks while paused. */
 static int wait_for_position(struct playback *p, int64_t due_us) {
     struct video_presenter *presenter = &p->presenter;
@@ -2732,6 +2831,7 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
         poll_buttons(p->buttons);
         int64_t now = now_us();
         poll_proximity(p, now);
+        poll_peek(p, now);
         int phase_changed = p->buttons->paused != (p->paused_at_us != 0);
         int ui_changed = p->buttons->ui_dirty || p->buttons->vol_changed || phase_changed;
         if (phase_changed) p->stream_report_at = 0;

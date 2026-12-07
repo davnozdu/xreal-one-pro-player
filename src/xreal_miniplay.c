@@ -1236,6 +1236,8 @@ struct btn_state {
     int seek_streak;
     int seek_streak_dir;
     int64_t seek_streak_us;
+    int hold_seek_dir;           /* paused: +/- held -> repeating seek, growing step */
+    int64_t hold_seek_start_us, hold_seek_next_us;
     int stream_control;
     int64_t seek_absolute_us; /* -1 when idle */
     int64_t mode_down_us;
@@ -1518,6 +1520,23 @@ static void queue_accelerated_seek(struct btn_state *b, int dir, int base_step, 
     fflush(stdout);
 }
 
+/* Paused scrubbing: one step per press, and while the key is held the step grows with
+ * the hold time (10 s -> 30 s -> 1 min -> 2 min -> 5 min), repeating every 400 ms. */
+static void hold_seek_step(struct btn_state *b, int64_t now) {
+    int64_t held = now - b->hold_seek_start_us;
+    int step = held < 1000000LL ? 10 : held < 2500000LL ? 30 : held < 4000000LL ? 60 :
+               held < 6000000LL ? 120 : 300;
+    b->seek_delta += b->hold_seek_dir * step;
+    b->seek_last_tap_us = now;
+    b->hold_seek_next_us = now + 400000LL;
+    format_seek_hud(b->hud_text, sizeof(b->hud_text), b->seek_delta);
+    b->hud_until = now + 1500000LL;
+    b->ui_dirty = 1;
+    printf("[btn] paused seek %+ds (held %lld ms, total %+ds)\n", b->hold_seek_dir * step,
+           (long long)(held / 1000), b->seek_delta);
+    fflush(stdout);
+}
+
 static void poll_buttons(struct btn_state *b) {
     struct stream_command command;
     while (b->stream_control >= 0 &&
@@ -1565,6 +1584,7 @@ static void poll_buttons(struct btn_state *b) {
         if (ev.type != EV_KEY) continue;
         now = now_us();
         if (b->menu_open) b->menu_activity_us = now;
+        if ((ev.code == KEY_UP_CODE || ev.code == KEY_DOWN_CODE) && ev.value == 0) b->hold_seek_dir = 0;
         if (ev.code == KEY_MODE_CODE) {
             if (ev.value == 1) {
                 b->mode_down_us = now;
@@ -1693,6 +1713,10 @@ static void poll_buttons(struct btn_state *b) {
                 save_config();
                 printf("[btn] volume %d%%\n", g_cfg.volume);
                 fflush(stdout);
+            } else if (!g_live && b->paused) {
+                b->hold_seek_dir = up ? 1 : -1;
+                b->hold_seek_start_us = now;
+                hold_seek_step(b, now);
             } else if (!g_live) {
                 queue_accelerated_seek(b, up ? 1 : -1, g_cfg.seek_step, now);
             }
@@ -1751,6 +1775,10 @@ static void poll_buttons(struct btn_state *b) {
             fflush(stdout);
             g_quit = 1;
         }
+    }
+    if (b->hold_seek_dir) {
+        if (!b->paused || b->menu_open || g_live || now - b->hold_seek_start_us > 20000000LL) b->hold_seek_dir = 0;
+        else if (now >= b->hold_seek_next_us) hold_seek_step(b, now);
     }
     if ((b->mode_down_us > 0 && !b->mode_chord && (now - b->mode_down_us) >= 1200000LL) ||
         (b->alt_down_us > 0 && (now - b->alt_down_us) >= 1200000LL)) {

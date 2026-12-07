@@ -57,6 +57,11 @@ static inline int xreal_open_media(AVFormatContext **format, const char *path, i
         /* Avoid FFmpeg's 5 MB / 5 s default probe downloading multiple HLS segments before start. */
         av_dict_set(&options, "probesize", "524288", 0);
         av_dict_set(&options, "analyzeduration", "1000000", 0);
+        av_dict_set(&options, "buffer_size", "262144", 0);
+    } else {
+        /* NFS/SMB/local files: cap FFmpeg's 5 MB / 5 s default probe for fast startup. */
+        av_dict_set(&options, "probesize", "524288", 0);
+        av_dict_set(&options, "analyzeduration", "1000000", 0);
     }
     const AVInputFormat *input = 0;
     const char *live = getenv("XREAL_LIVE");

@@ -1529,6 +1529,15 @@ static void poll_buttons(struct btn_state *b) {
             if (!g_live && command.value >= 0 && command.value <= INT64_MAX / 1000) {
                 b->seek_absolute_us = command.value * 1000;
                 b->seek_delta = 0;
+                if (command.reserved == 1) {
+                    snprintf(b->hud_text, sizeof(b->hud_text), "AD SKIPPED");
+                    b->hud_until = now_us() + 2500000LL;
+                    b->ui_dirty = 1;
+                } else if (command.reserved == 2) {
+                    snprintf(b->hud_text, sizeof(b->hud_text), "INTRO SKIPPED");
+                    b->hud_until = now_us() + 2500000LL;
+                    b->ui_dirty = 1;
+                }
             }
             break;
         case STREAM_VOLUME:

@@ -11,7 +11,7 @@
  *       Center or ALT (double press)         : Open / close the player menu
  *       Center or ALT (long press >= 1.2s)   : Quit cleanly
  *       Up     (KEY_UP   = 103)              : Seek +10 s
- *       Down   (KEY_DOWN = 108)              : Seek -10 s
+ *       Down   (KEY_DOWN = 108)              : Seek -10 s (in volume mode: volume; seek while paused)
  */
 #include <dirent.h>
 #include <errno.h>
@@ -1682,7 +1682,8 @@ static void poll_buttons(struct btn_state *b) {
                 }
             } else if (g_airmouse) {
                 airmouse_at("scroll", up ? "/1" : "/-1");
-            } else if (g_cfg.updown_mode == 1) {
+            } else if (g_cfg.updown_mode == 1 && !(b->paused && !g_live)) {
+                /* "+"/"-" = volume while playing; while paused they seek (rewind / fast-forward) */
                 g_cfg.volume += up ? 5 : -5;
                 if (g_cfg.volume < 0) g_cfg.volume = 0;
                 if (g_cfg.volume > 100) g_cfg.volume = 100;

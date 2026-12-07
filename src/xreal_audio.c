@@ -562,7 +562,24 @@ static int refill_pcm(struct xreal_audio *a) {
         if (pts != AV_NOPTS_VALUE) {
             AVRational tb = a->pipe_mode ? a->pipe_tb : a->stream->time_base;
             int64_t start = av_rescale_q(pts, tb, AV_TIME_BASE_Q) - a->origin_us;
-            int64_t skip = av_rescale_rnd(a->skip_until_us - start, RATE, AV_TIME_BASE, AV_ROUND_UP);
+            int64_t gap_us = a->skip_until_us - start;
+            static int logged_skip;
+            if (logged_skip < 4) {
+                logged_skip++;
+                printf("[audio] first PCM after seek: pts %lld ms, target %lld ms, gap %lld ms\n",
+                       (long long)(start / 1000), (long long)(a->skip_until_us / 1000), (long long)(gap_us / 1000));
+                fflush(stdout);
+            }
+            if (gap_us > 30 * (int64_t)AV_TIME_BASE) {
+                /* A keyframe seek lands at most a GOP before the target. A much larger gap means
+                 * the audio timestamps use another origin (resumed Plex/HLS transcodes): trimming
+                 * up to the target would discard ALL audio. Play it and let the clock sync it. */
+                printf("[audio] timestamps %lld s behind the seek target: not trimming\n", (long long)(gap_us / AV_TIME_BASE));
+                fflush(stdout);
+                a->skip_until_us = AV_NOPTS_VALUE;
+                return result || a->pcm_end > 0;
+            }
+            int64_t skip = av_rescale_rnd(gap_us, RATE, AV_TIME_BASE, AV_ROUND_UP);
             if (skip >= a->pcm_end) {
                 a->pcm_read = a->pcm_end;
                 return 1;

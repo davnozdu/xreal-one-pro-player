@@ -2649,33 +2649,25 @@ static void wait_for_paused_input(const struct playback *p, int64_t now) {
     }
 }
 
-static void load_glasses_hw_prefs(int *brightness, int *dimming) {
-    *brightness = 500;
-    *dimming = 253;
-    FILE *f = fopen("/usrdata/opt/var/glasses.conf", "r");
-    if (!f) return;
-    char line[128];
-    while (fgets(line, sizeof(line), f)) {
-        if (line[0] == '#') continue;
-        char *eq = strchr(line, '=');
-        if (!eq) continue;
-        *eq = '\0';
-        int v = (int)strtol(eq + 1, NULL, 10);
-        if (strcmp(line, "brightness") == 0 && v >= 0 && v <= 500) *brightness = v;
-        else if (strcmp(line, "dimming") == 0 && v >= 1 && v <= 253) *dimming = v;
+/* The launcher is the only owner of EC lens dimming and OLED brightness (camera ALS
+ * included); the player only signals it:
+ *   /tmp/xreal_peek       exists while peek wants see-through lenses;
+ *   /tmp/xreal_lens_kick  touched after the panel came back on -> launcher re-applies. */
+static void lens_signal_peek(int on) {
+    if (on) {
+        int fd = open("/tmp/xreal_peek", O_WRONLY | O_CREAT, 0644);
+        if (fd >= 0) close(fd);
+    } else {
+        unlink("/tmp/xreal_peek");
     }
-    fclose(f);
 }
 
-static void player_set_ec(int duty) {
-    if (duty < 1) duty = 1;
-    if (duty > 253) duty = 253;
-    int fd = open("/dev/ec", O_RDWR);
-    if (fd < 0) return;
-    uint8_t cmd[2] = {(uint8_t)duty, 1};
-    (void)ioctl(fd, 0x40026502UL, cmd);
-    (void)ioctl(fd, 0x40026503UL, cmd);
-    close(fd);
+static void lens_kick(void) {
+    int fd = open("/tmp/xreal_lens_kick", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        (void)write(fd, "1\n", 2);
+        close(fd);
+    }
 }
 
 static int player_is_worn(void) {
@@ -2723,13 +2715,11 @@ static void poll_proximity(struct playback *p, int64_t now) {
         p->prox_off_since_us = 0;
         if (p->prox_off) {
             p->prox_off = 0;
-            int bright = 500, dim = 253;
-            load_glasses_hw_prefs(&bright, &dim);
             if (p->adaptive_cpu) playback_cpu_step(p, CPU_FAST);
             if (g_disp_set_screen) (void)g_disp_set_screen(1);
-            if (g_disp_set_lum) (void)g_disp_set_lum(bright);
             restore_eye_layers(p);
-            player_set_ec(dim);
+            if (p->peek) lens_signal_peek(0);
+            lens_kick(); /* launcher: brightness + EC */
             if (p->prox_paused) {
                 p->prox_paused = 0;
                 p->buttons->paused = 0;
@@ -2750,7 +2740,7 @@ static void poll_proximity(struct playback *p, int64_t now) {
                 p->buttons->paused = 1;
                 p->prox_paused = 1;
             }
-            player_set_ec(1);
+            /* lenses: the launcher clears them itself on removal */
             if (g_disp_set_screen) (void)g_disp_set_screen(0);
             if (p->adaptive_cpu && set_cpu_max_freq("504000\n", NULL, 0) == 0)
                 p->cpu_step = -1;
@@ -2819,16 +2809,14 @@ static void peek_set(struct playback *p, int on) {
             p->buttons->paused = 1;
             p->peek_paused = 1;
         }
-        player_set_ec(1); /* clearest lenses */
+        lens_signal_peek(1); /* launcher clears the lenses */
         if (g_disp_set_screen) (void)g_disp_set_screen(0); /* black = see-through optics */
         puts("[peek] ON: OLED off, EC clear");
     } else {
-        int bright = 500, dim = 253;
-        load_glasses_hw_prefs(&bright, &dim);
         if (g_disp_set_screen) (void)g_disp_set_screen(1);
-        if (g_disp_set_lum) (void)g_disp_set_lum(bright);
         restore_eye_layers(p);
-        player_set_ec(dim);
+        lens_signal_peek(0);
+        lens_kick(); /* launcher: brightness + EC */
         if (p->peek_paused) p->buttons->paused = 0;
         p->peek = 0;
         p->peek_paused = 0;

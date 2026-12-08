@@ -1,3 +1,8 @@
+## XREAL MiniPlay 0.4.1 — промежуточный релиз
+
+- Линзы и яркость теперь принадлежат лаунчеру: плеер только сигналит «подглядывание» (`/tmp/xreal_peek`) и включение панели (`/tmp/xreal_lens_kick`).
+- Пакет `xreal-player.tar.gz` для [xreal-installer](https://github.com/davnozdu/xreal-installer); `app.conf` подгружает FFmpeg 6.1 (пакет `ffmpeg60`) через `LD_PRELOAD`.
+
 ## XREAL MiniPlay 0.4.0
 
 - **Непрерывный звук через `xreal_audiod`:** звук идёт одним потоком без щелчков между кусками. Синхронизация учитывает измеренную задержку 350 мс. В меню появились AUDIO DELAY (−1000…+1000 мс, шаг 50 мс) и AUDIO BOOST.

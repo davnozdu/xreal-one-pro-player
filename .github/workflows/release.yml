@@ -30,13 +30,15 @@ jobs:
           python3 build.py --clang clang --output dist/xreal_miniplay
           python3 build.py --clang clang --launcher --output dist/xreal_standalone
           file dist/xreal_miniplay dist/xreal_standalone
-          (cd dist && sha256sum xreal_miniplay xreal_standalone > SHA256SUMS.txt)
+          sh xpkg/make.sh "$GITHUB_REF_NAME" "$PWD/dist/xreal-player.tar.gz"
+          (cd dist && sha256sum xreal-player.tar.gz xreal_miniplay xreal_standalone > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            dist/xreal-player.tar.gz
             dist/xreal_miniplay
             dist/xreal_standalone
             dist/SHA256SUMS.txt

@@ -605,6 +605,14 @@ static int refill_pcm(struct xreal_audio *a) {
                 a->skip_until_us = AV_NOPTS_VALUE;
                 return result || a->pcm_end > 0;
             }
+            if (gap_us < 0) {
+                /* The audio starts after the target (HLS/Plex transcodes: seconds later). Its
+                 * first sample is at `start`, not at the target: labelled with the target it
+                 * counted as late forever and every sample was dropped (no sound at all). */
+                a->next_us = start;
+                a->skip_until_us = AV_NOPTS_VALUE;
+                return result || a->pcm_end > 0;
+            }
             int64_t skip = av_rescale_rnd(gap_us, RATE, AV_TIME_BASE, AV_ROUND_UP);
             if (skip >= a->pcm_end) {
                 a->pcm_read = a->pcm_end;

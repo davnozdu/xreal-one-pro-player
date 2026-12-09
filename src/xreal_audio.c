@@ -378,7 +378,31 @@ static int sink_write_silence(struct xreal_audio *a, int samples) {
 
 /* Writes decoded PCM so that the sample for time T reaches the speaker at about T:
  * it is sent when the video clock is at T - latency (xreal_audiod + audio_service). */
+/* diagnostics (touch /tmp/xreal-audio-debug): once a second, why audio is or is not sent */
+static unsigned g_dbg_pkts, g_dbg_old, g_dbg_wait, g_dbg_written;
+static int tick_stream_inner(struct xreal_audio *a, int64_t clock_us);
 static int tick_stream(struct xreal_audio *a, int64_t clock_us) {
+    int r = tick_stream_inner(a, clock_us);
+    static int64_t next_log;
+    int64_t now = audio_now_us();
+    if (now >= next_log) {
+        next_log = now + 1000000;
+        if (access("/tmp/xreal-audio-debug", F_OK) == 0) {
+            int64_t position_us = now - clock_us;
+            printf("[audio-dbg] pos %lld ms next %lld ms lead %lld ms sink %d pcm %d/%d fin %d drain %d "
+                   "pkts %u old %u waits %u written %u mingen %u\n",
+                   (long long)(position_us / 1000), (long long)(a->next_us / 1000),
+                   (long long)((a->next_us - position_us) / 1000), a->sink, a->pcm_read, a->pcm_end,
+                   a->finished, a->draining, g_dbg_pkts, g_dbg_old, g_dbg_wait, g_dbg_written,
+                   a->min_pkt_gen);
+            fflush(stdout);
+        }
+        g_dbg_pkts = g_dbg_old = g_dbg_wait = g_dbg_written = 0;
+    }
+    return r;
+}
+
+static int tick_stream_inner(struct xreal_audio *a, int64_t clock_us) {
     if (a->sink < 0 || __atomic_exchange_n(&a->sink_flush, 0, __ATOMIC_ACQ_REL)) sink_reset(a);
     if (a->sink < 0) return 0;
     int64_t position_us = audio_now_us() - clock_us;
@@ -436,6 +460,7 @@ static int tick_stream(struct xreal_audio *a, int64_t clock_us) {
             a->audible = 1;
         }
         a->pcm_read += count;
+        g_dbg_written += (unsigned)count;
         a->next_us += (int64_t)count * AV_TIME_BASE / RATE;
     }
     return 0;
@@ -497,7 +522,7 @@ static int decode_audio(struct xreal_audio *a) {
             for (;;) {
                 struct pollfd p = {.fd = a->pkt_fd, .events = POLLIN};
                 int pr = poll(&p, 1, 10);
-                if (pr == 0) return 2;
+                if (pr == 0) { g_dbg_wait++; return 2; }
                 if (pr < 0) {
                     if (errno == EINTR) continue;
                     return -1;
@@ -514,7 +539,8 @@ static int decode_audio(struct xreal_audio *a) {
                 if (!a->pkt_buf) return -1;
                 if (hdr.size > 0 && read_exact(a->pkt_fd, a->pkt_buf, hdr.size) != 0) return -1;
                 memset(a->pkt_buf + hdr.size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
-                if (hdr.generation < a->min_pkt_gen) continue;
+                g_dbg_pkts++;
+                if (hdr.generation < a->min_pkt_gen) { g_dbg_old++; continue; }
                 AVPacket pkt = {0};
                 pkt.data = a->pkt_buf;
                 pkt.size = (int)hdr.size;

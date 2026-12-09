@@ -3012,8 +3012,16 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     if (audio_volume(&p->audio, g_cfg.volume) != 0) return -1;
     p->end_us = max_secs > 0 ? start + max_secs * (int64_t)AV_TIME_BASE : 0;
 
+    /* fMP4/HLS from the phone's transcoder (a new init segment every 6 s) reports the
+     * 90 kHz timescale as the frame rate: that read as a 60 fps source and every second
+     * frame was dropped (30 -> 15 fps). Only believe 5..121 fps; 30 otherwise. */
     AVRational fps = v->stream->avg_frame_rate;
-    if (fps.num <= 0 || fps.den <= 0) fps = v->stream->r_frame_rate;
+    if (fps.num <= 0 || fps.den <= 0 || fps.num > 121LL * fps.den || fps.num < 5LL * fps.den)
+        fps = v->stream->r_frame_rate;
+    if (fps.num <= 0 || fps.den <= 0 || fps.num > 121LL * fps.den || fps.num < 5LL * fps.den) {
+        printf("Frame rate %d/%d is not plausible: assuming 30 fps\n", fps.num, fps.den);
+        fps = (AVRational){30, 1};
+    }
     int64_t interval = fps.num > 0 && fps.den > 0 ?
         av_rescale_q(1, av_inv_q(fps), AV_TIME_BASE_Q) : AV_TIME_BASE / 30;
     if (interval < 10000 || interval > AV_TIME_BASE) interval = AV_TIME_BASE / 30;

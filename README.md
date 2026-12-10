@@ -1,5 +1,7 @@
 # xreal-one-pro-player
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
+
 Сверхлёгкий нативный ARM64 видео- и фотоплеер для очков **XREAL One Pro** (Artosyn Kuiper-9411, Linux 4.9.38 aarch64).
 
 ## Возможности
@@ -53,3 +55,13 @@ cd /tmp/xreal-player-check
 Экспериментальный режим `--hwdecode` использует H.264-декодер `libxrlinux_codec.so` из прошивки. В испытании он выводил кадры на OLED, но остановка канала привела к зависанию и затем к перезагрузке очков. Масштабирование и преобразование кадров для слоя BGRA выполняются на CPU.
 
 Диагностический режим `--yuv` передаёт YUV420P в штатный видеотракт прошивки без преобразования в BGRA. Он требует доступного сервиса дисплея и завершает запуск с ошибкой, если прошивка отклоняет настройку тракта.
+
+## Поддержать проект
+
+Проект делается один, в свободное время и бесплатно. Если он сэкономил вам время —
+можно отблагодарить:
+
+- **GitHub Sponsors**: https://github.com/sponsors/davnozdu — разово или ежемесячно
+- **PayPal**: https://paypal.me/davnozdu
+
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)

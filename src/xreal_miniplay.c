@@ -2714,10 +2714,15 @@ static void restore_eye_layers(struct playback *p) {
 
 static void poll_proximity(struct playback *p, int64_t now) {
     if (now < p->prox_next_us) return;
+    /* Missing polls cannot confirm continuous removal. */
+    if (now - p->prox_next_us > 250000) p->prox_off_since_us = 0;
     p->prox_next_us = now + 250000;
 
     int worn = player_is_worn();
-    if (worn < 0) return;
+    if (worn < 0) {
+        p->prox_off_since_us = 0;
+        return;
+    }
 
     if (worn == 1) {
         p->prox_off_since_us = 0;
@@ -2742,7 +2747,7 @@ static void poll_proximity(struct playback *p, int64_t now) {
         }
     } else {
         if (!p->prox_off_since_us) p->prox_off_since_us = now;
-        if (!p->prox_off && now - p->prox_off_since_us >= 600000) {
+        if (!p->prox_off && now - p->prox_off_since_us >= 3000000) {
             p->prox_off = 1;
             if (!p->buttons->paused && !g_live) {
                 p->buttons->paused = 1;

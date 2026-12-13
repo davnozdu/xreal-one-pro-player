@@ -637,6 +637,34 @@ static int write_all(int fd, const void *buffer, size_t size) {
     return 0;
 }
 
+/* A paused worker can leave the packet pipe full. Wait in short intervals
+ * so shutdown can join the decoder even when no reader is draining the pipe. */
+static int write_packet_bytes(int fd, const void *buffer, size_t size) {
+    const uint8_t *bytes = buffer;
+    while (size && !xreal_io_interrupt(NULL)) {
+        ssize_t written = write(fd, bytes, size);
+        if (written > 0) {
+            bytes += written;
+            size -= (size_t)written;
+        } else if (written < 0 && errno == EAGAIN) {
+            struct pollfd output = {.fd = fd, .events = POLLOUT};
+            if (poll(&output, 1, 30) < 0 && errno != EINTR) return -1;
+        } else if (written >= 0 || errno != EINTR) {
+            return -1;
+        }
+    }
+    return size ? -1 : 0;
+}
+
+/* Control records are smaller than PIPE_BUF and are written atomically. */
+static int write_audio_command(int fd, const void *record, size_t size) {
+    if (write_all(fd, record, size) == 0) return 0;
+    if (errno != EAGAIN) return -1;
+    struct pollfd output = {.fd = fd, .events = POLLOUT};
+    if (poll(&output, 1, 30) <= 0) return -1;
+    return write_all(fd, record, size);
+}
+
 static void fade_in(int32_t *pcm, int samples) {
     int n = samples < FADE_SAMPLES ? samples : FADE_SAMPLES;
     for (int i = 0; i < n; i++) {
@@ -1066,7 +1094,8 @@ int xreal_audio_start(struct xreal_audio_worker *worker, const char *path, int t
     worker->pkt_fd = pkt[1];
     worker->pkt_gen = 0;
     if (pid < 0 || fcntl(control[1], F_SETFL, O_NONBLOCK) != 0 ||
-        fcntl(urgent[1], F_SETFL, O_NONBLOCK) != 0) {
+        fcntl(urgent[1], F_SETFL, O_NONBLOCK) != 0 ||
+        fcntl(pkt[1], F_SETFL, O_NONBLOCK) != 0) {
         xreal_audio_stop(worker);
         return -1;
     }
@@ -1090,8 +1119,8 @@ int xreal_audio_attach_stream(struct xreal_audio_worker *worker,
         .origin_us = origin_us,
         .start_us = start_us,
     };
-    if (write_all(worker->pkt_fd, &cfg, sizeof(cfg)) != 0 ||
-        (extradata_size > 0 && write_all(worker->pkt_fd, extradata, (size_t)extradata_size) != 0)) {
+    if (write_packet_bytes(worker->pkt_fd, &cfg, sizeof(cfg)) != 0 ||
+        (extradata_size > 0 && write_packet_bytes(worker->pkt_fd, extradata, (size_t)extradata_size) != 0)) {
         close(worker->pkt_fd);
         worker->pkt_fd = -1;
         return -1;
@@ -1108,8 +1137,8 @@ void xreal_audio_feed_packet(struct xreal_audio_worker *worker,
         .generation = __atomic_load_n(&worker->pkt_gen, __ATOMIC_ACQUIRE),
         .pts = pts,
     };
-    if (write_all(worker->pkt_fd, &hdr, sizeof(hdr)) != 0 ||
-        write_all(worker->pkt_fd, data, (size_t)size) != 0) {
+    if (write_packet_bytes(worker->pkt_fd, &hdr, sizeof(hdr)) != 0 ||
+        write_packet_bytes(worker->pkt_fd, data, (size_t)size) != 0) {
         close(worker->pkt_fd);
         worker->pkt_fd = -1;
     }
@@ -1132,13 +1161,9 @@ int xreal_audio_update(struct xreal_audio_worker *worker, int64_t clock_us,
     if (!playing || seek_us >= 0) {
         struct audio_interrupt request = {.generation = command.generation - (playing != 0),
                                            .requested_us = audio_now_us(), .volume = -1};
-        if (write_all(worker->urgent, &request, sizeof(request)) != 0) {
-            xreal_audio_stop(worker);
-            return 0;
-        }
+        if (write_audio_command(worker->urgent, &request, sizeof(request)) != 0) return -1;
     }
-    if (write_all(worker->control, &command, sizeof(command)) != 0) xreal_audio_stop(worker);
-    return 0;
+    return write_audio_command(worker->control, &command, sizeof(command));
 }
 
 int xreal_audio_set_volume(const struct xreal_audio_worker *worker, int volume) {

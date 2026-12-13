@@ -745,6 +745,8 @@ int xreal_vdec_next_raw(struct xreal_vdec *d, AVFormatContext *format, struct xr
     int rc = d->receive(d->handle, &hw, 0);
     int idle = 0;
     while ((rc != 0 || !hw.metadata) && !d->eof) {
+        if (format->interrupt_callback.callback &&
+            format->interrupt_callback.callback(format->interrupt_callback.opaque)) return -1;
         if (d->pending < 8 && ++idle >= 2) {   /* zero-copy is live only: keep latency low */
             idle = 0;
             if (send_packet(d, format) < 0) return -1;

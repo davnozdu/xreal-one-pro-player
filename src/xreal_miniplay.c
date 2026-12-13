@@ -102,9 +102,6 @@ _Static_assert(sizeof(struct display_pool_config) == 40, "display pool ABI");
 
 enum { OSD_MAX_BUFFERS = 4 };
 
-/* XREAL_ZEROCOPY=1 (live only, experimental): the decoder's YUV420P buffer goes straight to
- * the VO layers by physical address, no CPU conversion or copy. */
-static int g_zerocopy;
 /* XREAL_VO_SCALE=1: hand the display service a buffer at the video's own size and let
  * the VO stretch it to the panel, instead of scaling on the CPU into a full-size one. */
 static int g_vo_scale;
@@ -369,10 +366,10 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
         printf("VO scaler: %dx%d buffer stretched to %dx%d\n", d->width, d->height, OLED_WIDTH, OLED_HEIGHT);
         fflush(stdout);
     }
-    d->rgb565 = (g_rgb565 && can_vo_scale && !g_zerocopy) ? 1 : 0;
-    uint32_t osd_fmt = g_zerocopy ? OLED_YUV_FORMAT : d->rgb565 ? OLED_RGB565_FORMAT : OLED_FORMAT;
+    d->rgb565 = (g_rgb565 && can_vo_scale) ? 1 : 0;
+    uint32_t osd_fmt = d->rgb565 ? OLED_RGB565_FORMAT : OLED_FORMAT;
     uint32_t bpp = d->rgb565 ? 2u : 4u;
-    d->frame_bytes = g_zerocopy ? PLANAR_BYTES : (uint32_t)d->width * (uint32_t)d->height * bpp;
+    d->frame_bytes = (uint32_t)d->width * (uint32_t)d->height * bpp;
 
     /* Keep MMZ available for the reference frames of streamed H.264 profiles.
      * Three RGB565 buffers take 12.4 MB (vs 16.6 MB for 4) and are enough to keep
@@ -383,8 +380,7 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
     /* Use 2 display buffers for normal playback (8.3 MB MMZ, default VO double-buffering
      * with 8.2 ms guard). Keep 4 buffers only for live direct-to-display streams. */
     (void)reserve_decoder_memory;
-    d->num_buffers = g_zerocopy ? 1
-                   : (d->rgb565 && g_live) ? OSD_MAX_BUFFERS
+    d->num_buffers = (d->rgb565 && g_live) ? OSD_MAX_BUFFERS
                    : 2;
     struct display_pool_config config = {.block_size = d->frame_bytes, .block_count = (uint32_t)d->num_buffers};
     /* XREAL_DISPLAY_POOL borrows blocks from an existing firmware VB pool (e.g. the idle
@@ -495,7 +491,7 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
              * layer with 60 fps frames repeats frames unevenly (11/22 ms) and
              * shows up as judder. Measured scanout on this panel is 121.9 Hz. */
             float fps = 120.0f;
-            uint32_t stride = g_zerocopy ? disp_w : ((img_w * bpp) + 127u) & ~127u;
+            uint32_t stride = ((img_w * bpp) + 127u) & ~127u;
             uint32_t one = 1;
             /* 0x08/0x0c is the rectangle on the panel, 0x10/0x14 the size of the frames we
              * queue; keeping them apart is what makes the VO stretch the picture. */
@@ -624,7 +620,7 @@ static int pilot_sv_send(const char *cmd) {
     close(fd);
     return n == (ssize_t)strlen(cmd) ? 0 : -1;
 }
-static void on_sig(int sig) { (void)sig; g_quit = 1; xreal_io_abort = 1; }
+static void on_sig(int sig) { (void)sig; g_quit = 1; __atomic_store_n(&xreal_io_abort, 1, __ATOMIC_RELAXED); }
 static void on_fatal(int sig) { _exit(128 + sig); }
 
 static int set_cpu_max_freq(const char *freq_khz, char *saved, size_t saved_sz) {
@@ -1240,6 +1236,7 @@ struct btn_state {
     int64_t hold_seek_start_us, hold_seek_next_us;
     int stream_control;
     int64_t seek_absolute_us; /* -1 when idle */
+    int seek_notice;
     int64_t mode_down_us;
     int64_t alt_down_us;
     int mode_taps;
@@ -1403,8 +1400,7 @@ static void handle_single_mode_tap(struct btn_state *b) {
         b->seek_delta = 0;
         b->menu_open = 0;
         b->menu_edit_vol = 0;
-        snprintf(b->hud_text, sizeof(b->hud_text), "INTRO SKIPPED");
-        b->hud_until = now_us() + 1200000LL;
+        b->seek_notice = 2;
     } else if (b->menu_cursor == 1) {
         xreal_imu_recenter(g_imu);
         int rfd = open("/tmp/pose_recenter", O_WRONLY | O_CREAT, 0644);
@@ -1548,15 +1544,7 @@ static void poll_buttons(struct btn_state *b) {
             if (!g_live && command.value >= 0 && command.value <= INT64_MAX / 1000) {
                 b->seek_absolute_us = command.value * 1000;
                 b->seek_delta = 0;
-                if (command.reserved == 1) {
-                    snprintf(b->hud_text, sizeof(b->hud_text), "AD SKIPPED");
-                    b->hud_until = now_us() + 2500000LL;
-                    b->ui_dirty = 1;
-                } else if (command.reserved == 2) {
-                    snprintf(b->hud_text, sizeof(b->hud_text), "INTRO SKIPPED");
-                    b->hud_until = now_us() + 2500000LL;
-                    b->ui_dirty = 1;
-                }
+                b->seek_notice = command.reserved;
             }
             break;
         case STREAM_VOLUME:
@@ -1891,8 +1879,16 @@ static int open_video(struct video *v, const char *path, int prefer_hardware, in
                       int *stream_retry, struct xreal_audio_worker *audio_sink, int audio_track) {
     v->audio_stream_index = -1;
     v->audio_sink = NULL;
-    if (xreal_open_media(&v->format, path, 0) < 0 ||
-        avformat_find_stream_info(v->format, NULL) < 0) return -1;
+    int result = xreal_open_media(&v->format, path, 0);
+    if (result < 0) {
+        if (!g_quit) printf("Opening video input failed (%d)\n", result);
+        return -1;
+    }
+    result = avformat_find_stream_info(v->format, NULL);
+    if (result < 0) {
+        if (!g_quit) printf("Reading video stream information failed (%d)\n", result);
+        return -1;
+    }
     printf("[t %lld] video stream opened\n", (long long)(now_us() / 1000));
     const AVCodec *decoder = NULL;
     int index = av_find_best_stream(v->format, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
@@ -1971,7 +1967,7 @@ static int open_video(struct video *v, const char *path, int prefer_hardware, in
      * default FRAME|SLICE lets the decoder pick slice for VP9, which is how 1080p
      * ended up at 30-50 ms and dropping frames. */
     v->codec->thread_type = FF_THREAD_FRAME;
-    int result = avcodec_open2(v->codec, decoder, NULL);
+    result = avcodec_open2(v->codec, decoder, NULL);
     if (result == AVERROR(ENOSYS) && stream_retry) *stream_retry = STREAM_NEEDS_CODEC;
     return result;
 }
@@ -1995,7 +1991,7 @@ static void report_audio_tracks(const AVFormatContext *format, int fd) {
 }
 
 static void close_video(struct video *v) {
-    if (g_quit) xreal_io_abort = 1;   /* the decoder thread may sit in a network read */
+    if (g_quit) __atomic_store_n(&xreal_io_abort, 1, __ATOMIC_RELAXED);   /* the decoder thread may sit in a network read */
     xreal_vdec_close(v->hardware_decoder);
     sws_freeContext(v->scaler);
     xreal_scale_free(v->fast_scaler);
@@ -2061,7 +2057,7 @@ static void *sw_decode_thread(void *opaque) {
     return NULL;
 }
 
-static int sw_take(struct video *v) {
+static int sw_take(struct video *v, struct btn_state *buttons) {
     struct sw_decode *s = &v->sw;
     if (!s->started) {
         s->stop = s->ready = s->eof = s->failed = 0;
@@ -2071,9 +2067,21 @@ static int sw_take(struct video *v) {
         s->started = 1;
     }
     pthread_mutex_lock(&s->lock);
-    while (!s->ready && !s->eof && !s->failed) pthread_cond_wait(&s->wake, &s->lock);
+    while (!s->ready && !s->eof && !s->failed && !g_quit) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_nsec += 30000000L;
+        until.tv_sec += until.tv_nsec / 1000000000L;
+        until.tv_nsec %= 1000000000L;
+        pthread_cond_timedwait(&s->wake, &s->lock, &until);
+        pthread_mutex_unlock(&s->lock);
+        poll_buttons(buttons);
+        pthread_mutex_lock(&s->lock);
+    }
     int result;
-    if (s->ready) {
+    if (g_quit) {
+        result = 0;
+    } else if (s->ready) {
         AVFrame *swap = v->frame;
         v->frame = s->frame;
         s->frame = swap;
@@ -2915,90 +2923,6 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
     return 0;
 }
 
-static int play_zero_copy(struct video *v, struct display *d, struct playback *p) {
-    struct xreal_raw_frame frames[2];
-    memset(frames, 0, sizeof(frames));
-    int cur = 0, result = 0;
-    long shown = 0, period = 0;
-    int64_t stat_at = now_us(), send_us = 0, last = 0, gap_max = 0;
-    p->stream_width = v->stream->codecpar->width;
-    p->stream_height = v->stream->codecpar->height;
-    p->have_frame = 1;
-    puts("[zerocopy] decoder buffers go straight to the VO layers (YUV420P)");
-    fflush(stdout);
-    /* The VO takes a VB block, not just an address: find the decoder buffer's own block. */
-    void *vb = dlopen("/usr/lib/libmpi_vb.so", RTLD_NOW | RTLD_GLOBAL);
-    uint32_t (*phys2handle)(uint64_t) = vb ? (uint32_t (*)(uint64_t))dlsym(vb, "AR_MPI_VB_PhysAddr2Handle") : NULL;
-    int32_t (*handle2pool)(uint32_t) = vb ? (int32_t (*)(uint32_t))dlsym(vb, "AR_MPI_VB_Handle2PoolId") : NULL;
-    printf("[zerocopy] template block=%u pool=%u, PhysAddr2Handle %s\n", d->frames[0].block, d->frames[0].pool,
-           phys2handle && handle2pool ? "found" : "missing");
-    fflush(stdout);
-    int logged_block = 0;
-    while (!g_quit) {
-        poll_buttons(p->buttons);
-        struct xreal_raw_frame *f = &frames[cur];
-        /* frames[cur] was sent two pictures ago and is no longer scanned out */
-        xreal_vdec_release_raw(v->hardware_decoder, f);
-        int r = xreal_vdec_next_raw(v->hardware_decoder, v->format, f);
-        if (r <= 0) {
-            result = r < 0 ? -1 : 0;
-            break;
-        }
-        struct display_frame out = d->frames[0];
-        out.width = (uint32_t)f->width;
-        out.height = (uint32_t)f->height;
-        out.format = OLED_YUV_FORMAT;
-        out.stride = f->stride[0];
-        out.size = (uint32_t)(f->phys[2] - f->phys[0]) + f->stride[2] * (uint32_t)((f->height + 1) / 2);
-        if (phys2handle && handle2pool) {
-            uint32_t block = phys2handle(f->phys[0]);
-            int32_t pool = block != 0xffffffffu ? handle2pool(block) : -1;
-            if (logged_block++ < 3) {
-                printf("[zerocopy] pa=0x%llx -> block=0x%x pool=%d size=%u\n",
-                       (unsigned long long)f->phys[0], block, pool, out.size);
-                fflush(stdout);
-            }
-            if (block != 0xffffffffu && pool >= 0) {
-                out.block = block;
-                out.pool = (uint32_t)pool;
-            }
-        }
-        uint8_t *raw = (uint8_t *)&out;
-        memcpy(raw + 0x5c, f->stride, sizeof(f->stride));   /* Y, U, V strides */
-        memcpy(raw + 0xf0, f->phys, sizeof(f->phys));       /* Y, U, V physical addresses */
-        out.pixels = (uint32_t *)(void *)f->virt[0];
-        memcpy(raw + 0x128, &f->virt[1], 2 * sizeof(f->virt[1]));
-        int64_t t0 = now_us();
-        if (d->send(0, &out) != 0 || d->send(1, &out) != 0) {
-            puts("[zerocopy] VO rejected the decoder frame");
-            fflush(stdout);
-            result = -1;
-            break;
-        }
-        int64_t t1 = now_us();
-        send_us += t1 - t0;
-        if (last && t1 - last > gap_max) gap_max = t1 - last;
-        last = t1;
-        shown++;
-        period++;
-        cur ^= 1;
-        report_stream(p, STREAM_PLAYING, t1);
-        if (t1 - stat_at >= 5000000) {
-            printf("[zerocopy] %.1f fps, send %.2f ms, max gap %.1f ms\n",
-                   period * 1e6 / (double)(t1 - stat_at), period ? send_us / 1000.0 / period : 0.0,
-                   gap_max / 1000.0);
-            fflush(stdout);
-            stat_at = t1;
-            period = 0;
-            send_us = 0;
-            gap_max = 0;
-        }
-    }
-    for (int i = 0; i < 2; i++) xreal_vdec_release_raw(v->hardware_decoder, &frames[i]);
-    printf("Shown %ld frames (zero-copy).\n", shown);
-    return result;
-}
-
 static int play_video(struct video *v, struct display *d, struct playback *p, int max_secs) {
     int64_t duration = v->format->duration;
     int64_t start = now_us();
@@ -3077,12 +3001,13 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     int64_t dt_min = INT64_MAX, dt_max = 0, dt_sum = 0;
     int dt_count = 0, dt_spikes = 0;
     int shown = 0, dropped = 0, present_index = 0;
-    int result = 0, image_index = 0, paused_seek = 0, sync_stream_seek = 0;
+    int result = 0, image_index = 0, paused_seek = 0, sync_stream_seek = 0, seek_notice = 0;
 
     while (!g_quit && (!p->end_us || now_us() < p->end_us)) {
         if (p->stream_status >= 0 && !p->stream_seekable) {
             p->buttons->seek_delta = 0;
             p->buttons->seek_absolute_us = -1;
+            p->buttons->seek_notice = 0;
         }
         if (p->buttons->seek_delta || p->buttons->seek_absolute_us >= 0) {
             /* Coalesce rapid multi-tap seeks (~140 ms window) so multiple taps perform
@@ -3102,6 +3027,9 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
                 at + (int64_t)delta_sec * (int64_t)AV_TIME_BASE;
             p->buttons->seek_delta = 0;
             p->buttons->seek_absolute_us = -1;
+            int notice = p->buttons->seek_notice;
+            p->buttons->seek_notice = 0;
+            seek_notice = 0;
             if (target < 0) target = 0;
             if (duration > 0 && target >= duration) {
                 target = duration > interval ? duration - interval : 0;
@@ -3110,7 +3038,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             boost_playback_cpu(p);
             /* Drain shared audio while joining the demux worker. Its packet pipe
              * can otherwise fill while audio is paused during a seek. */
-            if (p->shared_audio && audio_update(&p->audio, now_us() - target, 1, target) != 0)
+            if (p->shared_audio && audio_update(&p->audio, now_us() - at, 1, -1) != 0)
                 return -1;
             v->prefetched = 0;
             if (v->hardware_decoder) xreal_vdec_prepare_seek(v->hardware_decoder);
@@ -3119,7 +3047,8 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
              * so wide GOPs never snap backwards; backward seeks use AVSEEK_FLAG_BACKWARD. */
             int seek_flags = (is_relative && delta_sec > 0) ? 0 : AVSEEK_FLAG_BACKWARD;
             int seek_ok = (av_seek_frame(v->format, v->stream->index, ts, seek_flags) == 0);
-            if (!seek_ok && seek_flags == 0) {
+            int forward_fallback = !seek_ok && seek_flags == 0;
+            if (forward_fallback) {
                 seek_ok = (av_seek_frame(v->format, v->stream->index, ts, AVSEEK_FLAG_BACKWARD) == 0);
             }
             if (seek_ok) {
@@ -3138,7 +3067,8 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
                 /* For interactive relative seeks: display the VERY FIRST decoded keyframe
                  * immediately (desktop-fast seek, no 150-300 discarded frames!) and anchor
                  * audio + clock to that keyframe's exact pts via sync_stream_seek = 1. */
-                seek_to = is_relative ? 0 : target;
+                seek_to = is_relative && !forward_fallback ? 0 : target;
+                seek_notice = notice;
                 paused_seek = p->paused_at_us != 0;
                 sync_stream_seek = is_relative || p->shared_audio || p->stream_status >= 0;
                 p->progress_until = now_us() + 3 * (int64_t)AV_TIME_BASE;
@@ -3153,6 +3083,10 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
                         return -1;
                     }
                 }
+            } else if (p->shared_audio &&
+                       audio_update(&p->audio, p->clock_us, !p->paused_at_us,
+                                    -1) != 0) {
+                return -1;
             }
         }
 
@@ -3168,7 +3102,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         int64_t decode_start = now_us();
         /* Live screens and the hardware path keep their own pacing; only ordinary file
          * playback decodes one frame ahead in the worker. */
-        if (!v->hardware_decoder && !g_live) result = sw_take(v);
+        if (!v->hardware_decoder && !g_live) result = sw_take(v, p->buttons);
         else result = decode_video(v);
         v->decode_us += now_us() - decode_start;
         if (result > 0) v->decoded++;
@@ -3187,6 +3121,13 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
                 av_rescale_q(pts, v->stream->time_base, AV_TIME_BASE_Q) - v->origin_us;
         }
         if (pts < seek_to) continue;
+        if (seek_notice == 1 || seek_notice == 2) {
+            snprintf(p->buttons->hud_text, sizeof(p->buttons->hud_text), "%s",
+                     seek_notice == 1 ? "AD SKIPPED" : "INTRO SKIPPED");
+            p->buttons->hud_until = now_us() + 2500000LL;
+            p->buttons->ui_dirty = 1;
+            seek_notice = 0;
+        }
         if (sync_stream_seek) {
             sync_stream_seek = 0;
             p->clock_us = (p->paused_at_us ? p->paused_at_us : now_us()) - pts;
@@ -3355,7 +3296,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         pthread_mutex_unlock(&presenter->lock);
         if (failed) return -1;
     }
-    sw_stop(v);
+    if (!g_quit) sw_stop(v);
     if (shown && v->decoded && !d->planar)
         printf("Mean milliseconds: acquire %.1f, prepare %.1f, submit %.1f\n",
                v->decode_us / (1000.0 * v->decoded), v->prepare_us / (1000.0 * shown),
@@ -3388,8 +3329,12 @@ int main(int argc, char **argv) {
     g_airmouse = g_live ? 2 : 0;
     if (g_live && access("/usrdata/opt/var/nocache", F_OK) == 0) g_nocache = 1;
     g_vo_scale = getenv("XREAL_VO_SCALE") && getenv("XREAL_VO_SCALE")[0] == '1';
-    g_zerocopy = g_live && ((getenv("XREAL_ZEROCOPY") && getenv("XREAL_ZEROCOPY")[0] == '1') ||
-                            access("/usrdata/opt/var/zerocopy", F_OK) == 0);   /* before the IMU starts: it must keep the gyro running */
+    if (g_live && ((getenv("XREAL_ZEROCOPY") && getenv("XREAL_ZEROCOPY")[0] == '1') ||
+                   access("/usrdata/opt/var/zerocopy", F_OK) == 0)) {
+        /* Decoder VB blocks can deadlock the firmware /dev/vo CUSE ioctl.
+         * Submit only frames allocated by the display service. */
+        puts("Zero-copy requested: using hardware decoding with display-owned buffers");
+    }
     while (argc > 1) {
         if (strcmp(argv[1], "--vdec-probe") == 0) return xreal_vdec_probe();
         if (strcmp(argv[1], "--yuv") == 0) native_yuv = 1;
@@ -3441,6 +3386,22 @@ int main(int argc, char **argv) {
     if (argc < 2) {
         puts("Usage: xreal_miniplay --demo [seconds] | xreal_miniplay [--hwdecode] [--argb] [--stretch] <media> [seconds]");
         return 1;
+    }
+
+    if (stream_control >= 0) {
+        int flags = fcntl(stream_control, F_GETFL);
+        if (flags < 0 || fcntl(stream_control, F_SETFL, flags | O_NONBLOCK) < 0) {
+            puts("Cannot make the player control channel nonblocking");
+            return 1;
+        }
+    }
+
+    if (stream_status >= 0) {
+        int flags = fcntl(stream_status, F_GETFL);
+        if (flags < 0 || fcntl(stream_status, F_SETFL, flags | O_NONBLOCK) < 0) {
+            puts("Cannot make the player status channel nonblocking");
+            return 1;
+        }
     }
 
     signal(SIGINT, on_sig);
@@ -3530,8 +3491,7 @@ int main(int argc, char **argv) {
      * its 8 MB pool into the free hole that task buffer needed, and 1080p High failed
      * with AR_ERR_VDEC_NOMEM at 64 MB free. Decode the first picture before the display
      * pool exists; the display then fits into what is left. play_video() shows it first. */
-    if (g_zerocopy && !video.hardware_decoder) g_zerocopy = 0;
-    if (!demo && video.hardware_decoder && !g_zerocopy) video.prefetched = decode_video(&video);
+    if (!demo && video.hardware_decoder) video.prefetched = decode_video(&video);
     /* The hardware decoder allocates its frames from the same MMZ only after the
      * first packets: four 1080p display buffers left too little even for 576p. */
     int reserve_mmz = stream_control >= 0 || (!demo && video.hardware_decoder);
@@ -3542,7 +3502,7 @@ int main(int argc, char **argv) {
         puts("Cannot grab the temple buttons on /dev/input/event0");
         goto cleanup;
     }
-    if (!demo && !display.planar && !g_zerocopy &&
+    if (!demo && !display.planar &&
         start_presenter(&playback.presenter, &display, playback.title) != 0) {
         puts("Cannot start the OLED presenter");
         goto cleanup;
@@ -3571,8 +3531,7 @@ int main(int argc, char **argv) {
                video.stream->codecpar->height, OLED_WIDTH, OLED_HEIGHT);
         fflush(stdout);
         int64_t initial_seek = btn.seek_absolute_us;
-        int result = g_zerocopy ? play_zero_copy(&video, &display, &playback)
-                                : play_video(&video, &display, &playback, max_secs);
+        int result = play_video(&video, &display, &playback, max_secs);
         if (result != 0 && playback.hardware_decode_failed && !g_quit) {
             int64_t resume = playback.have_frame && playback.stream_seekable
                 ? playback.stream_position : initial_seek;
@@ -3619,15 +3578,15 @@ cleanup:
         g_imu = NULL;
     }
     if (btn.fd >= 0) close(btn.fd);
-    xreal_io_abort = 1;
+    __atomic_store_n(&xreal_io_abort, 1, __ATOMIC_RELAXED);
     sw_stop(&video);
     av_frame_free(&video.sw.frame);
     close_display(&display);
-    if (!g_no_audio) xreal_audio_stop(&playback.audio);
     close_video(&video);
+    if (!g_no_audio) xreal_audio_stop(&playback.audio);
     if (boosted && saved_freq[0]) {
         set_cpu_max_freq(saved_freq, NULL, 0);
     }
     fflush(stdout);
-    _exit(status);
+    _exit(g_quit ? 0 : status);
 }

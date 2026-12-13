@@ -505,6 +505,7 @@ static int open_output(struct xreal_audio *a) {
     for (int i = 0; i < CLIP_SLOTS; i++) {
         snprintf(a->paths[i], sizeof(a->paths[i]), "%s/%d.wav", a->directory, i);
     }
+    if (a->use_sink) return 0; /* Pause and seek flush the socket directly. */
     static const int32_t silence[SILENCE_SAMPLES * CHANNELS];
     snprintf(a->silence, sizeof(a->silence), "%s/s.wav", a->directory);
     if (write_clip(a->silence, silence, SILENCE_SAMPLES, 0) != 0) return -1;

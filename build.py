@@ -19,7 +19,7 @@ STUBS = [
         'socket', 'bind', 'connect', 'setsockopt', 'access', 'send', 'recv',
         'getaddrinfo', 'freeaddrinfo', 'strcspn', 'fgets', 'inet_pton', 'getsockopt', 'sleep',
     ]),
-    ('libdl.so.2', 'GLIBC_2.17', ['dlopen', 'dlsym', 'dlerror']),
+    ('libdl.so.2', 'GLIBC_2.17', ['dlopen', 'dlsym', 'dlerror', 'dladdr']),
     ('libm.so.6', 'GLIBC_2.17', ['exp', 'atan2', 'tan', 'cos', 'sin', 'lround', 'sqrt', 'pow']),
     ('libpthread.so.0', 'GLIBC_2.17', [
         'pthread_create', 'pthread_join',
@@ -120,7 +120,7 @@ def main():
         if args.launcher:
             sources = ['xreal_standalone.c', 'xreal_display_session.c']
         else:
-            sources = ['xreal_miniplay.c', 'xreal_audio.c', 'xreal_scale.c', 'xreal_vdec.c', 'xreal_imu.c', 'xreal_warp.c']
+            sources = ['xreal_miniplay.c', 'xreal_fastseek.c', 'xreal_audio.c', 'xreal_scale.c', 'xreal_vdec.c', 'xreal_imu.c', 'xreal_warp.c']
             for sub in ('libavcodec', 'libavformat', 'libavutil', 'libswscale', 'libswresample'):
                 src = next((d / sub for d in search_dirs if (d / sub).is_dir()), None)
                 if src is None:
@@ -135,6 +135,7 @@ def main():
             '-Wl,--dynamic-linker,/lib/ld-linux-aarch64.so.1',
             '-Wl,--disable-new-dtags,-rpath,/usrdata/opt/ffmpeg60/lib:/usrdata/pilot/bin:/lib:/usr/lib',
             '-Wl,--no-undefined',
+            *([] if args.launcher else ['-Wl,--export-dynamic-symbol=select']),
             str(crt), *[str(ROOT / 'src' / source) for source in sources],
             '-L', str(stubs),
             *[f'-l:{soname}' for soname, _, _ in libraries],

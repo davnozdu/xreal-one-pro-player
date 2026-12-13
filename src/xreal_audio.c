@@ -202,7 +202,9 @@ static int open_source(struct xreal_audio *a, const char *path, int track) {
         }
         header_ready = 1;
     }
-    if (!header_ready && avformat_find_stream_info(a->format, NULL) < 0) goto fail;
+    /* Always probe streaming sources (e.g. YouTube DASH fragmented MP4) so sidx/moof
+     * indexes are loaded before av_seek_frame() runs; otherwise seeks scan from byte 0. */
+    if ((!header_ready || a->streaming) && avformat_find_stream_info(a->format, NULL) < 0) goto fail;
     int hls = !strcmp(a->format->iformat->name, "hls");
     a->seekable = !(a->format->ctx_flags & AVFMTCTX_UNSEEKABLE) &&
         ((hls && a->format->duration > 0) ||

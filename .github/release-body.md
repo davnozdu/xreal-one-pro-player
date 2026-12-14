@@ -1,7 +1,5 @@
-## Proximity sensor filtering
+## Перемотка звука в сетевых потоках
 
-Require three seconds of continuously sampled removal before auto-pause, OLED power saving and lens clearing. A worn reading, sensor error or polling gap resets the removal timer.
+Звук из сети (например, отдельная дорожка YouTube в DASH, фрагментированный MP4) теперь всегда проходит пробное чтение заголовка. Индексы `sidx`/`moof` загружаются до первой перемотки, поэтому перемотка не читает файл с нулевого байта.
 
-Putting the glasses back on resumes playback paused by the sensor. A manual pause stays paused. The player retains its immediate wake-up response and the launcher retains its 500 ms worn confirmation.
-
-Validated short false removals, sensor errors, missed polls, sustained removal, automatic resume, manual pause and live playback with a simulated sensor sequence.
+Вместе с YouTube Local v0.2.1 (мост читает googlevideo кусками) и лаунчером v0.6.4 это возвращает звук роликам, которые продолжаются с места остановки.

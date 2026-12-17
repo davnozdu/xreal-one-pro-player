@@ -183,12 +183,16 @@ struct player_config {
     int hfov_deg;    /* horizontal field of view of the display, for projection */
     int audio_boost; /* 0..4 = +0, +3, +6, +9, +12 dB (soft-limited) */
     int audio_delay_ms; /* -1000..1000: + sound later, - sound earlier */
+    int prox_screen_s;  /* continuous "away" before the panel goes off, seconds */
+    int prox_pause_s;   /* continuous "away" before playback pauses, 0 = never */
+    int peek;           /* 1 = 2x tap on the left temple gives see-through "peek" */
 };
 
 static struct player_config g_cfg = {
     .volume = 80, .seek_step = 10, .updown_mode = 1, .stretch = 0, .rgb565 = 1,
     .dof_mode = XREAL_DOF_OFF, .screen_pct = 100,
     .distance_cm = 200, .screen_width_cm = 140, .hfov_deg = 50,
+    .prox_screen_s = 3, .prox_pause_s = 12, .peek = 1,
 };
 
 static struct xreal_imu *g_imu = NULL;
@@ -256,6 +260,14 @@ static void load_config(void) {
         } else if (starts_with(line, "audio_delay=")) {
             int ms = (int)strtol(line + 12, NULL, 10);
             if (ms >= -1000 && ms <= 1000) g_cfg.audio_delay_ms = ms;
+        } else if (starts_with(line, "prox_screen_s=")) {
+            int v = (int)strtol(line + 14, NULL, 10);
+            if (v >= 1 && v <= 120) g_cfg.prox_screen_s = v;
+        } else if (starts_with(line, "prox_pause_s=")) {
+            int v = (int)strtol(line + 13, NULL, 10);
+            if (v >= 0 && v <= 600) g_cfg.prox_pause_s = v;
+        } else if (starts_with(line, "peek=")) {
+            g_cfg.peek = (int)strtol(line + 5, NULL, 10) ? 1 : 0;
         } else if (starts_with(line, "hfov=")) {
             int f = (int)strtol(line + 5, NULL, 10);
             if (f >= 30 && f <= 70) g_cfg.hfov_deg = f;
@@ -278,14 +290,18 @@ static void save_config(void) {
                        "screen_width=%d\n"
                        "hfov=%d\n"
                        "audio_boost=%d\n"
-                       "audio_delay=%d\n",
+                       "audio_delay=%d\n"
+                       "prox_screen_s=%d\n"
+                       "prox_pause_s=%d\n"
+                       "peek=%d\n",
                        g_cfg.volume, g_cfg.seek_step,
                        g_cfg.updown_mode ? "volume" : "seek",
                        g_cfg.stretch, g_cfg.rgb565,
                        g_cfg.dof_mode == XREAL_DOF_ANCHOR ? "anchor" :
                        (g_cfg.dof_mode == XREAL_DOF_FOLLOW ? "follow" : "off"),
                        g_cfg.screen_pct, g_cfg.distance_cm,
-                       g_cfg.screen_width_cm, g_cfg.hfov_deg, g_cfg.audio_boost, g_cfg.audio_delay_ms);
+                       g_cfg.screen_width_cm, g_cfg.hfov_deg, g_cfg.audio_boost, g_cfg.audio_delay_ms,
+                       g_cfg.prox_screen_s, g_cfg.prox_pause_s, g_cfg.peek);
     if (len <= 0) return;
     int fd = open(CONFIG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return;
@@ -2725,8 +2741,10 @@ static void poll_proximity(struct playback *p, int64_t now) {
     }
 
     if (worn == 1) {
+        int64_t away_us = p->prox_off_since_us ? now - p->prox_off_since_us : 0;
         p->prox_off_since_us = 0;
         if (p->prox_off) {
+            int was_paused = p->prox_paused;
             p->prox_off = 0;
             if (p->adaptive_cpu) playback_cpu_step(p, CPU_FAST);
             if (g_disp_set_screen) (void)g_disp_set_screen(1);
@@ -2742,12 +2760,14 @@ static void poll_proximity(struct playback *p, int64_t now) {
                 if (p->peek_paused) p->buttons->paused = 0;
                 p->peek_paused = 0;
             }
-            puts("[prox] glasses worn: OLED on, EC restored, playback active");
+            printf("[prox] worn again after %.1f s: OLED on, EC restored%s\n",
+                   (double)away_us / 1e6, was_paused ? ", playback unpaused" : "");
             fflush(stdout);
         }
     } else {
         if (!p->prox_off_since_us) p->prox_off_since_us = now;
-        if (!p->prox_off && now - p->prox_off_since_us >= 3000000) {
+        int64_t away_us = now - p->prox_off_since_us;
+        if (!p->prox_off && away_us >= (int64_t)g_cfg.prox_screen_s * 1000000) {
             p->prox_off = 1;
             if (!p->buttons->paused && !g_live) {
                 p->buttons->paused = 1;
@@ -2757,8 +2777,23 @@ static void poll_proximity(struct playback *p, int64_t now) {
             if (g_disp_set_screen) (void)g_disp_set_screen(0);
             if (p->adaptive_cpu && set_cpu_max_freq("504000\n", NULL, 0) == 0)
                 p->cpu_step = -1;
-            puts("[prox] glasses removed: EC clear, OLED off, power-save");
+            printf("[prox] away %.1f s: EC clear, OLED off, power-save (pause after %d s)\n",
+                   (double)away_us / 1e6, g_cfg.prox_pause_s);
             fflush(stdout);
+        }
+        /* The SX920x reports "far" whenever the skin contact weakens for a moment - head
+         * movement, the chip re-tuning its baseline, the glasses shifting on the nose. A dark
+         * panel comes back by itself, a paused film does not (it waits for the sensor to say
+         * "worn" again), so playback pauses only once the removal has lasted prox_pause_s. */
+        if (p->prox_off && !p->prox_paused && g_cfg.prox_pause_s > 0 &&
+            away_us >= (int64_t)g_cfg.prox_pause_s * 1000000) {
+            if (!p->buttons->paused && !g_live) {
+                p->buttons->paused = 1;
+                p->prox_paused = 1;
+                printf("[prox] away %.1f s: playback paused (worn again resumes it)\n",
+                       (double)away_us / 1e6);
+                fflush(stdout);
+            }
         }
     }
 }
@@ -2844,8 +2879,9 @@ static void poll_peek(struct playback *p, int64_t now) {
     int count = 0;
     char side = 0;
     if (poll_temple_tap(now, &count, &side)) {
-        printf("[peek] temple tap %dx %c (worn=%d)\n", count, side, !p->prox_off);
-        if (count == 2 && side == 'L' && !p->prox_off) peek_set(p, !p->peek);
+        printf("[peek] temple tap %dx %c (worn=%d, enabled=%d)\n", count, side, !p->prox_off, g_cfg.peek);
+        fflush(stdout);
+        if (g_cfg.peek && count == 2 && side == 'L' && !p->prox_off) peek_set(p, !p->peek);
     }
     if (p->peek && p->peek_paused && !p->buttons->paused) {
         p->peek_paused = 0;

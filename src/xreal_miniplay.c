@@ -182,6 +182,7 @@ struct player_config {
     int screen_width_cm; /* physical width of the virtual screen */
     int hfov_deg;    /* horizontal field of view of the display, for projection */
     int audio_boost; /* 0..4 = +0, +3, +6, +9, +12 dB (soft-limited) */
+    int audio_mode; /* stereo / virtual surround / head tracking / mute */
     int audio_delay_ms; /* -1000..1000: + sound later, - sound earlier */
     int prox_screen_s;  /* continuous "away" before the panel goes off, seconds */
     int prox_pause_s;   /* continuous "away" before playback pauses, 0 = never */
@@ -196,6 +197,13 @@ static struct player_config g_cfg = {
 };
 
 static struct xreal_imu *g_imu = NULL;
+static struct xreal_imu *g_audio_imu = NULL;
+static int g_audio_pose_reset = 1;
+
+static const char *audio_mode_name(int mode) {
+    static const char *names[] = {"STEREO", "3D", "3D HEAD", "MUTE"};
+    return names[mode];
+}
 
 static const char *dof_mode_name(int mode) {
     if (mode == XREAL_DOF_FOLLOW) return "FOLLOW";
@@ -257,6 +265,9 @@ static void load_config(void) {
         } else if (starts_with(line, "screen_width=")) {
             int cm = (int)strtol(line + 13, NULL, 10);
             if (cm >= 40 && cm <= 400) g_cfg.screen_width_cm = cm;
+        } else if (starts_with(line, "audio_mode=")) {
+            int mode = (int)strtol(line + 11, NULL, 10);
+            if (mode >= AUDIO_STEREO && mode <= AUDIO_MUTE) g_cfg.audio_mode = mode;
         } else if (starts_with(line, "audio_delay=")) {
             int ms = (int)strtol(line + 12, NULL, 10);
             if (ms >= -1000 && ms <= 1000) g_cfg.audio_delay_ms = ms;
@@ -291,6 +302,7 @@ static void save_config(void) {
                        "hfov=%d\n"
                        "audio_boost=%d\n"
                        "audio_delay=%d\n"
+                       "audio_mode=%d\n"
                        "prox_screen_s=%d\n"
                        "prox_pause_s=%d\n"
                        "peek=%d\n",
@@ -300,7 +312,7 @@ static void save_config(void) {
                        g_cfg.dof_mode == XREAL_DOF_ANCHOR ? "anchor" :
                        (g_cfg.dof_mode == XREAL_DOF_FOLLOW ? "follow" : "off"),
                        g_cfg.screen_pct, g_cfg.distance_cm,
-                       g_cfg.screen_width_cm, g_cfg.hfov_deg, g_cfg.audio_boost, g_cfg.audio_delay_ms,
+                       g_cfg.screen_width_cm, g_cfg.hfov_deg, g_cfg.audio_boost, g_cfg.audio_delay_ms, g_cfg.audio_mode,
                        g_cfg.prox_screen_s, g_cfg.prox_pause_s, g_cfg.peek);
     if (len <= 0) return;
     int fd = open(CONFIG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -1236,7 +1248,7 @@ static void render_argb_demo(uint32_t *px, int w, int stride_px, int h, int fram
     }
 }
 
-enum { MENU_ITEMS = 9, MENU_ITEMS_INTRO = 10 };
+enum { MENU_ITEMS = 10, MENU_ITEMS_INTRO = 11 };
 
 struct btn_state {
     int fd;
@@ -1314,7 +1326,7 @@ static void draw_hud(struct display *d, const struct btn_state *b, int volume) {
 
 static void draw_menu(struct display *d, const struct btn_state *b, const struct player_config *cfg) {
     int count = menu_item_count(b);
-    int w = 860, h = count == MENU_ITEMS_INTRO ? 640 : 588;
+    int w = 860, h = count == MENU_ITEMS_INTRO ? 692 : 640;
     int x = (d->width - w) / 2, y = (d->height - h) / 2;
     fill_panel(d, x - 4, y - 4, w + 8, h + 8, 200);
     fill_panel(d, x, y, w, h, 22);
@@ -1333,11 +1345,12 @@ static void draw_menu(struct display *d, const struct btn_state *b, const struct
     snprintf(lines[5], sizeof(lines[5]), "ASPECT: %s", cfg->stretch ? "STRETCH" : "FIT");
     snprintf(lines[6], sizeof(lines[6]), "AUDIO BOOST: +%d dB", cfg->audio_boost * 3);
     snprintf(lines[7], sizeof(lines[7]), "AUDIO DELAY: %+d ms", cfg->audio_delay_ms);
+    snprintf(lines[8], sizeof(lines[8]), "AUDIO MODE: %s", g_no_audio ? "N/A" : audio_mode_name(cfg->audio_mode));
     if (count == MENU_ITEMS_INTRO) {
         /* The native player's bitmap font is ASCII only. */
-        snprintf(lines[8], sizeof(lines[8]), "SKIP INTRO");
-        snprintf(lines[9], sizeof(lines[9]), "EXIT PLAYER");
-    } else snprintf(lines[8], sizeof(lines[8]), "EXIT PLAYER");
+        snprintf(lines[9], sizeof(lines[9]), "SKIP INTRO");
+        snprintf(lines[10], sizeof(lines[10]), "EXIT PLAYER");
+    } else snprintf(lines[9], sizeof(lines[9]), "EXIT PLAYER");
 
     int row_y = y + 76;
     for (int i = 0; i < count; i++) {
@@ -1401,7 +1414,7 @@ static void toggle_pause(struct btn_state *b) {
 
 static void toggle_menu(struct btn_state *b, const char *button) {
     b->menu_open = !b->menu_open;
-    if (b->menu_open) b->menu_cursor = intro_button_available(b) ? 8 : 0;
+    if (b->menu_open) b->menu_cursor = intro_button_available(b) ? 9 : 0;
     b->menu_activity_us = now_us();
     b->menu_edit_vol = 0;
     b->ui_dirty = 1;
@@ -1411,7 +1424,7 @@ static void toggle_menu(struct btn_state *b, const char *button) {
 
 static void handle_single_mode_tap(struct btn_state *b) {
     int count = menu_item_count(b);
-    if (count == MENU_ITEMS_INTRO && b->menu_cursor == 8) {
+    if (count == MENU_ITEMS_INTRO && b->menu_cursor == 9) {
         b->seek_absolute_us = b->intro_end_ms * 1000;
         b->seek_delta = 0;
         b->menu_open = 0;
@@ -1419,6 +1432,7 @@ static void handle_single_mode_tap(struct btn_state *b) {
         b->seek_notice = 2;
     } else if (b->menu_cursor == 1) {
         xreal_imu_recenter(g_imu);
+        g_audio_pose_reset = 1;
         int rfd = open("/tmp/pose_recenter", O_WRONLY | O_CREAT, 0644);
         if (rfd >= 0) close(rfd);
         b->menu_open = 0;
@@ -1627,6 +1641,7 @@ static void poll_buttons(struct btn_state *b) {
                             fflush(stdout);
                         } else if (!b->menu_open) {
                             xreal_imu_recenter(g_imu);
+                            g_audio_pose_reset = 1;
                             snprintf(b->hud_text, sizeof(b->hud_text), "RECENTERED");
                             b->hud_until = now + 1200000LL;
                             b->ui_dirty = 1;
@@ -1680,7 +1695,7 @@ static void poll_buttons(struct btn_state *b) {
                         g_cursor_hidden = 0;
                         g_cursor_activity = 0;
                         g_cursor_ready = 0;
-                        xreal_imu_keep_tracking(g_imu, g_airmouse != 0);
+                        xreal_imu_keep_tracking(g_imu, g_airmouse != 0 || g_cfg.audio_mode == AUDIO_HEAD);
                     } else if (b->menu_cursor == 4) {
                         g_cfg.seek_step = step_seek_value(g_cfg.seek_step, up ? 1 : -1);
                     } else if (b->menu_cursor == 5) {
@@ -1696,6 +1711,10 @@ static void poll_buttons(struct btn_state *b) {
                         xreal_audio_set_delay_ms(g_cfg.audio_delay_ms);
                         b->vol_changed = 1;   /* sends it to the audio worker */
                         printf("[menu] audio delay %+d ms\n", g_cfg.audio_delay_ms);
+                    } else if (b->menu_cursor == 8 && !g_no_audio) {
+                        g_cfg.audio_mode = (g_cfg.audio_mode + (up ? 1 : 3)) % 4;
+                        g_audio_pose_reset = 1;
+                        b->vol_changed = 1;
                     }
                     save_config();
                     b->ui_dirty = 1;
@@ -2564,7 +2583,7 @@ struct playback {
     struct video_presenter presenter;
     const char *title;
     int64_t duration, progress_until;
-    int have_frame, hardware_decode_failed, shared_audio;
+    int have_frame, hardware_decode_failed, shared_audio, audio_channels;
     int stream_status, stream_width, stream_height, stream_seekable, stream_retry;
     int64_t stream_report_at, stream_position;
     int adaptive_cpu, cpu_step, cpu_floor;
@@ -2585,12 +2604,26 @@ static const char *const playback_frequencies[] = {
 /* CPU_FAST is the top step the hardware decoder needs (1584). Software decoding of a
  * 1080p VP9 stream is the one case measured to want more: 25.8 ms/frame at 1920 against
  * 27-30 at 1584, which is 56 dropped frames instead of 23 over 12 s. */
-enum { CPU_IDLE = 1, CPU_FAST = 4, CPU_SW_HD = 5 };
+enum { CPU_IDLE = 1, CPU_SPATIAL_STEREO = 2, CPU_SPATIAL_MULTI = 3, CPU_FAST = 4, CPU_SW_HD = 5 };
+
+static int playback_cpu_floor(const struct playback *p) {
+    int floor = p->cpu_floor;
+    if (!g_no_audio && p->audio_channels && !p->buttons->paused &&
+        (g_cfg.audio_mode == AUDIO_3D || g_cfg.audio_mode == AUDIO_HEAD)) {
+        /* Measured on 1080p30: 1.008 GHz for stereo HRTF, 1.272 GHz for native
+         * 7.1 HRTF + head tracking. Existing late-frame boost still applies. */
+        int spatial_floor = p->audio_channels > 0 && p->audio_channels <= 2
+            ? CPU_SPATIAL_STEREO : CPU_SPATIAL_MULTI;
+        if (floor < spatial_floor) floor = spatial_floor;
+    }
+    return floor;
+}
 
 static void playback_cpu_step(struct playback *p, int step) {
     /* Never below the floor: the idle step (792 MHz) suits a picture the hardware decoder
      * produces anyway, while a software decode drops to a couple of frames per second. */
-    if (step < p->cpu_floor) step = p->cpu_floor;
+    int floor = playback_cpu_floor(p);
+    if (step < floor) step = floor;
     if (!p->adaptive_cpu || p->cpu_step == step) return;
     int64_t start = now_us();
     if (set_cpu_max_freq(playback_frequencies[step], NULL, 0) != 0) {
@@ -2615,13 +2648,18 @@ static void tune_playback_cpu(struct playback *p, int64_t due_us, int64_t interv
         boost_playback_cpu(p);
         return;
     }
+    int floor = playback_cpu_floor(p);
+    if (p->cpu_step < floor) {
+        playback_cpu_step(p, floor);
+        return;
+    }
     int64_t now = now_us();
     int64_t slack = due_us - now;
     if (slack < -interval / 8) {
         boost_playback_cpu(p);
     } else if (slack < 0) {
         p->cpu_headroom_since = 0;
-    } else if (p->cpu_step > p->cpu_floor) {
+    } else if (p->cpu_step > floor) {
         /* Change the limit during existing idle time, after several stable seconds. */
         if (!p->cpu_headroom_since) p->cpu_headroom_since = now;
         else if (now - p->cpu_headroom_since >= 5000000LL &&
@@ -2813,6 +2851,36 @@ struct tap_pose_shm {
 
 /* Returns 1 for a new gesture. The first call only remembers the current sequence so a
  * gesture made before the player started is not replayed. */
+static int read_shared_pose(struct tap_pose_shm **mapping, int64_t *retry, float q[4], int64_t now) {
+    struct tap_pose_shm *pose = *mapping;
+    if (!pose) {
+        if (now < *retry) return 0;
+        *retry = now + 2000000;
+        int fd = open("/dev/shm/xreal_pose", O_RDONLY);
+        if (fd < 0) return 0;
+        void *m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+        close(fd);
+        if (m == MAP_FAILED) return 0;
+        *mapping = pose = m;
+    }
+    for (int n = 0; n < 8; ++n) {
+        uint32_t seq = pose->seq;
+        __sync_synchronize();
+        int valid = pose->valid;
+        int64_t age = now - (int64_t)(pose->mono_ns / 1000);
+        float norm = 0;
+        for (int i = 0; i < 4; ++i) {
+            q[i] = pose->q[i];
+            norm += q[i]*q[i];
+        }
+        __sync_synchronize();
+        if (!(seq & 1) && seq == pose->seq)
+            return valid && age >= -10000 && age < 200000 && norm > .999f && norm < 1.001f;
+    }
+    return 0;
+}
+
+
 static int poll_temple_tap(int64_t now, int *count, char *side) {
     static struct tap_pose_shm *sh;
     static int64_t next_open_us;
@@ -2889,6 +2957,89 @@ static void poll_peek(struct playback *p, int64_t now) {
     }
 }
 
+/* The audio worker is a separate process. Send quantized pose at most 25 Hz,
+ * and only while head tracking is selected. Use raw IMU yaw so video FOLLOW
+ * and OFF do not alter the sound anchor. */
+static void update_spatial_audio(struct playback *p, int64_t now, int force) {
+    static int64_t next_pose, pose_retry, missing_since;
+    static struct tap_pose_shm *shared_pose;
+    static float anchor;
+    static int last_mode = -1, sent_mode = -1, last_yaw = 0, pose_source = 0;
+    if (g_no_audio || p->audio.urgent < 0) return;
+    int mode = g_cfg.audio_mode;
+    if (mode != last_mode) {
+        if (mode != AUDIO_HEAD && g_audio_imu) {
+            xreal_imu_stop(g_audio_imu);
+            g_audio_imu = NULL;
+        }
+        if (mode != AUDIO_HEAD && shared_pose) {
+            munmap(shared_pose, 4096);
+            shared_pose = NULL;
+            pose_retry = 0;
+        }
+        xreal_imu_keep_tracking(g_imu, g_airmouse != 0 || mode == AUDIO_HEAD);
+        g_audio_pose_reset = 1;
+        missing_since = 0;
+        pose_source = 0;
+        last_mode = mode;
+        force = 1;
+    }
+    if (mode != AUDIO_HEAD) {
+        if ((force || sent_mode != mode) && xreal_audio_set_spatial(&p->audio, mode, 0) == 0)
+            sent_mode = mode;
+        return;
+    }
+    if (!force && now < next_pose) return;
+    next_pose = now + 40000;
+    uint64_t packets = 0;
+    float yaw = 0, pitch = 0, q[4];
+    int source = 0;
+    /* The global pose daemon already processes the gyro; reuse its fresh
+     * quaternion instead of creating another 1 kHz IMU consumer. */
+    if (g_imu) {
+        xreal_imu_get_stats(g_imu, &packets, &yaw, &pitch);
+        if (packets) source = 1;
+    } else if (read_shared_pose(&shared_pose, &pose_retry, q, now)) {
+        double x = q[0], y = q[1], z = q[2], w = q[3];
+        yaw = (float)(atan2(2*(w*y+x*z), 1-2*(x*x+y*y))*57.295779513);
+        source = 2;
+        missing_since = 0;
+        if (g_audio_imu) {
+            xreal_imu_stop(g_audio_imu);
+            g_audio_imu = NULL;
+        }
+    } else {
+        if (!missing_since) missing_since = now;
+        if (!g_audio_imu && now-missing_since >= 500000) {
+            g_audio_imu = xreal_imu_start();
+            xreal_imu_keep_tracking(g_audio_imu, 1);
+            missing_since = now + 2000000; /* retry slowly if the IMU is unavailable */
+        }
+        xreal_imu_get_stats(g_audio_imu, &packets, &yaw, &pitch);
+        if (packets) source = 3;
+    }
+    if (source && source != pose_source) {
+        anchor = yaw - last_yaw;
+        pose_source = source;
+        printf("[audio] head tracking: %s\n", source == 2 ? "shared pose" : "IMU");
+        fflush(stdout);
+    }
+    if (source && g_audio_pose_reset) {
+        anchor = yaw;
+        g_audio_pose_reset = 0;
+    }
+    float relative = source && !g_audio_pose_reset ? yaw-anchor : (force ? 0 : last_yaw);
+    while (relative > 180) relative -= 360;
+    while (relative < -180) relative += 360;
+    int angle = (int)relative;
+    if (force || sent_mode != mode || angle != last_yaw) {
+        if (xreal_audio_set_spatial(&p->audio, mode, angle) == 0) {
+            sent_mode = mode;
+            last_yaw = angle;
+        }
+    }
+}
+
 /* Return early for control requests, including seeks while paused. */
 static int wait_for_position(struct playback *p, int64_t due_us) {
     struct video_presenter *presenter = &p->presenter;
@@ -2898,6 +3049,7 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
         int64_t now = now_us();
         poll_proximity(p, now);
         poll_peek(p, now);
+        update_spatial_audio(p, now, p->buttons->vol_changed);
         int phase_changed = p->buttons->paused != (p->paused_at_us != 0);
         int ui_changed = p->buttons->ui_dirty || p->buttons->vol_changed || phase_changed;
         if (phase_changed) p->stream_report_at = 0;
@@ -3012,6 +3164,12 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     p->adaptive_cpu = p->adaptive_cpu && v->hardware_decoder && !d->planar &&
         fps.num > 0 && fps.den > 0 && (int64_t)fps.num <= 30LL * fps.den;
     p->cpu_floor = v->stream->codecpar->width <= 1280 && v->stream->codecpar->height <= 720 ? 0 : 1;
+    int audio_index = v->audio_stream_index;
+    if (!g_no_audio && !g_audio_url && audio_index < 0)
+        audio_index = av_find_best_stream(v->format, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
+    p->audio_channels = g_no_audio ? 0 : g_audio_url ? -1 : audio_index >= 0
+        ? v->format->streams[audio_index]->codecpar->ch_layout.nb_channels : 0;
+    if (audio_index >= 0 && !p->audio_channels && !g_no_audio) p->audio_channels = -1;
     /* The adaptive ladder above was measured with the hardware decoder, where even
      * 504 MHz kept 1080p30 on time. Software decoding lives on another planet: the
      * same 1080p H.264 needs 95 ms/frame at 504 MHz and 40 ms at 1584, VP9 1080p
@@ -3391,6 +3549,14 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[1], "--start-paused") == 0) start_paused = 1;
         else if (strcmp(argv[1], "--report-audio") == 0) report_tracks = 1;
         else if (strcmp(argv[1], "--no-audio") == 0) g_no_audio = 1;
+        else if (strcmp(argv[1], "--audio-mode") == 0 && argc > 2) {
+            if (!strcmp(argv[2], "stereo")) g_cfg.audio_mode = AUDIO_STEREO;
+            else if (!strcmp(argv[2], "3d")) g_cfg.audio_mode = AUDIO_3D;
+            else if (!strcmp(argv[2], "head")) g_cfg.audio_mode = AUDIO_HEAD;
+            else if (!strcmp(argv[2], "mute")) g_cfg.audio_mode = AUDIO_MUTE;
+            else return 1;
+            argc--; argv++;
+        }
         else if (strcmp(argv[1], "--audio-url") == 0 && argc > 2) { g_audio_url = argv[2]; argv++; argc--; }
         else if (argc > 2 && (!strcmp(argv[1], "--control-fd") ||
                  !strcmp(argv[1], "--status-fd") || !strcmp(argv[1], "--start-ms") ||
@@ -3425,7 +3591,7 @@ int main(int argc, char **argv) {
         argv++;
     }
     if (argc < 2) {
-        puts("Usage: xreal_miniplay --demo [seconds] | xreal_miniplay [--hwdecode] [--argb] [--stretch] <media> [seconds]");
+        puts("Usage: xreal_miniplay --demo [seconds] | xreal_miniplay [--hwdecode] [--audio-mode stereo|3d|head|mute] [--argb] [--stretch] <media> [seconds]");
         return 1;
     }
 
@@ -3511,12 +3677,13 @@ int main(int argc, char **argv) {
         g_imu = xreal_imu_start();
         if (g_imu) {
             xreal_imu_set_mode(g_imu, g_cfg.dof_mode);
-            if (g_airmouse) xreal_imu_keep_tracking(g_imu, 1);
+            if (g_airmouse || g_cfg.audio_mode == AUDIO_HEAD) xreal_imu_keep_tracking(g_imu, 1);
             printf("3DoF active: mode=%s distance=%.2fm\n",
                    dof_mode_name(g_cfg.dof_mode), g_cfg.distance_cm / 100.0);
             fflush(stdout);
         }
     }
+    update_spatial_audio(&playback, now_us(), 1);
     if (g_live) airmouse_setup(argv[1]);
     if (!demo && open_video(&video, argv[1], hardware_decode, reorder_depth,
                             report_tracks ? &playback.stream_retry : NULL,
@@ -3589,6 +3756,7 @@ int main(int argc, char **argv) {
                                       g_audio_url ? -1 : audio_track) < 0) goto cleanup;
                 xreal_audio_set_gain(&playback.audio, g_cfg.audio_boost);
                 xreal_audio_send_delay(&playback.audio, g_cfg.audio_delay_ms);
+                update_spatial_audio(&playback, now_us(), 1);
             }
             btn.seek_absolute_us = resume;
             playback.have_frame = 0;
@@ -3609,6 +3777,10 @@ int main(int argc, char **argv) {
 cleanup:
     report_stream(&playback, g_quit ? STREAM_STOPPED : status ? STREAM_ERROR : STREAM_ENDED, now_us());
     stop_presenter(&playback.presenter);
+    if (g_audio_imu) {
+        xreal_imu_stop(g_audio_imu);
+        g_audio_imu = NULL;
+    }
     if (g_imu) {
         uint64_t pkts = 0;
         float yaw = 0.0f, pitch = 0.0f;

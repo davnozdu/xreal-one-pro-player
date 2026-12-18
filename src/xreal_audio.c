@@ -1,4 +1,5 @@
 #include "xreal_audio.h"
+#include "xreal_spatial.h"
 #define XREAL_MEDIA_INPUT
 #include "xreal_stream_io.h"
 
@@ -42,6 +43,8 @@ struct xreal_audio {
     AVPacket *packet;
     AVFrame *frame;
     SwrContext *resampler;
+    struct xreal_spatial spatial;
+    int spatial_control, resample_channels;
     AVStream *stream;
     AVStream *seek_stream;
     int (*play_wav)(const char *);
@@ -91,6 +94,7 @@ static void close_source(struct xreal_audio *a) {
     a->pcm = NULL;
     a->pcm_capacity = 0;
     swr_free(&a->resampler);
+    memset(&a->spatial, 0, sizeof(a->spatial));
     av_frame_free(&a->frame);
     av_packet_free(&a->packet);
     if (a->codec && a->pipe_mode) {
@@ -339,7 +343,11 @@ static int64_t sink_latency_us(void) {
     return latency;
 }
 
+static int sink_write_silence(struct xreal_audio *a, int samples);
+
 static int sink_write(struct xreal_audio *a, const int32_t *pcm, int samples) {
+    if ((__atomic_load_n(&a->spatial_control, __ATOMIC_RELAXED) & 3) == AUDIO_MUTE)
+        return sink_write_silence(a, samples);
     int gain = __atomic_load_n(&a->gain, __ATOMIC_RELAXED);
     if (gain < 0) gain = 0;
     if (gain > 4) gain = 4;
@@ -570,21 +578,35 @@ static int refill_pcm(struct xreal_audio *a) {
     int result = decode_audio(a);
     if (result < 0 || result == 2) return result;
     int input_samples = result ? a->frame->nb_samples : 0;
+    int control = __atomic_load_n(&a->spatial_control, __ATOMIC_RELAXED);
+    int mode = control & 3;
+    int spatial = mode == AUDIO_3D || mode == AUDIO_HEAD;
+    int channels = result ? (spatial && a->frame->ch_layout.nb_channels > 2 ? 8 : 2) : a->resample_channels;
+    if (result && a->resampler && channels != a->resample_channels) {
+        swr_free(&a->resampler);
+    }
     if (!a->resampler) {
         if (!result) return 0;
-        const AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
-        if (swr_alloc_set_opts2(&a->resampler, &stereo, AV_SAMPLE_FMT_S32, RATE,
+        AVChannelLayout layout = channels == 8 ? (AVChannelLayout)AV_CHANNEL_LAYOUT_7POINT1 : (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
+        a->resample_channels = channels;
+        if (swr_alloc_set_opts2(&a->resampler, &layout, AV_SAMPLE_FMT_S32, RATE,
                                &a->frame->ch_layout, a->frame->format, a->frame->sample_rate,
                                0, NULL) < 0 || swr_init(a->resampler) < 0) return -1;
     }
     int capacity = swr_get_out_samples(a->resampler, input_samples);
     if (capacity <= 0) return capacity;
-    av_fast_malloc(&a->pcm, &a->pcm_capacity, (size_t)capacity * CHANNELS * sizeof(int32_t));
+    av_fast_malloc(&a->pcm, &a->pcm_capacity, (size_t)capacity * channels * sizeof(int32_t));
     if (!a->pcm) return -1;
     uint8_t *planes[] = {a->pcm};
     const uint8_t **input = result ? (const uint8_t **)a->frame->extended_data : NULL;
     a->pcm_end = swr_convert(a->resampler, planes, capacity, input, input_samples);
     if (a->pcm_end < 0) return -1;
+    if (spatial || channels == 8) {
+        spatial_render(&a->spatial, (int32_t *)a->pcm, a->pcm_end, channels,
+                       mode == AUDIO_HEAD && a->use_sink ? (control >> 2) - 180 : 0);
+    } else if (a->spatial.ready) {
+        memset(&a->spatial, 0, sizeof(a->spatial));
+    }
     a->pcm_read = 0;
     if (result && a->skip_until_us != AV_NOPTS_VALUE) {
         int64_t pts = a->frame->best_effort_timestamp;
@@ -795,8 +817,9 @@ static int tick_audio(struct xreal_audio *a, int64_t clock_us, uint64_t generati
     }
     int result = a->play_wav(a->paths[a->prepared_slot]);
     if (result == 0) {
-        if (a->muted) {
-            set_output_volume(a, a->volume);
+        if (a->muted || (__atomic_load_n(&a->spatial_control, __ATOMIC_RELAXED) & 3) == AUDIO_MUTE) {
+            int mode = __atomic_load_n(&a->spatial_control, __ATOMIC_RELAXED) & 3;
+            set_output_volume(a, mode == AUDIO_MUTE ? 0 : a->volume);
             a->muted = 0;
         }
         a->output_generation = generation;
@@ -825,6 +848,7 @@ static int seek_audio(struct xreal_audio *a, int64_t position_us, uint32_t pkt_g
         a->min_pkt_gen = pkt_gen;
         avcodec_flush_buffers(a->codec);
         swr_free(&a->resampler);
+        memset(&a->spatial, 0, sizeof(a->spatial));
         a->pcm_read = a->pcm_end = a->draining = a->finished = a->prepared_samples = 0;
         a->filled_samples = 0;
         a->first_clip = 1;
@@ -838,6 +862,7 @@ static int seek_audio(struct xreal_audio *a, int64_t position_us, uint32_t pkt_g
     if (av_seek_frame(a->format, a->seek_stream->index, timestamp, AVSEEK_FLAG_BACKWARD) < 0) return -1;
     avcodec_flush_buffers(a->codec);
     swr_free(&a->resampler);
+    memset(&a->spatial, 0, sizeof(a->spatial));
     av_packet_unref(a->packet);
     a->pcm_read = a->pcm_end = a->draining = a->finished = a->prepared_samples = 0;
     a->filled_samples = 0;
@@ -889,6 +914,21 @@ static void *interrupt_output(void *opaque) {
             __atomic_store_n(&audio->gain, request.gain, __ATOMIC_RELAXED);
             continue;
         }
+        if (request.volume == -4) {
+            int old = __atomic_exchange_n(&audio->spatial_control, request.gain, __ATOMIC_RELAXED);
+            if ((old & 3) != (request.gain & 3)) {
+                static const char *names[] = {"stereo", "3D", "3D HEAD", "mute"};
+                printf("[audio] mode %s\n", names[request.gain & 3]);
+                fflush(stdout);
+                if (!audio->use_sink && ((old & 3) == AUDIO_MUTE || (request.gain & 3) == AUDIO_MUTE)) {
+                    pthread_mutex_lock(&audio->output_lock);
+                    if (!audio->muted)
+                        set_output_volume(audio, (request.gain & 3) == AUDIO_MUTE ? 0 : audio->volume);
+                    pthread_mutex_unlock(&audio->output_lock);
+                }
+            }
+            continue;
+        }
         if (request.volume == -3) {   /* AUDIO DELAY from the player's menu (ms in .gain) */
             xreal_audio_set_delay_ms(request.gain);
             continue;
@@ -896,8 +936,11 @@ static void *interrupt_output(void *opaque) {
         pthread_mutex_lock(&audio->output_lock);
         if (request.volume >= 0) {
             audio->volume = request.volume;
-            if (!audio->muted && audio->set_vol_pct) (void)audio->set_vol_pct(request.volume);
-            if (!audio->muted && audio->set_wav_vol) (void)audio->set_wav_vol(request.volume);
+            int volume = !audio->use_sink && (__atomic_load_n(&audio->spatial_control, __ATOMIC_RELAXED) & 3) == AUDIO_MUTE
+                ? 0 : request.volume;
+            if (!audio->muted && audio->set_vol_pct && (volume == request.volume || !audio->set_wav_vol))
+                (void)audio->set_vol_pct(volume);
+            if (!audio->muted && audio->set_wav_vol) (void)audio->set_wav_vol(volume);
             pthread_mutex_unlock(&audio->output_lock);
             continue;
         }
@@ -1204,4 +1247,12 @@ void xreal_audio_set_gain(const struct xreal_audio_worker *worker, int gain) {
     if (worker->urgent < 0 || gain < 0 || gain > 4) return;   /* the menu's 5 steps, +0..+12 dB */
     struct audio_interrupt request = {.volume = -2, .gain = gain};
     (void)write_all(worker->urgent, &request, sizeof(request));
+}
+
+int xreal_audio_set_spatial(const struct xreal_audio_worker *worker, int mode, int yaw) {
+    if (worker->urgent < 0 || mode < AUDIO_STEREO || mode > AUDIO_MUTE) return -1;
+    if (yaw < -180) yaw = -180;
+    if (yaw > 180) yaw = 180;
+    struct audio_interrupt request = {.volume = -4, .gain = ((yaw + 180) << 2) | mode};
+    return write_all(worker->urgent, &request, sizeof(request));
 }

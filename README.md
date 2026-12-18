@@ -70,3 +70,31 @@ cd /tmp/xreal-player-check
 [![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-%D0%BE%D1%82%20%245-EA4AAA?labelColor=24292f&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/davnozdu) [![PayPal](https://img.shields.io/badge/PayPal-%D0%BF%D0%BE%D0%B4%D0%B4%D0%B5%D1%80%D0%B6%D0%B0%D1%82%D1%8C%20%D0%BF%D1%80%D0%BE%D0%B5%D0%BA%D1%82-00457C?labelColor=0070ba&logo=paypal&logoColor=white)](https://paypal.me/davnozdu) [![ЮMoney](https://davnozdu.github.io/support/badges/yoomoney.svg)](https://yoomoney.ru/to/41001241988579)
 
 Спонсорство по желанию: код и релизы остаются открытыми для всех.
+
+## Игровой режим
+
+Режим выбирается при запуске процесса. Обычные файлы и зеркалирование
+через XREAL_LIVE сохраняют прежнюю схему вывода.
+
+- `xreal_miniplay --game pipe:0` принимает H.264 Annex B без звука.
+  Начинайте с SPS, PPS и IDR. Стандартный режим Steam Link использует 1080p60 без B-кадров.
+  При перегрузке плеер выбирает свежий декодированный кадр.
+  Клиент xreal-steamlink включает этот режим автоматически.
+- `xreal_miniplay --game-ts pipe:0` принимает MPEG-TS с H.264 и AAC,
+  общей шкалой PTS и стабильной частотой кадров. Для потока без аудио
+  добавьте `--no-audio`. При выводе звука плеер читает сжатое видео
+  с опережением, рассчитанным по задержке аудиовыхода. Значение берётся
+  из XREAL_AUDIO_LATENCY_MS или /usrdata/opt/var/audio-latency-ms.
+  Внешнюю аудиодорожку и перемотку в игровых режимах использовать нельзя.
+
+Для проверки на очках с подключением по SSH можно передать тестовый поток
+с компьютера, заменив xreal на свой SSH-алиас.
+
+```sh
+ffmpeg -re -f lavfi -i testsrc2=s=1920x1080:r=60 -f lavfi -i anullsrc=r=48000:cl=stereo \
+  -t 10 -c:v libx264 -preset ultrafast -tune zerolatency -g 60 -bf 0 -b:v 4M \
+  -c:a aac -muxdelay 0 -f mpegts - | ssh xreal '/usrdata/opt/packages/player/xreal_miniplay --game-ts pipe:0'
+```
+
+Счётчик Shown учитывает кадры, переданные на вывод. Для оценки сквозной
+задержки и синхронности динамиков с экраном нужен отдельный замер.

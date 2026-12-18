@@ -6,6 +6,8 @@
 
 enum xreal_audio_mode { AUDIO_STEREO, AUDIO_3D, AUDIO_HEAD, AUDIO_MUTE };
 
+int64_t xreal_audio_latency_us(void);
+
 struct xreal_audio_worker {
     pid_t pid;
     int control, urgent, pkt_fd;

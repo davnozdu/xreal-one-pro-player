@@ -55,6 +55,7 @@ struct xreal_audio {
     int pcm_read, pcm_end, draining, finished, submitted;
     int streaming, seekable, first_clip, filled_samples, prepared_samples, prepared_slot, prepared_gain;
     int64_t skip_until_us, next_us, origin_us;
+    int sample_remainder;
     pthread_mutex_t output_lock;
     uint64_t blocked_generation, output_generation;
     int audible, volume, muted, gain;
@@ -148,6 +149,7 @@ static int open_pipe_source(struct xreal_audio *a) {
     a->pcm_read = a->pcm_end = a->draining = a->finished = a->prepared_samples = 0;
     a->filled_samples = 0;
     a->skip_until_us = AV_NOPTS_VALUE;
+    a->sample_remainder = 0;
     a->next_us = 0;
     struct audio_pipe_config cfg;
     if (read_exact(a->pkt_fd, &cfg, sizeof(cfg)) != 0 || cfg.magic != AUDIO_PKT_CONFIG ||
@@ -175,8 +177,9 @@ static int open_pipe_source(struct xreal_audio *a) {
     a->seekable = 1;
     a->pipe_tb = (AVRational){cfg.tb_num > 0 ? cfg.tb_num : 1, cfg.tb_den > 0 ? cfg.tb_den : AV_TIME_BASE};
     a->origin_us = cfg.origin_us;
+    a->sample_remainder = 0;
     a->next_us = cfg.start_us;
-    printf("[t %lld] Audio ready: shared HLS stream, 48 kHz stereo via XREAL audio service\n",
+    printf("[t %lld] Audio ready: shared stream, 48 kHz stereo via XREAL audio service\n",
            (long long)(audio_now_us() / 1000));
     fflush(stdout);
     return 1;
@@ -190,6 +193,7 @@ static int open_source(struct xreal_audio *a, const char *path, int track) {
     a->pcm_read = a->pcm_end = a->draining = a->finished = a->prepared_samples = 0;
     a->filled_samples = 0;
     a->skip_until_us = AV_NOPTS_VALUE;
+    a->sample_remainder = 0;
     a->next_us = 0;
     int result = -1;
     if (xreal_open_media(&a->format, path, 1) < 0) goto fail;
@@ -319,7 +323,7 @@ void xreal_audio_set_delay_ms(int ms) {
  * output allowance. Override with XREAL_AUDIO_LATENCY_MS or
  * /usrdata/opt/var/audio-latency-ms when calibrating the output path. */
 #define SINK_LATENCY_MS 460
-static int64_t sink_latency_us(void) {
+int64_t xreal_audio_latency_us(void) {
     static int64_t latency = -1;
     if (latency < 0) {
         long ms = SINK_LATENCY_MS;
@@ -390,6 +394,13 @@ static int sink_write_silence(struct xreal_audio *a, int samples) {
  * it is sent when the video clock is at T - latency (xreal_audiod + audio_service). */
 /* diagnostics (touch /tmp/xreal-audio-debug): once a second, why audio is or is not sent */
 static unsigned g_dbg_pkts, g_dbg_old, g_dbg_wait, g_dbg_written;
+/* Keep fractional microseconds across arbitrary PCM writes and drops. */
+static void advance_audio_clock(struct xreal_audio *a, int samples) {
+    int64_t ticks = (int64_t)samples * AV_TIME_BASE + a->sample_remainder;
+    a->next_us += ticks / RATE;
+    a->sample_remainder = ticks % RATE;
+}
+
 static int tick_stream_inner(struct xreal_audio *a, int64_t clock_us);
 static int tick_stream(struct xreal_audio *a, int64_t clock_us) {
     int r = tick_stream_inner(a, clock_us);
@@ -422,7 +433,7 @@ static int tick_stream_inner(struct xreal_audio *a, int64_t clock_us) {
          * position_us because the pre-pause audiod buffer was discarded. Pre-fill silence for
          * that lead so xreal_audiod starts with a full buffer and exact lip-sync. */
         int64_t lead_us = a->next_us - position_us;
-        int64_t max_lead = sink_latency_us();
+        int64_t max_lead = xreal_audio_latency_us();
         if (lead_us > max_lead) lead_us = max_lead;
         if (lead_us > 10000) {
             int lead_samples = (int)(lead_us * RATE / AV_TIME_BASE);
@@ -432,7 +443,7 @@ static int tick_stream_inner(struct xreal_audio *a, int64_t clock_us) {
             }
         }
     }
-    int64_t horizon = position_us + sink_latency_us() -
+    int64_t horizon = position_us + xreal_audio_latency_us() -
                       (int64_t)__atomic_load_n(&g_audio_delay_ms, __ATOMIC_RELAXED) * 1000;
     for (int rounds = 0; rounds < 64; rounds++) {
         if (a->pcm_read == a->pcm_end) {
@@ -448,13 +459,13 @@ static int tick_stream_inner(struct xreal_audio *a, int64_t clock_us) {
         }
         if (a->next_us >= horizon) return 0;
         int available = a->pcm_end - a->pcm_read;
-        int64_t late_us = horizon - 150000 - a->next_us;   /* far behind: drop, stay in sync */
+        int64_t late_us = (xreal_game == GAME_TS ? position_us - 30000 : horizon - 150000) - a->next_us;   /* far behind: drop, stay in sync */
         if (late_us > 0) {
             int drop = (int)(late_us * RATE / AV_TIME_BASE);
             if (drop > available) drop = available;
             if (drop < 1) drop = 1;
             a->pcm_read += drop;
-            a->next_us += (int64_t)drop * AV_TIME_BASE / RATE;
+            advance_audio_clock(a, drop);
             continue;
         }
         int want = (int)((horizon - a->next_us) * RATE / AV_TIME_BASE) + 1;
@@ -465,13 +476,13 @@ static int tick_stream_inner(struct xreal_audio *a, int64_t clock_us) {
             return 0;
         }
         if (!a->audible) {
-            printf("Audio streaming to xreal_audiod (latency %lld ms)\n", (long long)(sink_latency_us() / 1000));
+            printf("Audio streaming to xreal_audiod (latency %lld ms)\n", (long long)(xreal_audio_latency_us() / 1000));
             fflush(stdout);
             a->audible = 1;
         }
         a->pcm_read += count;
         g_dbg_written += (unsigned)count;
-        a->next_us += (int64_t)count * AV_TIME_BASE / RATE;
+        advance_audio_clock(a, count);
     }
     return 0;
 }
@@ -608,6 +619,14 @@ static int refill_pcm(struct xreal_audio *a) {
         memset(&a->spatial, 0, sizeof(a->spatial));
     }
     a->pcm_read = 0;
+    /* Transport loss can leave a hole in the continuous sample count. */
+    if (result && xreal_game == GAME_TS && a->pipe_mode && a->frame->pts != AV_NOPTS_VALUE) {
+        int64_t start = av_rescale_q(a->frame->pts, a->pipe_tb, AV_TIME_BASE_Q) - a->origin_us;
+        if (start - a->next_us > 40000 || start - a->next_us < -40000) {
+            a->next_us = start;
+            a->sample_remainder = 0;
+        }
+    }
     if (result && a->skip_until_us != AV_NOPTS_VALUE) {
         int64_t pts = a->frame->best_effort_timestamp;
         if (pts != AV_NOPTS_VALUE) {
@@ -634,6 +653,7 @@ static int refill_pcm(struct xreal_audio *a) {
                 /* The audio starts after the target (HLS/Plex transcodes: seconds later). Its
                  * first sample is at `start`, not at the target: labelled with the target it
                  * counted as late forever and every sample was dropped (no sound at all). */
+                a->sample_remainder = 0;
                 a->next_us = start;
                 a->skip_until_us = AV_NOPTS_VALUE;
                 return result || a->pcm_end > 0;
@@ -798,7 +818,7 @@ static int tick_audio(struct xreal_audio *a, int64_t clock_us, uint64_t generati
         skip = late >= a->prepared_samples ? a->prepared_samples : (int)late;
     }
     if (skip == a->prepared_samples) {
-        a->next_us += (int64_t)skip * AV_TIME_BASE / RATE;
+        advance_audio_clock(a, skip);
         a->prepared_samples = 0;
         a->first_clip = 0;
         return 0;
@@ -836,7 +856,7 @@ static int tick_audio(struct xreal_audio *a, int64_t clock_us, uint64_t generati
     }
     a->submitted++;
     a->first_clip = 0;
-    a->next_us += (int64_t)a->prepared_samples * AV_TIME_BASE / RATE;
+    advance_audio_clock(a, a->prepared_samples);
     a->prepared_samples = 0;
     if (a->finished) printf("Audio submitted %d clips\n", a->submitted);
     return 0;
@@ -852,6 +872,7 @@ static int seek_audio(struct xreal_audio *a, int64_t position_us, uint32_t pkt_g
         a->pcm_read = a->pcm_end = a->draining = a->finished = a->prepared_samples = 0;
         a->filled_samples = 0;
         a->first_clip = 1;
+        a->sample_remainder = 0;
         a->next_us = a->skip_until_us = position_us;
         sink_close(a);
         return 0;
@@ -867,6 +888,7 @@ static int seek_audio(struct xreal_audio *a, int64_t position_us, uint32_t pkt_g
     a->pcm_read = a->pcm_end = a->draining = a->finished = a->prepared_samples = 0;
     a->filled_samples = 0;
     a->first_clip = 1;
+    a->sample_remainder = 0;
     a->next_us = a->skip_until_us = position_us;
     sink_close(a);
     return 0;
@@ -1027,6 +1049,7 @@ static int run_worker(int control, int urgent, int pkt_fd, const char *path, int
             if (!command.prepare && !audio->pipe_mode) {
                 int64_t position = audio_now_us() - command.clock_us;
                 if (!audio->seekable) {
+                    audio->sample_remainder = 0;
                     audio->next_us = position > 0 ? position : 0;
                     /* live network audio: hold a jitter buffer before it reaches the speaker,
                      * or late packets leave gaps (heard as stutter) */

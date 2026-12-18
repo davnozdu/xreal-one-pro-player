@@ -193,7 +193,7 @@ static struct player_config g_cfg = {
     .volume = 80, .seek_step = 10, .updown_mode = 1, .stretch = 0, .rgb565 = 1,
     .dof_mode = XREAL_DOF_OFF, .screen_pct = 100,
     .distance_cm = 200, .screen_width_cm = 140, .hfov_deg = 50,
-    .prox_screen_s = 3, .prox_pause_s = 12, .peek = 1,
+    .prox_screen_s = 8, .prox_pause_s = 1, .peek = 1,
 };
 
 static struct xreal_imu *g_imu = NULL;
@@ -625,7 +625,7 @@ static volatile sig_atomic_t g_quit = 0;
 volatile int xreal_io_abort = 0;   /* see xreal_stream_io.h */
 #define PILOT_SV_CTL "/etc/services/pilot/supervise/control"
 static int64_t g_lead_us;
-static int g_live; /* XREAL_LIVE=1: raw H.264 screen stream, present on decode */
+int xreal_game;
 /* AirMouse (live only): head motion moves a cursor drawn over the picture; the temple keys
  * tap / go back / scroll at the cursor, sent to the phone as GET <media url>/input/... */
 static int g_airmouse;   /* 0 off, 1 always shown, 2 auto: hides after AIRMOUSE_IDLE_US */
@@ -1931,7 +1931,7 @@ static int open_video(struct video *v, const char *path, int prefer_hardware, in
     v->stream = v->format->streams[index];
     v->origin_us = v->format->start_time == AV_NOPTS_VALUE ? 0 : v->format->start_time;
     int audio_idx = -1;
-    if (audio_sink && !g_audio_url && !g_no_audio && !g_live) {
+    if (audio_sink && !g_audio_url && !g_no_audio && (!g_live || xreal_game == GAME_TS)) {
         if (audio_track < 0) {
             audio_idx = av_find_best_stream(v->format, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
         } else {
@@ -1956,6 +1956,10 @@ static int open_video(struct video *v, const char *path, int prefer_hardware, in
                 audio_idx = -1;
             }
         }
+    }
+    if (xreal_game == GAME_TS && !g_no_audio && !v->audio_sink) {
+        puts("[game] No embedded audio detected. Use --no-audio for video only.");
+        return -1;
     }
     /* HLS opens every variant and audio rendition; keep only the chosen video (and
      * shared audio) streams so FFmpeg never downloads unused variants. */
@@ -2218,7 +2222,7 @@ static int prepare_video(struct video *v, struct display *d, struct video_image 
     }
 
     int virt_w = d->width, virt_h = d->height;
-    screen_size(d, &virt_w, &virt_h);
+    if (!xreal_game) screen_size(d, &virt_w, &virt_h);
     compute_fit_rect(f->width, f->height, virt_w, virt_h, g_stretch,
                      &image->x, &image->y, &image->width, &image->height);
     image->x += (d->width - virt_w) / 2;
@@ -2588,8 +2592,8 @@ struct playback {
     int64_t stream_report_at, stream_position;
     int adaptive_cpu, cpu_step, cpu_floor;
     int64_t cpu_headroom_since;
-    int prox_off, prox_paused;
-    int64_t prox_next_us, prox_off_since_us;
+    int prox_off, prox_paused, prox_override;
+    int64_t prox_next_us, prox_off_since_us, prox_on_since_us;
     int peek, peek_paused; /* see-through "peek": panel off + clear lenses, 2x tap left temple */
 };
 
@@ -2739,101 +2743,26 @@ static int player_is_worn(void) {
     int fd = open("/dev/cap_sensor", O_RDWR);
     if (fd < 0) return -1;
     uint8_t state = 0;
+    /* IQS323: the state byte alone can flap. Require a plausible baseline
+     * on at least one channel and no strong contact on the other. */
     int rc = ioctl(fd, 0x80014901UL, &state);
+    if (!rc && state == 2) {
+        int near_base = 0;
+        for (int i = 0; i < 2; ++i) {
+            uint32_t raw = 0;
+            if (ioctl(fd, i ? 0x8004490bUL : 0x80044903UL, &raw) != 0) continue;
+            int count = raw & 65535, base = raw >> 16;
+            if (!base || !count) continue;
+            if (count > base + 128) rc = -1;
+            if (count >= base - 64 && count <= base + 32) near_base++;
+        }
+        if (!near_base) rc = -1;
+    }
     close(fd);
     if (rc != 0) return -1;
     if (state == 1) return 1;
     if (state == 2) return 0;
     return -1;
-}
-
-/* The panel comes back from power-save with only one eye's channel running. */
-static void restore_eye_layers(struct playback *p) {
-    if (!p->display || !g_vo_enable_layer) return;
-    int failed = 0;
-    for (int eye = 0; eye < 2; eye++) {
-        int layer = display_layers[eye];
-        int layer_rc = g_vo_enable_layer(layer);
-        int chn_rc = g_vo_enable_chn ? g_vo_enable_chn(layer, 0) : -1;
-        if (layer_rc != 0 || chn_rc != 0) {
-            printf("[prox] eye %d restore failed: layer=%d channel=%d\n", eye, layer_rc, chn_rc);
-            failed = 1;
-        }
-    }
-    /* Keep both entries for close_display even if one enable call failed. */
-    p->display->enabled = 2;
-    if (!failed) puts("[prox] both eye layers re-enabled after power-save");
-    fflush(stdout);
-}
-
-static void poll_proximity(struct playback *p, int64_t now) {
-    if (now < p->prox_next_us) return;
-    /* Missing polls cannot confirm continuous removal. */
-    if (now - p->prox_next_us > 250000) p->prox_off_since_us = 0;
-    p->prox_next_us = now + 250000;
-
-    int worn = player_is_worn();
-    if (worn < 0) {
-        p->prox_off_since_us = 0;
-        return;
-    }
-
-    if (worn == 1) {
-        int64_t away_us = p->prox_off_since_us ? now - p->prox_off_since_us : 0;
-        p->prox_off_since_us = 0;
-        if (p->prox_off) {
-            int was_paused = p->prox_paused;
-            p->prox_off = 0;
-            if (p->adaptive_cpu) playback_cpu_step(p, CPU_FAST);
-            if (g_disp_set_screen) (void)g_disp_set_screen(1);
-            restore_eye_layers(p);
-            if (p->peek) lens_signal_peek(0);
-            lens_kick(); /* launcher: brightness + EC */
-            if (p->prox_paused) {
-                p->prox_paused = 0;
-                p->buttons->paused = 0;
-            }
-            if (p->peek) { /* the panel is back on: peek is over */
-                p->peek = 0;
-                if (p->peek_paused) p->buttons->paused = 0;
-                p->peek_paused = 0;
-            }
-            printf("[prox] worn again after %.1f s: OLED on, EC restored%s\n",
-                   (double)away_us / 1e6, was_paused ? ", playback unpaused" : "");
-            fflush(stdout);
-        }
-    } else {
-        if (!p->prox_off_since_us) p->prox_off_since_us = now;
-        int64_t away_us = now - p->prox_off_since_us;
-        if (!p->prox_off && away_us >= (int64_t)g_cfg.prox_screen_s * 1000000) {
-            p->prox_off = 1;
-            if (!p->buttons->paused && !g_live) {
-                p->buttons->paused = 1;
-                p->prox_paused = 1;
-            }
-            /* lenses: the launcher clears them itself on removal */
-            if (g_disp_set_screen) (void)g_disp_set_screen(0);
-            if (p->adaptive_cpu && set_cpu_max_freq("504000\n", NULL, 0) == 0)
-                p->cpu_step = -1;
-            printf("[prox] away %.1f s: EC clear, OLED off, power-save (pause after %d s)\n",
-                   (double)away_us / 1e6, g_cfg.prox_pause_s);
-            fflush(stdout);
-        }
-        /* The SX920x reports "far" whenever the skin contact weakens for a moment - head
-         * movement, the chip re-tuning its baseline, the glasses shifting on the nose. A dark
-         * panel comes back by itself, a paused film does not (it waits for the sensor to say
-         * "worn" again), so playback pauses only once the removal has lasted prox_pause_s. */
-        if (p->prox_off && !p->prox_paused && g_cfg.prox_pause_s > 0 &&
-            away_us >= (int64_t)g_cfg.prox_pause_s * 1000000) {
-            if (!p->buttons->paused && !g_live) {
-                p->buttons->paused = 1;
-                p->prox_paused = 1;
-                printf("[prox] away %.1f s: playback paused (worn again resumes it)\n",
-                       (double)away_us / 1e6);
-                fflush(stdout);
-            }
-        }
-    }
 }
 
 /* Temple-tap gestures published by phost in /dev/shm/xreal_pose (appended fields). */
@@ -2849,8 +2778,15 @@ struct tap_pose_shm {
     volatile float tap_peak, tap_hx;
 };
 
-/* Returns 1 for a new gesture. The first call only remembers the current sequence so a
- * gesture made before the player started is not replayed. */
+/* A blocking sensor ioctl must never stall presentation. This process has
+ * one player; the worker owns its mapping and never touches playback state. */
+struct wear_sample {
+    int worn, uncertain;
+    int64_t at, since;
+};
+static struct wear_sample wear_latest;
+static pthread_mutex_t wear_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static int read_shared_pose(struct tap_pose_shm **mapping, int64_t *retry, float q[4], int64_t now) {
     struct tap_pose_shm *pose = *mapping;
     if (!pose) {
@@ -2880,7 +2816,164 @@ static int read_shared_pose(struct tap_pose_shm **mapping, int64_t *retry, float
     return 0;
 }
 
+static int read_wear_pose(float q[4], int64_t now) {
+    static struct tap_pose_shm *pose;
+    static int64_t retry;
+    return read_shared_pose(&pose, &retry, q, now);
+}
 
+/* Quaternion sign is arbitrary. Require a net rotation of about 6 degrees
+ * and a settled final pose for the shorter delay. A shake often returns
+ * to the starting pose, or is still moving at the decision point. */
+static int pose_changed(const float *a, const float *b) {
+    float dot = 0;
+    for (int i = 0; i < 4; ++i) dot += a[i]*b[i];
+    return dot > -.99863f && dot < .99863f;
+}
+
+static void *wear_worker(void *unused) {
+    (void)unused;
+    struct wear_sample s = {0};
+    float base[4] = {0}, prev[4] = {0}, q[4];
+    int have_base = 0, have_prev = 0;
+    int64_t moving = 0;
+    while (!g_quit) {
+        int64_t start = now_us();
+        int worn = player_is_worn();
+        int64_t now = now_us();
+        if (now - start > 250000) worn = -1;
+        int valid = read_wear_pose(q, now);
+        if (now - s.at > 350000 || worn < 0) {
+            have_base = have_prev = 0;
+            s.since = 0;
+        }
+        if (worn == 1) {
+            s.since = 0;
+            have_base = valid;
+            if (valid) memcpy(base, q, sizeof(base));
+        }
+        if (valid && have_prev && pose_changed(prev, q)) moving = now;
+        if (valid) memcpy(prev, q, sizeof(prev));
+        have_prev = valid;
+        if (worn == 0 && !s.since) s.since = now;
+        s.uncertain = valid && have_base &&
+            (!pose_changed(base, q) || now - moving < 300000);
+        s.worn = worn;
+        s.at = now;
+        pthread_mutex_lock(&wear_lock);
+        wear_latest = s;
+        pthread_mutex_unlock(&wear_lock);
+        usleep(100000);
+    }
+    return NULL;
+}
+
+static struct wear_sample get_wear_sample(int64_t now) {
+    static int started;
+    if (!started) {
+        pthread_t thread;
+        started = pthread_create(&thread, NULL, wear_worker, NULL) == 0;
+    }
+    pthread_mutex_lock(&wear_lock);
+    struct wear_sample s = wear_latest;
+    pthread_mutex_unlock(&wear_lock);
+    if (!s.at || now - s.at > 250000) s.worn = -1;
+    return s;
+}
+
+/* The panel comes back from power-save with only one eye's channel running. */
+static void restore_eye_layers(struct playback *p) {
+    if (!p->display || !g_vo_enable_layer) return;
+    int failed = 0;
+    for (int eye = 0; eye < 2; eye++) {
+        int layer = display_layers[eye];
+        int layer_rc = g_vo_enable_layer(layer);
+        int chn_rc = g_vo_enable_chn ? g_vo_enable_chn(layer, 0) : -1;
+        if (layer_rc != 0 || chn_rc != 0) {
+            printf("[prox] eye %d restore failed: layer=%d channel=%d\n", eye, layer_rc, chn_rc);
+            failed = 1;
+        }
+    }
+    /* Keep both entries for close_display even if one enable call failed. */
+    p->display->enabled = 2;
+    if (!failed) puts("[prox] both eye layers re-enabled after power-save");
+    fflush(stdout);
+}
+
+static void poll_proximity(struct playback *p, int64_t now) {
+    if (now < p->prox_next_us) return;
+    p->prox_next_us = now + 100000;
+    struct wear_sample sample = get_wear_sample(now);
+    int worn = sample.worn;
+    if (worn != 1) p->prox_on_since_us = 0;
+    if (worn == 1 && (p->prox_off || p->prox_paused || p->prox_override)) {
+        if (!p->prox_on_since_us) p->prox_on_since_us = sample.at;
+        if (sample.at - p->prox_on_since_us < 500000 && !(p->prox_paused && !p->buttons->paused))
+            return;
+    }
+    if (worn < 0) {
+        p->prox_off_since_us = 0;
+        return;
+    }
+
+    /* Manual play after a false removal restores the screen and suppresses
+     * another auto-pause until the sensor actually reports worn again. */
+    if (worn == 1) p->prox_override = 0;
+    else if (p->prox_paused && !p->buttons->paused) p->prox_override = 1;
+    if (worn == 1 || p->prox_override) {
+        int64_t away_us = p->prox_off_since_us ? now - p->prox_off_since_us : 0;
+        p->prox_off_since_us = 0;
+        int was_paused = p->prox_paused;
+        if (was_paused) {
+            p->prox_paused = 0;
+            p->buttons->paused = 0;
+        }
+        if (p->prox_off) {
+            p->prox_off = 0;
+            if (p->adaptive_cpu) playback_cpu_step(p, CPU_FAST);
+            if (g_disp_set_screen) (void)g_disp_set_screen(1);
+            restore_eye_layers(p);
+            if (p->peek) lens_signal_peek(0);
+            lens_kick(); /* launcher: brightness + EC */
+            if (p->peek) { /* the panel is back on: peek is over */
+                p->peek = 0;
+                if (p->peek_paused) p->buttons->paused = 0;
+                p->peek_paused = 0;
+            }
+            printf("[prox] worn again after %.1f s: OLED on, EC restored%s\n",
+                   (double)away_us / 1e6, was_paused ? ", playback unpaused" : "");
+            fflush(stdout);
+        }
+    } else {
+        p->prox_off_since_us = sample.since;
+        int64_t away_us = sample.at - sample.since;
+        if (!p->prox_off && away_us >= (int64_t)g_cfg.prox_screen_s * 1000000) {
+            p->prox_off = 1;
+            /* lenses: the launcher clears them itself on removal */
+            if (g_disp_set_screen) (void)g_disp_set_screen(0);
+            if (p->adaptive_cpu && set_cpu_max_freq("504000\n", NULL, 0) == 0)
+                p->cpu_step = -1;
+            printf("[prox] away %.1f s: OLED off, power-save (pause threshold %d s)\n",
+                   (double)away_us / 1e6, g_cfg.prox_pause_s);
+            fflush(stdout);
+        }
+        /* Pause independently of the longer display power-save threshold. */
+        if (!p->prox_paused && g_cfg.prox_pause_s > 0 &&
+            away_us >= (int64_t)g_cfg.prox_pause_s * 1000000 &&
+            (!sample.uncertain || away_us >= 1500000)) {
+            if (!p->buttons->paused && !g_live) {
+                p->buttons->paused = 1;
+                p->prox_paused = 1;
+                printf("[prox] away %.1f s: playback paused (worn again resumes it)\n",
+                       (double)away_us / 1e6);
+                fflush(stdout);
+            }
+        }
+    }
+}
+
+/* Returns 1 for a new gesture. The first call only remembers the current sequence so a
+ * gesture made before the player started is not replayed. */
 static int poll_temple_tap(int64_t now, int *count, char *side) {
     static struct tap_pose_shm *sh;
     static int64_t next_open_us;
@@ -3187,6 +3280,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     g_direct = g_live && d->rgb565 && d->num_buffers >= 4 &&
                access("/usrdata/opt/var/nodirect", F_OK) != 0;
     for (int i = 0; i < d->num_buffers; i++) if (!d->cached_pixels[i]) g_direct = 0;
+    xreal_vdec_allow_live_drop(v->hardware_decoder, xreal_game == GAME_H264 && !g_direct);
     printf("[player] %s (%d display buffers)\n",
            g_direct ? "direct conversion into display buffers (no compose copy)" : "copy path",
            d->num_buffers);
@@ -3293,10 +3387,14 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
          * the menu and quitting alive meanwhile instead of blocking on the next picture
          * (single clicks and the long press were lost while the screen did not change). */
         if (g_live && p->have_frame && v->hardware_decoder && !v->prefetched) {
-            while (!g_quit && !xreal_vdec_wait(v->hardware_decoder, 30)) {
+            while (!g_quit && !xreal_vdec_wait(v->hardware_decoder, xreal_game ? 8 : 30)) {
+                if (p->end_us && now_us() >= p->end_us) {
+                    __atomic_store_n(&xreal_io_abort, 1, __ATOMIC_RELAXED);
+                    break;
+                }
                 if (wait_for_position(p, now_us() - p->clock_us + 1) < 0) return -1;
             }
-            if (g_quit) break;
+            if (g_quit || (p->end_us && now_us() >= p->end_us)) break;
         }
         int64_t decode_start = now_us();
         /* Live screens and the hardware path keep their own pacing; only ordinary file
@@ -3341,7 +3439,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             p->progress_until = 0;
             if (max_secs > 0) p->end_us = anchor + max_secs * (int64_t)AV_TIME_BASE;
             if (audio_update(&p->audio, p->clock_us, !p->paused_at_us, -1) != 0) return -1;
-        } else if (g_live) {
+        } else if (g_live && !p->shared_audio) {
             /* Live screen stream: show every frame as soon as it is decoded. */
             p->clock_us = now_us() - pts;
         } else {
@@ -3378,6 +3476,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             if (!report_at) { report_at = t + 5000000; prep0 = v->prepare_us; dec0 = v->decode_us; frames0 = v->decoded;
                               skipped0 = xreal_vdec_skipped(v->hardware_decoder); }
             else if (t >= report_at) {
+                double elapsed = (t - report_at + 5000000) / 1e6;
                 double n = (double)(v->decoded - frames0), shown = (double)g_st_shown;
                 int skipped = xreal_vdec_skipped(v->hardware_decoder);
                 double w_read = 0, w_hw = 0, w_copy = 0;
@@ -3385,7 +3484,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
                 printf("[live] worker per picture: read %.1f, decoder %.1f, copy %.1f ms\n", w_read, w_hw, w_copy);
                 printf("[live] %.1f fps in (+%.1f late dropped), %.1f shown, %lld cursor redraws | per frame: decode wait %.1f, "
                        "prepare %.1f, compose %.1f, flush %.1f, show %.1f ms\n",
-                       n / 5.0, (skipped - skipped0) / 5.0, shown / 5.0, (long long)g_st_poses,
+                       n / elapsed, (skipped - skipped0) / elapsed, shown / elapsed, (long long)g_st_poses,
                        n ? (v->decode_us - dec0) / 1000.0 / n : 0, n ? (v->prepare_us - prep0) / 1000.0 / n : 0,
                        (shown + g_st_poses) ? g_st_compose / 1000.0 / (shown + g_st_poses) : 0,
                        (shown + g_st_poses) ? g_st_flush / 1000.0 / (shown + g_st_poses) : 0,
@@ -3503,7 +3602,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     if (dt_count > 0)
         printf("Present interval (ms): min %.1f, avg %.1f, max %.1f, spikes(>1.5x) %d/%d\n",
                dt_min / 1000.0, dt_sum / (1000.0 * dt_count), dt_max / 1000.0, dt_spikes, dt_count);
-    printf("Shown %d frames, dropped %d late frames.\n", shown, dropped);
+    printf("Shown %d frames, dropped %d late frames.\n", shown, dropped + (g_live ? xreal_vdec_skipped(v->hardware_decoder) : 0));
     printf("Per frame: decode %.2f ms, prepare %.2f ms, submit %.2f ms (interval %.2f ms)\n",
            v->decoded ? v->decode_us / 1000.0 / v->decoded : 0.0,
            shown ? v->prepare_us / 1000.0 / shown : 0.0,
@@ -3512,6 +3611,59 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     if (!g_quit && shown && !p->end_us && result == 0 && duration > 0 &&
         p->stream_position + 2 * interval >= duration) p->stream_position = duration;
     return shown || g_quit ? 0 : -1;
+}
+
+/* dpgdc releases its input pool after switching off DP. Only restore
+ * a display which this player paused. Launcher-owned pauses stay intact. */
+static int game_dp_mode(int pause) {
+    int fd = open("/tmp/dp.mode", O_RDWR);
+    if (fd < 0) return 0;
+    char mode[8] = {0};
+    int len = read(fd, mode, sizeof(mode) - 1);
+    const char *before = pause ? "on\n" : "off\n";
+    const char *after = pause ? "off\n" : "on\n";
+    int changed = len == (int)strlen(before) && !strcmp(mode, before) &&
+                  pwrite(fd, after, strlen(after), 0) == (ssize_t)strlen(after);
+    if (changed && !pause) (void)ftruncate(fd, strlen(after));
+    close(fd);
+    if (changed && pause) usleep(400000);
+    return changed;
+}
+
+static long mmz_remain_kb(void) {
+    FILE *f = fopen("/proc/media-mem", "r");
+    if (!f) return -1;
+    char line[256];
+    long kb = -1;
+    while (fgets(line, sizeof(line), f)) {
+        char *p = strstr(line, "remain=");
+        if (p) { kb = strtol(p + 7, NULL, 10); break; }
+    }
+    fclose(f);
+    return kb;
+}
+
+/* Hardware 1080p wants ~57 MB MMZ and then the display pool. While the host DP picture
+ * is active, VB pool 6 (25 MB) holds that room; the launcher's /tmp/dp.mode handshake
+ * makes dpgdc release it. Do the same from the player so a video started outside the
+ * menu (portal, file manager) still gets the hardware decoder instead of software.
+ * Returns 1 when this call paused a running DP (restore with game_dp_mode(0)). */
+static int ensure_decoder_memory(int width, int height) {
+    long need = (int64_t)width * height > 1280 * 720 ? 70000 : 44000;
+    long free_kb = mmz_remain_kb();
+    if (free_kb < 0 || free_kb >= need) return 0;
+    printf("[player] MMZ free %ld KB < %ld KB for %dx%d: pausing DP for the decoder\n",
+           free_kb, need, width, height);
+    fflush(stdout);
+    int paused = game_dp_mode(1);
+    for (int i = 0; i < 20; i++) {
+        free_kb = mmz_remain_kb();
+        if (free_kb >= need) break;
+        usleep(100000);
+    }
+    printf("[player] MMZ free after DP pause: %ld KB (need %ld KB)\n", free_kb, need);
+    fflush(stdout);
+    return paused;
 }
 
 int main(int argc, char **argv) {
@@ -3536,7 +3688,9 @@ int main(int argc, char **argv) {
     }
     while (argc > 1) {
         if (strcmp(argv[1], "--vdec-probe") == 0) return xreal_vdec_probe();
-        if (strcmp(argv[1], "--yuv") == 0) native_yuv = 1;
+        if (!strcmp(argv[1], "--game")) xreal_game = GAME_H264;
+        else if (!strcmp(argv[1], "--game-ts")) xreal_game = GAME_TS;
+        else if (strcmp(argv[1], "--yuv") == 0) native_yuv = 1;
         else if (strcmp(argv[1], "--hwdecode") == 0) hardware_decode = 1;
         else if (strcmp(argv[1], "--swdecode") == 0) hardware_decode = 0;
         else if (strcmp(argv[1], "--reorder") == 0) reorder_depth = 4;
@@ -3591,10 +3745,21 @@ int main(int argc, char **argv) {
         argv++;
     }
     if (argc < 2) {
-        puts("Usage: xreal_miniplay --demo [seconds] | xreal_miniplay [--hwdecode] [--audio-mode stereo|3d|head|mute] [--argb] [--stretch] <media> [seconds]");
+        puts("Usage: xreal_miniplay --demo [seconds] | xreal_miniplay [--game | --game-ts] [--hwdecode] [--audio-mode stereo|3d|head|mute] [--argb] [--stretch] <media> [seconds]");
         return 1;
     }
 
+    if (xreal_game) {
+        if (start_paused || start_ms > 0 || g_audio_url || !strcmp(argv[1], "--demo")) {
+            puts("Game input requires live video without seeks or a separate audio clock");
+            return 1;
+        }
+        start_ms = -1;
+        g_live = 1;
+        g_airmouse = 0;
+        if (xreal_game == GAME_H264) g_no_audio = 1;
+        printf("[game] %s\n", xreal_game == GAME_TS ? "MPEG-TS shared timestamps" : "Annex B video only");
+    }
     if (stream_control >= 0) {
         int flags = fcntl(stream_control, F_GETFL);
         if (flags < 0 || fcntl(stream_control, F_SETFL, flags | O_NONBLOCK) < 0) {
@@ -3648,6 +3813,8 @@ int main(int argc, char **argv) {
     int boosted = (set_cpu_max_freq(playback_frequencies[CPU_FAST], saved_freq, sizeof(saved_freq)) == 0);
     playback.adaptive_cpu = boosted;
     playback.cpu_step = CPU_FAST;
+    int restore_dp = xreal_game && game_dp_mode(1);
+    int paused_dp_for_decoder = 0;
     if (unload_pilot_for_playback() < 0) goto cleanup;
     const char *prepare = "/usrdata/opt/bin/pilot-off.sh";
     if (hardware_decode && !demo && access(prepare, R_OK) == 0) {
@@ -3684,7 +3851,7 @@ int main(int argc, char **argv) {
         }
     }
     update_spatial_audio(&playback, now_us(), 1);
-    if (g_live) airmouse_setup(argv[1]);
+    if (g_live && !xreal_game) airmouse_setup(argv[1]);
     if (!demo && open_video(&video, argv[1], hardware_decode, reorder_depth,
                             report_tracks ? &playback.stream_retry : NULL,
                             &playback.audio, audio_track) != 0) {
@@ -3694,6 +3861,8 @@ int main(int argc, char **argv) {
     if (!demo && report_tracks && stream_status >= 0) report_audio_tracks(video.format, stream_status);
     int req_w = (!demo && video.stream) ? video.stream->codecpar->width : OLED_WIDTH;
     int req_h = (!demo && video.stream) ? video.stream->codecpar->height : OLED_HEIGHT;
+    /* Free the DP input pool when MMZ is too tight for the hardware decoder. */
+    if (!demo && video.hardware_decoder) paused_dp_for_decoder = ensure_decoder_memory(req_w, req_h);
     /* The hardware decoder allocates the rest of its MMZ (an 11.5 MB task buffer among
      * others) only when the first picture is decoded. Opening the display first put
      * its 8 MB pool into the free hole that task buffer needed, and 1080p High failed
@@ -3740,7 +3909,7 @@ int main(int argc, char **argv) {
         fflush(stdout);
         int64_t initial_seek = btn.seek_absolute_us;
         int result = play_video(&video, &display, &playback, max_secs);
-        if (result != 0 && playback.hardware_decode_failed && !g_quit) {
+        if (result != 0 && playback.hardware_decode_failed && !g_quit && !g_live) {
             int64_t resume = playback.have_frame && playback.stream_seekable
                 ? playback.stream_position : initial_seek;
             printf("Hardware decode failed; reopening in software at %lld ms\n",
@@ -3797,6 +3966,8 @@ cleanup:
     close_display(&display);
     close_video(&video);
     if (!g_no_audio) xreal_audio_stop(&playback.audio);
+    if (paused_dp_for_decoder) game_dp_mode(0);
+    if (restore_dp) game_dp_mode(0);
     if (boosted && saved_freq[0]) {
         set_cpu_max_freq(saved_freq, NULL, 0);
     }

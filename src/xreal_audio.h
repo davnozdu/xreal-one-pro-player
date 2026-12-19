@@ -4,6 +4,10 @@
 #include <stdint.h>
 #include <sys/types.h>
 
+enum xreal_audio_mode { AUDIO_STEREO, AUDIO_3D, AUDIO_HEAD, AUDIO_MUTE };
+
+int64_t xreal_audio_latency_us(void);
+
 struct xreal_audio_worker {
     pid_t pid;
     int control, urgent, pkt_fd;
@@ -33,6 +37,7 @@ void xreal_audio_set_gain(const struct xreal_audio_worker *worker, int gain);
 /* shifts the sound against the picture: + later, - earlier (continuous output only) */
 void xreal_audio_set_delay_ms(int ms);
 void xreal_audio_send_delay(const struct xreal_audio_worker *worker, int ms);
+int xreal_audio_set_spatial(const struct xreal_audio_worker *worker, int mode, int yaw);
 void xreal_audio_stop(struct xreal_audio_worker *worker);
 
 #endif

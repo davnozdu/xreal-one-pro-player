@@ -1,4 +1,6 @@
 #include "xreal_vdec.h"
+#include "xreal_stream_io.h"
+#include "xreal_audio.h"
 
 #include <dlfcn.h>
 #include <pthread.h>
@@ -76,7 +78,7 @@ struct xreal_vdec {
     int vendor_codec;   /* 1 = H.264, 2 = HEVC in the vendor API */
     const char *codec_name;
     int skipped;   /* live: decoded pictures dropped because a newer one was already ready */
-    int live_aud, live_idle, live_zero;
+    int live_aud, live_idle, live_zero, allow_live_drop;
     int64_t st_read_us, st_hw_us, st_copy_us;   /* live stats, taken by xreal_vdec_take_stats */
     /* cached CPU mappings of the decoder's output buffers (its pool is small and fixed):
      * mapping 3 MB per picture cost several ms */
@@ -293,12 +295,12 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
     d->width = params->width;
     d->height = params->height;
     d->level = params->level;
-    d->live = env_int("XREAL_LIVE", 0);
-    d->live_aud = env_int("XREAL_LIVE_AUD", 0);
-    d->live_idle = env_int("XREAL_LIVE_IDLE", 20);
+    d->live = xreal_game || env_int("XREAL_LIVE", 0);
+    d->live_aud = env_int("XREAL_LIVE_AUD", xreal_game == GAME_H264);
+    d->live_idle = env_int("XREAL_LIVE_IDLE", xreal_game ? 2 : 20);
     d->live_zero = d->live && env_int("XREAL_LIVE_ZERO", 1);
     if (d->live_idle < 1) d->live_idle = 1;
-    d->ahead_limit = d->live ? 1 : VDEC_LOOKAHEAD;
+    d->ahead_limit = d->live && xreal_game != GAME_TS ? 1 : VDEC_LOOKAHEAD;
     for (int i = 0; i < d->ahead_limit; i++) {
         d->ahead[i] = av_packet_alloc();
         if (!d->ahead[i]) goto fail;
@@ -407,8 +409,15 @@ static int send_packet(struct xreal_vdec *d, AVFormatContext *format) {
      * grow the lookahead buffer up to ahead_limit (+2 packets per frame) in
      * the background with zero startup/seek stall. */
     int min_fill = d->live ? 1 : 8;
+    /* The audio device needs PCM before its matching picture. Read only
+     * enough compressed video ahead to cover that lead, never for raw AVC. */
+    if (xreal_game == GAME_TS) {
+        int lead = d->audio_cb ? (int)((xreal_audio_latency_us() * d->fps + 999999) / 1000000) + 1 : 1;
+        min_fill = lead;
+    }
     if (min_fill > d->ahead_limit) min_fill = d->ahead_limit;
     int target = d->ahead_count < min_fill ? min_fill : d->ahead_count + 2;
+    if (xreal_game == GAME_TS) target = min_fill;
     if (target > d->ahead_limit) target = d->ahead_limit;
     while (!d->input_eof && d->ahead_count < target) {
         int tail = (d->ahead_head + d->ahead_count) % d->ahead_limit;
@@ -683,9 +692,9 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
 static void *vdec_worker(void *opaque) {
     struct xreal_vdec *d = (struct xreal_vdec *)opaque;
     for (;;) {
-        /* Live zero-copy holds decoder frames: keep at most one picture waiting (plus the
-         * one on screen), the decoder has only a few output buffers. */
-        int cap = d->live_zero ? 1 : VDEC_READY_CAP;
+        /* Allow a second ready AVC picture in games so the consumer can skip
+         * a stale one when conversion takes longer than one refresh. */
+        int cap = d->live_zero ? 1 + __atomic_load_n(&d->allow_live_drop, __ATOMIC_RELAXED) : VDEC_READY_CAP;
         pthread_mutex_lock(&d->lock);
         for (;;) {
             release_requested(d);
@@ -868,6 +877,10 @@ int xreal_vdec_next(struct xreal_vdec *d, AVFormatContext *format, AVFrame *fram
     frame->linesize[0] = s->sy;
     frame->linesize[1] = frame->linesize[2] = s->suv;
     return 1;
+}
+
+void xreal_vdec_allow_live_drop(struct xreal_vdec *d, int allow) {
+    if (d) __atomic_store_n(&d->allow_live_drop, !!allow, __ATOMIC_RELAXED);
 }
 
 int xreal_vdec_skipped(const struct xreal_vdec *d) {

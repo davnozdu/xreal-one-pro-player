@@ -3,6 +3,9 @@
 
 #include <stdint.h>
 
+enum { GAME_OFF, GAME_H264, GAME_TS };
+extern int xreal_game;
+
 /* Pipe ABI used by the native XREAL launcher. Each record fits in PIPE_BUF. */
 enum { STREAM_PAUSE = 1, STREAM_RESUME, STREAM_SEEK, STREAM_VOLUME, STREAM_STOP, STREAM_AUDIO_MODE };
 enum { STREAM_STARTING = 0, STREAM_PLAYING, STREAM_PAUSED, STREAM_ENDED, STREAM_STOPPED, STREAM_ERROR };
@@ -32,6 +35,7 @@ _Static_assert(sizeof(struct stream_audio_info) == sizeof(struct stream_status),
 #include <stdlib.h>
 #include <string.h>
 #include <libavformat/avformat.h>
+#include "xreal_annexb.h"
 /* set by the player when it quits: blocked network reads (a live stream with its read
  * timeout off, a stalled server) give up at once instead of holding pthread_join */
 extern volatile int xreal_io_abort;
@@ -68,10 +72,16 @@ static inline int xreal_open_media(AVFormatContext **format, const char *path, i
     }
     const AVInputFormat *input = 0;
     const char *live = getenv("XREAL_LIVE");
-    if (live && *live == '1' && !audio) {
+    if (xreal_game == GAME_TS && !audio) {
+        input = av_find_input_format("mpegts");
+        av_dict_set(&options, "probesize", "131072", 0);
+        av_dict_set(&options, "analyzeduration", "150000", 0);
+        av_dict_set(&options, "max_delay", "0", 0);
+    } else if ((xreal_game == GAME_H264 || (live && *live == '1')) && !audio) {
         /* Raw Annex-B H.264 (scrcpy raw_stream) over tcp://: short probe. No 'nobuffer':
          * it drops the probed packets, and with them SPS/PPS and the first IDR. */
         input = av_find_input_format("h264");
+        if (!input) input = &annex_input;
         /* The stream starts with SPS/PPS + IDR; a still app screen sends little after that,
          * so a big probe kept the first picture (and the sound) waiting for screen changes. */
         av_dict_set(&options, "probesize", "32768", 0);

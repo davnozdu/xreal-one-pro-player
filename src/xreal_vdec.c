@@ -1,6 +1,7 @@
 #include "xreal_vdec.h"
 #include "xreal_stream_io.h"
 #include "xreal_audio.h"
+#include "xreal_h264_sps.h"
 
 #include <dlfcn.h>
 #include <pthread.h>
@@ -87,6 +88,9 @@ struct xreal_vdec {
     int st_n;   /* live tuning: append an access unit delimiter; polls before feeding */
     uint8_t *aud_buf;
     uint32_t aud_cap;
+    int sps_fix, sps_logged;   /* game: declare no reordering in the SPS (xreal_h264_sps.h) */
+    uint8_t *sps_buf;
+    uint32_t sps_cap;
     pthread_mutex_t lock;
     pthread_cond_t cond;
     pthread_t thread;
@@ -268,6 +272,7 @@ void xreal_vdec_close(struct xreal_vdec *d) {
     }
     for (int i = 0; i < VDEC_SLOTS; i++) free(d->slots[i].y);
     free(d->aud_buf);
+    free(d->sps_buf);
     for (int i = 0; i < d->ahead_limit; i++) av_packet_free(&d->ahead[i]);
     av_bsf_free(&d->filter);
     av_packet_free(&d->packet);
@@ -299,6 +304,7 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
     d->live_aud = env_int("XREAL_LIVE_AUD", xreal_game == GAME_H264);
     d->live_idle = env_int("XREAL_LIVE_IDLE", xreal_game ? 2 : 20);
     d->live_zero = d->live && env_int("XREAL_LIVE_ZERO", 1);
+    d->sps_fix = xreal_game == GAME_H264 && d->vendor_codec == 1 && env_int("XREAL_GAME_SPS_FIX", 1);
     if (d->live_idle < 1) d->live_idle = 1;
     d->ahead_limit = d->live && xreal_game != GAME_TS ? 1 : VDEC_LOOKAHEAD;
     for (int i = 0; i < d->ahead_limit; i++) {
@@ -404,6 +410,46 @@ static int read_packet(struct xreal_vdec *d, AVFormatContext *format, AVPacket *
     return result;
 }
 
+/* Game: rewrite the SPS of an access unit so the decoder may output each picture as
+ * soon as it is decoded. Returns the data to send (the packet itself when unchanged). */
+static const uint8_t *fix_game_sps(struct xreal_vdec *d, const uint8_t *data, uint32_t *size) {
+    uint32_t n = *size;
+    for (uint32_t i = 0; i + 3 < n; i++) {
+        if (data[i] || data[i + 1] || data[i + 2] != 1) continue;
+        uint32_t start = i + 3;
+        int type = data[start] & 0x1f;
+        if (type == 1 || type == 5) break;   /* parameter sets come before the slices */
+        if (type != 7) continue;
+        uint32_t end = start + 1;
+        while (end + 2 < n && !(data[end] == 0 && data[end + 1] == 0 && data[end + 2] <= 1)) end++;
+        if (end + 2 >= n) end = n;
+        uint8_t fixed[1024];
+        struct sps_low_delay info;
+        int len = sps_fix_low_delay(data + start, end - start, fixed, sizeof(fixed), &info);
+        if (d->sps_logged < 2) {
+            d->sps_logged++;
+            printf("[game] SPS profile=%d level=%d refs=%d poc=%d vui=%d restriction=%d reorder=%d dpb=%d -> %s\n",
+                   info.profile, info.level, info.refs, info.poc_type, info.had_vui, info.had_restriction,
+                   info.reorder, info.dec_buffering, len > 0 ? "no reordering declared" : "unchanged");
+            fflush(stdout);
+        }
+        if (len <= 0) return data;
+        uint32_t need = n - (end - start) + (uint32_t)len;
+        if (need > d->sps_cap) {
+            uint8_t *grown = realloc(d->sps_buf, need);
+            if (!grown) return data;
+            d->sps_buf = grown;
+            d->sps_cap = need;
+        }
+        memcpy(d->sps_buf, data, start);
+        memcpy(d->sps_buf + start, fixed, (size_t)len);
+        memcpy(d->sps_buf + start + len, data + end, n - end);
+        *size = need;
+        return d->sps_buf;
+    }
+    return data;
+}
+
 static int send_packet(struct xreal_vdec *d, AVFormatContext *format) {
     /* On open/seek, only pre-read enough packets for B-frame PTS reordering
      * (8 packets) so the first keyframe hits the HW decoder immediately, then
@@ -444,6 +490,7 @@ static int send_packet(struct xreal_vdec *d, AVFormatContext *format) {
     AVPacket *source = d->ahead[d->ahead_head];
     const uint8_t *data = source->data;
     uint32_t size = (uint32_t)source->size;
+    if (d->sps_fix) data = fix_game_sps(d, data, &size);
     if (d->live && d->live_aud) {
         /* An access unit delimiter after the picture tells a stream-mode decoder that the
          * picture is complete, so it need not wait for the next frame's start code. */

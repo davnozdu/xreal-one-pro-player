@@ -396,6 +396,7 @@ static int read_packet(struct xreal_vdec *d, AVFormatContext *format, AVPacket *
                 d->audio_cb(d->audio_opaque, d->packet->pts, d->packet->data, d->packet->size);
             }
         } while (result == 0 && d->packet->stream_index != d->stream->index);
+        if (result == AVERROR(EAGAIN)) return result;   /* nonblocking game read: nothing yet */
         if (result < 0 && result != AVERROR_EOF) return -1;
         if (av_bsf_send_packet(d->filter, result == AVERROR_EOF ? NULL : d->packet) < 0) return -1;
         result = av_bsf_receive_packet(d->filter, output);
@@ -424,6 +425,10 @@ static int send_packet(struct xreal_vdec *d, AVFormatContext *format) {
         int result = read_packet(d, format, d->ahead[tail]);
         if (result == AVERROR_EOF) {
             d->input_eof = 1;
+            break;
+        }
+        if (result == AVERROR(EAGAIN)) {
+            if (d->ahead_count == 0) return 2;
             break;
         }
         if (result < 0 || d->timestamp_count >= VDEC_TIMESTAMPS) return -1;
@@ -499,6 +504,27 @@ static void copy_plane(uint8_t *dst, const uint8_t *src, int dst_stride, int src
     }
 }
 
+/* Annex B game input from a pipe: the next frame can be read without blocking
+ * (AVFMT_FLAG_NONBLOCK in xreal_annexb.h). */
+static int game_input_can_poll(AVFormatContext *format) {
+    return xreal_game == GAME_H264 && format && format->iformat && format->iformat->long_name &&
+           !strcmp(format->iformat->long_name, "Live Annex B");
+}
+
+/* Send the next frame only if it has fully arrived. Returns 2 when it has not. */
+static int send_packet_now(struct xreal_vdec *d, AVFormatContext *format) {
+    int flags = format->flags;
+    format->flags |= AVFMT_FLAG_NONBLOCK;
+    int result = send_packet(d, format);
+    format->flags = flags;
+    return result;
+}
+
+/* How long a game keeps watching the decoder for the picture it was just given before
+ * a blocking read of the next frame. A still screen sends no frames, so the worker then
+ * sleeps in the read as before instead of polling. */
+#define GAME_PICTURE_WAIT_US 100000
+
 static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
     int64_t t_start = vdec_now_us(), t_read = 0;
     while (!d->eof && d->pending < d->max_pending) {
@@ -516,11 +542,28 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
         /* A still screen sends no packets for a long time: waiting on the network is fine.
          * Only a full queue with no picture for 5 s is a real decoder failure. */
         int idle = 0, stuck = 0;
+        /* Game: a blocking read here waits for the next frame from the PC (one frame
+         * interval) while the picture just sent may already be decoded. Feed the next
+         * frame as soon as it has arrived, and until then keep polling for the picture. */
+        int game_poll = game_input_can_poll(format);
+        int64_t wait_from = vdec_now_us();
         while (d->live && (rc != 0 || !hw.metadata) && !d->eof && !d->stop_thread) {
             if (d->pending < 8 && ++idle >= d->live_idle) {
-                idle = 0;
                 int64_t t0 = vdec_now_us();
-                int sent = send_packet(d, format);
+                int sent;
+                if (game_poll && t0 - wait_from < GAME_PICTURE_WAIT_US) {
+                    sent = send_packet_now(d, format);
+                    if (sent == 2) {
+                        t_read += vdec_now_us() - t0;
+                        usleep(500);
+                        rc = d->receive(d->handle, &hw, 0);
+                        continue;
+                    }
+                } else {
+                    sent = send_packet(d, format);
+                }
+                idle = 0;
+                wait_from = vdec_now_us();
                 t_read += vdec_now_us() - t0;
                 if (sent < 0) {
                     puts("[vdec] live: input ended");

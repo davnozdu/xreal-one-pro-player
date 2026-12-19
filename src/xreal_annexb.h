@@ -1,4 +1,7 @@
 #pragma once
+#include <poll.h>
+#include <stdlib.h>
+#include <string.h>
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 
@@ -8,6 +11,7 @@ struct annex_reader {
     AVCodecParserContext *parser;
     AVCodecContext *codec;
     int pos, len, eof;
+    int fd;   /* pipe:N input, -1 for any other source */
     uint8_t bytes[16384 + AV_INPUT_BUFFER_PADDING_SIZE];
 };
 
@@ -35,7 +39,25 @@ static int annex_header(AVFormatContext *f) {
     }
     r->codec->codec_id = AV_CODEC_ID_H264;
     r->codec->codec_type = AVMEDIA_TYPE_VIDEO;
+    /* Same rule as FFmpeg's pipe protocol: "pipe:" or a bad number means stdin. */
+    r->fd = -1;
+    if (f->url && !strncmp(f->url, "pipe:", 5)) {
+        char *end;
+        long fd = strtol(f->url + 5, &end, 10);
+        r->fd = (end == f->url + 5 || *end || fd < 0 || fd > 65535) ? 0 : (int)fd;
+    }
     return 0;
+}
+
+/* AVFMT_FLAG_NONBLOCK: true when the next read cannot wait for the sender.
+ * Sources other than a pipe count as ready and keep the blocking behaviour. */
+static int annex_input_ready(AVFormatContext *f) {
+    struct annex_reader *r = f->priv_data;
+    AVIOContext *pb = f->pb;
+    if (!pb || pb->eof_reached || pb->error || r->fd < 0) return 1;
+    if (pb->buf_ptr < pb->buf_end) return 1;
+    struct pollfd p = {.fd = r->fd, .events = POLLIN};
+    return poll(&p, 1, 0) != 0;   /* data, hang-up or an error the read reports */
 }
 
 static int annex_packet(AVFormatContext *f, AVPacket *pkt) {
@@ -43,6 +65,9 @@ static int annex_packet(AVFormatContext *f, AVPacket *pkt) {
     for (;;) {
         if (r->eof) return AVERROR_EOF;
         if (r->pos == r->len) {
+            /* The parser keeps a partial access unit between calls, so stopping
+             * here loses nothing. */
+            if ((f->flags & AVFMT_FLAG_NONBLOCK) && !annex_input_ready(f)) return AVERROR(EAGAIN);
             int n = avio_read_partial(f->pb, r->bytes, 16384);
             if (n < 0 && n != AVERROR_EOF) return n;
             r->pos = 0;

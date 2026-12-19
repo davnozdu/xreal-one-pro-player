@@ -2591,7 +2591,7 @@ struct playback {
     int stream_status, stream_width, stream_height, stream_seekable, stream_retry;
     int64_t stream_report_at, stream_position;
     int adaptive_cpu, cpu_step, cpu_floor;
-    int64_t cpu_headroom_since;
+    int64_t cpu_headroom_since, cpu_hold_until;
     int prox_off, prox_paused, prox_override;
     int64_t prox_next_us, prox_off_since_us, prox_on_since_us;
     int peek, peek_paused; /* see-through "peek": panel off + clear lenses, 2x tap left temple */
@@ -2608,14 +2608,14 @@ static const char *const playback_frequencies[] = {
 /* CPU_FAST is the top step the hardware decoder needs (1584). Software decoding of a
  * 1080p VP9 stream is the one case measured to want more: 25.8 ms/frame at 1920 against
  * 27-30 at 1584, which is 56 dropped frames instead of 23 over 12 s. */
-enum { CPU_IDLE = 1, CPU_SPATIAL_STEREO = 2, CPU_SPATIAL_MULTI = 3, CPU_FAST = 4, CPU_SW_HD = 5 };
+enum { CPU_IDLE = 1, CPU_SPATIAL_STEREO = CPU_IDLE, CPU_SPATIAL_MULTI = 2, CPU_FAST = 4, CPU_SW_HD = 5 };
 
 static int playback_cpu_floor(const struct playback *p) {
     int floor = p->cpu_floor;
     if (!g_no_audio && p->audio_channels && !p->buttons->paused &&
         (g_cfg.audio_mode == AUDIO_3D || g_cfg.audio_mode == AUDIO_HEAD)) {
-        /* Measured on 1080p30: 1.008 GHz for stereo HRTF, 1.272 GHz for native
-         * 7.1 HRTF + head tracking. Existing late-frame boost still applies. */
+        /* H.264 1080p30 with hardware decode: 792 MHz for stereo HRTF,
+         * 1008 MHz for multichannel or unknown input. */
         int spatial_floor = p->audio_channels > 0 && p->audio_channels <= 2
             ? CPU_SPATIAL_STEREO : CPU_SPATIAL_MULTI;
         if (floor < spatial_floor) floor = spatial_floor;
@@ -2646,6 +2646,15 @@ static void boost_playback_cpu(struct playback *p) {
     playback_cpu_step(p, CPU_FAST);
 }
 
+/* A missed frame needs more recovery time than ordinary startup.
+ * Extend the hold during a burst, without accumulating delay per frame. */
+static void playback_cpu_drop(struct playback *p) {
+    if (!p->adaptive_cpu) return;
+    int64_t now = now_us();
+    p->cpu_hold_until = now + (now < p->cpu_hold_until ? 10000000LL : 5000000LL);
+    boost_playback_cpu(p);
+}
+
 static void tune_playback_cpu(struct playback *p, int64_t due_us, int64_t interval) {
     if (!p->adaptive_cpu || !p->have_frame || p->paused_at_us) return;
     if (p->buttons->menu_open || (g_imu && g_cfg.dof_mode != XREAL_DOF_OFF)) {
@@ -2664,9 +2673,9 @@ static void tune_playback_cpu(struct playback *p, int64_t due_us, int64_t interv
     } else if (slack < 0) {
         p->cpu_headroom_since = 0;
     } else if (p->cpu_step > floor) {
-        /* Change the limit during existing idle time, after several stable seconds. */
+        /* Change the limit during existing idle time, after two stable seconds. */
         if (!p->cpu_headroom_since) p->cpu_headroom_since = now;
-        else if (now - p->cpu_headroom_since >= 5000000LL &&
+        else if (now >= p->cpu_hold_until && now - p->cpu_headroom_since >= 2000000LL &&
                  slack >= 12000 && slack >= interval / 3) {
             playback_cpu_step(p, p->cpu_step - 1);
             p->cpu_headroom_since = now;
@@ -3446,7 +3455,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             int64_t now = now_us();
             if (now - p->clock_us - pts > (int64_t)present_stride * 2 * interval &&
                 now - last_rendered_at < (int64_t)present_stride * 2 * interval) {
-                boost_playback_cpu(p);
+                playback_cpu_drop(p);
                 dropped++;
                 last_pts = pts;
                 continue;

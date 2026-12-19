@@ -12,7 +12,12 @@
 /* Diffuse-field equalized KEMAR HRIRs. Stereo is upmixed to virtual 7.1,
  * then the linear upmix is folded into four FIRs (two input channels x two
  * ears). Native 5.1/7.1 retains each directional speaker. No block latency. */
+enum { SPATIAL_ATTACK = 48 }; /* 1 ms at 48 kHz */
 struct xreal_spatial {
+    float delay[SPATIAL_ATTACK][2];
+    float reduction[SPATIAL_ATTACK];
+    float peak_reduction;
+    int delay_pos, hold;
     float history[8][HRTF_TAPS * 2];
     float filter[2][8][HRTF_TAPS];
     float previous[2][8][HRTF_TAPS];
@@ -107,6 +112,40 @@ static inline void spatial_render(struct xreal_spatial *s, int32_t *pcm,
             }
             spatial_dot(history, s->filter[0][c], s->filter[1][c], &out[0], &out[1]);
             if (s->fade) spatial_dot(history, s->previous[0][c], s->previous[1][c], &old[0], &old[1]);
+        }
+        if (channels == 2) {
+            /* Stereo difference speakers can add coherently. Reserve 2 dB,
+             * then ramp both ears together before the peak reaches output. */
+            int pos = s->delay_pos;
+            float peak = 0;
+            for (int ear = 0; ear < 2; ear++) {
+                float v = out[ear];
+                if (s->fade) v += (old[ear]-v) * (s->fade/240.0f);
+                v *= 0.794328f;
+                out[ear] = s->delay[pos][ear];
+                s->delay[pos][ear] = v;
+                float mag = v < 0 ? -v : v;
+                if (mag > peak) peak = mag;
+            }
+            float needed = peak > 0.89f ? 1.0f - 0.89f/peak : 0;
+            if (needed >= s->peak_reduction * 0.98f) {
+                if (needed > s->peak_reduction) s->peak_reduction = needed;
+                s->hold = 960; /* 20 ms, including the lookahead */
+            } else if (s->hold) {
+                s->hold--;
+            } else {
+                s->peak_reduction *= 0.99974f; /* ~80 ms release */
+            }
+            /* Average the preceding millisecond without a drifting running sum. */
+            float total = 0;
+            for (int k = 0; k < SPATIAL_ATTACK; k++) total += s->reduction[k];
+            float gain = 1.0f - total / SPATIAL_ATTACK;
+            s->reduction[pos] = s->peak_reduction;
+            s->delay_pos = (pos+1) % SPATIAL_ATTACK;
+            for (int ear = 0; ear < 2; ear++)
+                pcm[2*i+ear] = (int32_t)(out[ear] * gain * 2147483648.0f);
+            if (s->fade) s->fade--;
+            continue;
         }
         for (int ear = 0; ear < 2; ear++) {
             float value = out[ear];

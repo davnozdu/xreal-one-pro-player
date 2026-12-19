@@ -120,6 +120,7 @@ struct display {
     int width, height;
     int pose_period_us;
     uint32_t frame_bytes;
+    int extra_pool[OSD_MAX_BUFFERS], extra_count;
     int pool, pool_owned, num_buffers, allocated, enabled, current;
     int (*destroy_pool)(int);
     int (*free_frame)(struct display_frame *);
@@ -150,6 +151,7 @@ static void close_display(struct display *d) {
         }
     }
     for (int i = 0; i < d->allocated; i++) d->free_frame(&d->frames[i]);
+    for (int i = 0; i < d->extra_count; ++i) d->destroy_pool(d->extra_pool[i]);
     if (d->pool >= 0 && d->pool_owned) d->destroy_pool(d->pool);
     if (d->yuv_configured) d->configure_yuv(NULL);
     free(d->planar);
@@ -446,6 +448,17 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
         config.block_count = 1;
         d->pool = create_pool(&config);
     }
+    /* Full HD VDEC fragments MMZ. Complete the game display ring with
+     * independent blocks when a single contiguous allocation failed. */
+    if (xreal_game == GAME_H264 && d->pool >= 0 && d->pool_owned && d->rgb565) {
+        config.block_count = 1;
+        while (d->num_buffers < OSD_MAX_BUFFERS) {
+            int pool = create_pool(&config);
+            if (pool < 0) break;
+            d->extra_pool[d->extra_count++] = pool;
+            ++d->num_buffers;
+        }
+    }
     if (g_vo_scale) { printf("vo: pool=%d blocks=%d block_bytes=%u\n", d->pool, d->num_buffers, d->frame_bytes); fflush(stdout); }
     if (d->pool < 0) {
         puts("Cannot create the display buffer pool");
@@ -465,6 +478,8 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
             .width = (uint32_t)d->width, .height = (uint32_t)d->height, .format = osd_fmt,
             .stride = (uint32_t)d->width, .size = d->frame_bytes, .pool = (uint32_t)d->pool,
         };
+        int extra = i - (d->num_buffers - d->extra_count);
+        if (extra >= 0) frame->pool = (uint32_t)d->extra_pool[extra];
         int allocated = allocate(frame);
         if (allocated != 0 && !d->pool_owned) {
             /* The borrowed pool had no free block: give back what we took and use our own.
@@ -1351,7 +1366,9 @@ static void draw_menu(struct display *d, const struct btn_state *b, const struct
     snprintf(lines[1], sizeof(lines[1]), "RECENTER SCREEN");
     snprintf(lines[2], sizeof(lines[2]), "KEYS: %s", cfg->updown_mode ? "VOLUME" : "SEEK");
     snprintf(lines[3], sizeof(lines[3]), "VOLUME: %3d%%", cfg->volume);
-    if (g_live) snprintf(lines[4], sizeof(lines[4]), "AIRMOUSE: %s",
+    if (xreal_game == GAME_H264 && getenv("XREAL_STEAM_MENU"))
+        snprintf(lines[4], sizeof(lines[4]), "SWITCH HOST / RE-PAIR");
+    else if (g_live) snprintf(lines[4], sizeof(lines[4]), "AIRMOUSE: %s",
                          g_airmouse == 2 ? "AUTO-HIDE" : g_airmouse ? "ON" : "OFF");
     else if (cfg->seek_step >= 60) snprintf(lines[4], sizeof(lines[4]), "SEEK STEP: %d min", cfg->seek_step / 60);
     else snprintf(lines[4], sizeof(lines[4]), "SEEK STEP: %ds", cfg->seek_step);
@@ -1429,7 +1446,8 @@ static void toggle_menu(struct btn_state *b, const char *button) {
     b->menu_open = !b->menu_open;
     if (b->menu_open) {
         b->menu_intro = intro_button_available(b);
-        b->menu_cursor = b->menu_intro ? 9 : 0;
+        b->menu_cursor = (xreal_game == GAME_H264 && getenv("XREAL_STEAM_MENU")) ? 4 :
+                         (b->menu_intro ? 9 : 0);
     }
     b->menu_activity_us = now_us();
     b->menu_edit_vol = 0;
@@ -1440,7 +1458,11 @@ static void toggle_menu(struct btn_state *b, const char *button) {
 
 static void handle_single_mode_tap(struct btn_state *b) {
     int count = menu_item_count(b);
-    if (count == MENU_ITEMS_INTRO && b->menu_cursor == 9) {
+    if (b->menu_cursor == 4 && xreal_game == GAME_H264 && getenv("XREAL_STEAM_MENU")) {
+        pid_t parent = getppid();
+        if (parent > 1) kill(parent, SIGUSR1);
+        g_quit = 1;
+    } else if (count == MENU_ITEMS_INTRO && b->menu_cursor == 9) {
         /* The intro may have ended while the menu was open: then just close the menu
          * instead of seeking back to its end. */
         if (intro_button_available(b)) {
@@ -2016,7 +2038,7 @@ static int open_video(struct video *v, const char *path, int prefer_hardware, in
     v->packet = av_packet_alloc();
     if (!v->codec || !v->packet || !v->frame ||
         avcodec_parameters_to_context(v->codec, v->stream->codecpar) < 0) return -1;
-    v->codec->thread_count = 4;
+    v->codec->thread_count = xreal_game == GAME_H264 ? 2 : 4;
     /* Frame threading, never slice threading. Measured at 1.92 GHz on the device
      * (bench, 4 threads): VP9 1080p is 25.8 ms/frame with frame threading and 140 ms
      * with slice, VP9 720p 13.6 against 25.8, H.264 1080p 23.0 against 56.8. The
@@ -3700,7 +3722,10 @@ static int ensure_decoder_memory(int width, int height) {
     return paused;
 }
 
+#include "steam_menu.h"
 int main(int argc, char **argv) {
+    if (argc >= 2 && (!strcmp(argv[1], "--steam-menu") || !strcmp(argv[1], "--steam-auto") ||
+                      !strcmp(argv[1], "--steam-pin"))) return steam_menu(argc, argv);
     printf("[t %lld] player start\n", (long long)(now_us() / 1000));
     load_config();
     xreal_audio_set_delay_ms(g_cfg.audio_delay_ms);

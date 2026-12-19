@@ -178,6 +178,10 @@ static int start_decoder(struct xreal_vdec *d) {
         if (vdbg_on()) { printf("[vdbg] start rc=%d %dx%d q=%d refs=%d\n", rc, d->width, d->height, queued_frames, references); fflush(stdout); }
         if (rc != 0) return -1;
     }
+    if (xreal_game == GAME_H264) {
+        int (*preview)(int, int) = dlsym(RTLD_DEFAULT, "AR_MPI_VDEC_SetDisplayMode");
+        if (preview) printf("[game] VDEC preview rc=%d\n", preview(0, 1));
+    }
     d->active = 1;
     return 0;
 }
@@ -589,13 +593,17 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
         /* A still screen sends no packets for a long time: waiting on the network is fine.
          * Only a full queue with no picture for 5 s is a real decoder failure. */
         int idle = 0, stuck = 0;
-        /* Game: a blocking read here waits for the next frame from the PC (one frame
-         * interval) while the picture just sent may already be decoded. Feed the next
-         * frame as soon as it has arrived, and until then keep polling for the picture. */
+        /* Keep polling decoded pictures while the next access unit arrives. */
         int game_poll = game_input_can_poll(format);
         int64_t wait_from = vdec_now_us();
+        int limit = xreal_game == GAME_H264 ? VDEC_MAX_PENDING : 8;
         while (d->live && (rc != 0 || !hw.metadata) && !d->eof && !d->stop_thread) {
-            if (d->pending < 8 && ++idle >= d->live_idle) {
+            if (xreal_game == GAME_H264 && d->live_zero) {
+                pthread_mutex_lock(&d->lock);
+                release_requested(d);
+                pthread_mutex_unlock(&d->lock);
+            }
+            if (d->pending < limit && ++idle >= d->live_idle) {
                 int64_t t0 = vdec_now_us();
                 int sent;
                 if (game_poll && t0 - wait_from < GAME_PICTURE_WAIT_US) {
@@ -619,8 +627,8 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
                 }
             } else {
                 usleep(1000);
-                if (d->pending >= 8 && ++stuck > 5000) {
-                    printf("[vdec] live: no picture for 5 s with %d packets queued (rc=%d)\n", d->pending, rc);
+                if (d->pending >= limit && ++stuck > (xreal_game == GAME_H264 ? 200 : 5000)) {
+                    printf("[vdec] live: no picture with %d packets queued (rc=%d)\n", d->pending, rc);
                     fflush(stdout);
                     break;
                 }
@@ -904,6 +912,12 @@ int xreal_vdec_wait(struct xreal_vdec *d, int timeout_ms) {
     until.tv_sec += until.tv_nsec / 1000000000L;
     until.tv_nsec %= 1000000000L;
     pthread_mutex_lock(&d->lock);
+    /* The game has already converted this surface to RGB. Keeping it
+     * until the next picture arrives can exhaust the decoder pool. */
+    if (xreal_game == GAME_H264 && d->live_zero) {
+        release_current_slot(d);
+        pthread_cond_broadcast(&d->cond);
+    }
     while (d->ready_count == 0 && !d->thread_eof && !d->thread_err) {
         if (pthread_cond_timedwait(&d->cond, &d->lock, &until) != 0) break;
     }

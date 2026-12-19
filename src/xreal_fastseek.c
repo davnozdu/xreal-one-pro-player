@@ -4,6 +4,7 @@
 #include <string.h>
 #include <sys/select.h>
 #include <unistd.h>
+#include "xreal_stream_io.h"
 // Only the get_pic wait on the tested XREAL codec build. Keep all other waits
 // unchanged.
 int select(int n, fd_set *r, fd_set *w, fd_set *e, struct timeval *tv) {
@@ -14,7 +15,7 @@ int select(int n, fd_set *r, fd_set *w, fd_set *e, struct timeval *tv) {
       (uintptr_t)pc - (uintptr_t)info.dli_fbase == 0x2ffdc &&
       strstr(info.dli_fname, "libxrlinux_codec.so")) {
     tv->tv_sec = 0;
-    tv->tv_usec = 40000;
+    tv->tv_usec = xreal_game == GAME_H264 ? 3000 : 40000;
   }
   return real(n, r, w, e, tv);
 }

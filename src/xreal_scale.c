@@ -572,28 +572,52 @@ static struct xreal_scale *make_scale(int width, int out_width) {
     return s;
 }
 
-int xreal_scale_plane(struct xreal_scale **scaler, const uint8_t *source, int stride,
-                      int source_width, int source_height, uint8_t *destination,
-                      int width, int height) {
-    if (source_width < 32 || source_width > width || source_height > height || width % 16) {
-        return 0;
+int xreal_scale_plane_strided(struct xreal_scale **scaler, const uint8_t *source, int stride,
+                              int source_width, int source_height, uint8_t *destination,
+                              int dst_stride, int width, int height) {
+    if (!source || !destination || stride < source_width || dst_stride < width ||
+        source_width <= 0 || source_height <= 0 || width <= 0 || height <= 0) return 0;
+    if (source_width == width && source_height == height) {
+        if (stride == width && dst_stride == width) memcpy(destination, source, (size_t)width * height);
+        else for (int row = 0; row < height; row++)
+            memcpy(destination + (size_t)row * dst_stride, source + (size_t)row * stride, (size_t)width);
+        return 1;
     }
+    if (source_width < 32 || source_width > 1920 || source_width > width * 4 || width % 16) return 0;
     if (!*scaler || (*scaler)->width != source_width || (*scaler)->output_width != width) {
         xreal_scale_free(*scaler);
         *scaler = make_scale(source_width, width);
         if (!*scaler) return 0;
     }
     for (int row = 0; row < height; row++) {
-        const uint8_t *line = source + (row * source_height / height) * stride;
+        const uint8_t *line = source + (size_t)(row * source_height / height) * stride;
+        uint8_t narrow[64] = {0};
+        if ((*scaler)->downscale && source_width < 64) {
+            memcpy(narrow,line,(size_t)source_width);
+            line=narrow;
+        }
+        uint8_t *out = destination + (size_t)row * dst_stride;
         for (int g = 0; g < width / 16; g++) {
             const struct pixel_group *group = &(*scaler)->groups[g];
-            uint8x16_t bytes = vld1q_u8(line + group->luma_base);
-            vst1q_u8(destination, vrhaddq_u8(vqtbl1q_u8(bytes, group->luma_idx0),
-                                             vqtbl1q_u8(bytes, group->luma_idx1)));
-            destination += 16;
+            const uint8_t *p = line + group->luma_base;
+            uint8x16_t a, b;
+            if ((*scaler)->downscale) {
+                uint8x16x4_t bytes = {{vld1q_u8(p),vld1q_u8(p+16),vld1q_u8(p+32),vld1q_u8(p+48)}};
+                a=vqtbl4q_u8(bytes,group->luma_idx0);b=vqtbl4q_u8(bytes,group->luma_idx1);
+            } else {
+                uint8x16_t bytes=vld1q_u8(p);
+                a=vqtbl1q_u8(bytes,group->luma_idx0);b=vqtbl1q_u8(bytes,group->luma_idx1);
+            }
+            vst1q_u8(out+g*16,vrhaddq_u8(a,b));
         }
     }
     return 1;
+}
+int xreal_scale_plane(struct xreal_scale **scaler, const uint8_t *source, int stride,
+                      int source_width, int source_height, uint8_t *destination,
+                      int width, int height) {
+    return xreal_scale_plane_strided(scaler,source,stride,source_width,source_height,
+                                     destination,width,width,height);
 }
 
 static int run_scale_job_ex(struct xreal_scale **scaler, const AVFrame *f, uint8_t *pixels,

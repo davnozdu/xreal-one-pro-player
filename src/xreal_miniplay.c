@@ -116,6 +116,7 @@ struct display {
     int (*draw_yuv)(const void *, uint32_t);
     int (*configure_yuv)(const uint32_t *);
     int yuv_configured;
+    int compositor_yuv;
     int rgb565;
     int width, height;
     int pose_period_us;
@@ -351,7 +352,9 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
             return -1;
         }
         d->yuv_configured = 1;
-        puts("Firmware YUV output ready: 1920x1080");
+        int (*comp_active)(void) = dlsym(RTLD_DEFAULT, "xreal_comp_active");
+        d->compositor_yuv = comp_active && comp_active();
+        printf("%s YUV output ready: 1920x1080\n", d->compositor_yuv ? "Compositor" : "Firmware");
         fflush(stdout);
         return 0;
     }
@@ -2245,18 +2248,30 @@ static int stereo_disparity_px(int distance_cm) {
 static int prepare_video(struct video *v, struct display *d, struct video_image *image) {
     AVFrame *f = v->frame;
     if (d->planar) {
-        if (f->format != AV_PIX_FMT_YUV420P ||
-            !xreal_scale_plane(&v->fast_scaler, f->data[0], f->linesize[0],
-                               f->width, f->height, d->planar, OLED_WIDTH, OLED_HEIGHT) ||
-            !xreal_scale_plane(&v->chroma_scaler, f->data[1], f->linesize[1],
-                               (f->width + 1) / 2, (f->height + 1) / 2,
-                               d->planar + OLED_PIXELS, OLED_WIDTH / 2, OLED_HEIGHT / 2) ||
-            !xreal_scale_plane(&v->chroma_scaler, f->data[2], f->linesize[2],
-                               (f->width + 1) / 2, (f->height + 1) / 2,
-                               d->planar + OLED_PIXELS * 5 / 4, OLED_WIDTH / 2, OLED_HEIGHT / 2)) {
-            puts("Direct YUV output requires YUV420P video up to 1920x1080");
-            return -1;
+        int vw=d->width,vh=d->height;
+        if (!xreal_game) screen_size(d,&vw,&vh);
+        compute_fit_rect(f->width,f->height,vw,vh,g_stretch,
+                         &image->x,&image->y,&image->width,&image->height);
+        image->x=((image->x+(d->width-vw)/2)&~1);
+        image->y=((image->y+(d->height-vh)/2)&~1);
+        image->width &= ~15; image->height &= ~1;
+        if (image->width < 64 || image->height < 36) return -1;
+        /* Clear borders and old overlays; video samples stay in their original
+         * YUV representation instead of passing through 16-bit RGB. */
+        if (image->width != OLED_WIDTH || image->height != OLED_HEIGHT) {
+            memset(d->planar,(f->color_range == AVCOL_RANGE_JPEG || f->format == AV_PIX_FMT_YUVJ420P) ? 0 : 16,OLED_PIXELS);
+            memset(d->planar+OLED_PIXELS,128,OLED_PIXELS/2);
         }
+        uint8_t *y=d->planar+(size_t)image->y*OLED_WIDTH+image->x;
+        uint8_t *u=d->planar+OLED_PIXELS+(size_t)(image->y/2)*(OLED_WIDTH/2)+image->x/2;
+        uint8_t *v_plane=u+OLED_PIXELS/4;
+        if ((f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P) ||
+            !xreal_scale_plane_strided(&v->fast_scaler,f->data[0],f->linesize[0],f->width,f->height,
+                                       y,OLED_WIDTH,image->width,image->height) ||
+            !xreal_scale_plane_strided(&v->chroma_scaler,f->data[1],f->linesize[1],(f->width+1)/2,(f->height+1)/2,
+                                       u,OLED_WIDTH/2,image->width/2,image->height/2) ||
+            !xreal_scale_plane_strided(&v->chroma_scaler,f->data[2],f->linesize[2],(f->width+1)/2,(f->height+1)/2,
+                                       v_plane,OLED_WIDTH/2,image->width/2,image->height/2)) return -1;
         return 0;
     }
 
@@ -3293,7 +3308,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     int present_stride = 1;
     double src_fps = fps.num > 0 && fps.den > 0 ? (double)fps.num / (double)fps.den : 0;
     /* Keep the live stream path's low-latency every-frame presentation intact. */
-    if (!g_live && src_fps > 34.0) present_stride = 2;
+    if (!g_live && !d->compositor_yuv && src_fps > 34.0) present_stride = 2;
     const char *stride_env = getenv("XREAL_PRESENT_STRIDE");
     if (!g_live && stride_env && *stride_env) {
         int s = atoi(stride_env);
@@ -3931,6 +3946,13 @@ int main(int argc, char **argv) {
     /* The hardware decoder allocates its frames from the same MMZ only after the
      * first packets: four 1080p display buffers left too little even for 576p. */
     int reserve_mmz = stream_control >= 0 || (!demo && video.hardware_decoder);
+    if (!native_yuv && !demo && video.frame && video.frame->width >= 64 && video.frame->width <= OLED_WIDTH &&
+        video.frame->height >= 72 && video.frame->height <= OLED_HEIGHT &&
+        (video.frame->format == AV_PIX_FMT_YUV420P || video.frame->format == AV_PIX_FMT_YUVJ420P)) {
+        int (*comp_active)(void) = dlsym(RTLD_DEFAULT,"xreal_comp_active");
+        const char *opt=getenv("XREAL_NATIVE_YUV");
+        native_yuv=comp_active && comp_active() && !(opt && opt[0]=='0');
+    }
     if (open_display(&display, native_yuv && !demo, req_w, req_h, reserve_mmz) != 0) goto cleanup;
 
     btn.fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);

@@ -178,7 +178,7 @@ struct player_config {
     int rgb565;      /* 1 = 4-buffer RGB565 (default), 0 = ARGB8888 */
     int dof_mode;    /* 0 = OFF, 1 = FOLLOW (Smooth), 2 = ANCHOR */
     int screen_pct;  /* 80, 90, 95, 100: Pilot canvas size factor, every 3DoF mode */
-    int distance_cm; /* virtual screen depth, 100-1000 cm (Pilot 1-10 m, default 4 m) */
+    int distance_cm; /* virtual screen depth, 200-600 cm as clamped below (Pilot 1-10 m) */
     int screen_width_cm; /* physical width of the virtual screen */
     int hfov_deg;    /* horizontal field of view of the display, for projection */
     int audio_boost; /* 0..4 = +0, +3, +6, +9, +12 dB (soft-limited) */
@@ -388,6 +388,15 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
     int vo_scale = g_vo_scale && can_vo_scale && req_w > 1 && req_h > 1 &&
                    req_w <= OLED_WIDTH && req_h <= OLED_HEIGHT &&
                    (req_w < OLED_WIDTH || req_h < OLED_HEIGHT);
+    /* An RGB565 frame gets a 128-byte aligned plane stride (see alloc), while drawing and
+     * the pool block size use width * bpp. Only widths where the two agree are safe: for
+     * others (720, 854 px ...) the picture would shear and the VO would read past the
+     * buffer, so keep the full-size CPU-scaled path. */
+    if (vo_scale && g_rgb565 && ((((req_w + 1) & ~1) * 2) & 127) != 0) {
+        printf("VO scaler: %dx%d needs a padded stride, using the full-size buffer\n", req_w, req_h);
+        fflush(stdout);
+        vo_scale = 0;
+    }
     d->width = vo_scale ? ((req_w + 1) & ~1) : OLED_WIDTH;
     d->height = vo_scale ? ((req_h + 1) & ~1) : OLED_HEIGHT;
     if (vo_scale) {
@@ -1274,6 +1283,7 @@ struct btn_state {
     int menu_open;
     int64_t menu_activity_us;   /* last key press while the menu was open */
     int menu_cursor;
+    int menu_intro;   /* layout fixed while the menu is open: SKIP INTRO row present */
     int64_t intro_start_ms;
     int64_t intro_end_ms;
     int64_t position_ms;
@@ -1292,7 +1302,10 @@ static int intro_button_available(const struct btn_state *b) {
 }
 
 static int menu_item_count(const struct btn_state *b) {
-    return MENU_ITEMS + (intro_button_available(b) ? 1 : 0);
+    /* While the menu is open its rows must not shift: if the intro ends under an open
+     * menu, the SKIP INTRO row (index 9) would otherwise turn into EXIT PLAYER. */
+    int intro = b->menu_open ? b->menu_intro : intro_button_available(b);
+    return MENU_ITEMS + (intro ? 1 : 0);
 }
 
 static int step_seek_value(int cur, int dir) {
@@ -1414,7 +1427,10 @@ static void toggle_pause(struct btn_state *b) {
 
 static void toggle_menu(struct btn_state *b, const char *button) {
     b->menu_open = !b->menu_open;
-    if (b->menu_open) b->menu_cursor = intro_button_available(b) ? 9 : 0;
+    if (b->menu_open) {
+        b->menu_intro = intro_button_available(b);
+        b->menu_cursor = b->menu_intro ? 9 : 0;
+    }
     b->menu_activity_us = now_us();
     b->menu_edit_vol = 0;
     b->ui_dirty = 1;
@@ -1425,11 +1441,15 @@ static void toggle_menu(struct btn_state *b, const char *button) {
 static void handle_single_mode_tap(struct btn_state *b) {
     int count = menu_item_count(b);
     if (count == MENU_ITEMS_INTRO && b->menu_cursor == 9) {
-        b->seek_absolute_us = b->intro_end_ms * 1000;
-        b->seek_delta = 0;
+        /* The intro may have ended while the menu was open: then just close the menu
+         * instead of seeking back to its end. */
+        if (intro_button_available(b)) {
+            b->seek_absolute_us = b->intro_end_ms * 1000;
+            b->seek_delta = 0;
+            b->seek_notice = 2;
+        }
         b->menu_open = 0;
         b->menu_edit_vol = 0;
-        b->seek_notice = 2;
     } else if (b->menu_cursor == 1) {
         xreal_imu_recenter(g_imu);
         g_audio_pose_reset = 1;
@@ -1765,13 +1785,9 @@ static void poll_buttons(struct btn_state *b) {
         int taps = b->mode_taps;
         b->mode_taps = 0;
         b->mode_tap_deadline = 0;
-        if (taps >= 6) {
-            puts("[btn] 6x X: rebooting glasses");
-            fflush(stdout);
-            execl("/bin/busybox", "busybox", "reboot", (char *)NULL);
-            execl("/sbin/reboot", "reboot", (char *)NULL);
-            kill(1, SIGTERM);
-        } else if (taps == 1) {
+        /* No 6x X reboot here: a third tap is handled on release, so the count never
+         * passes 3. The launcher reboots the glasses on a 3 s X hold instead. */
+        if (taps == 1) {
             if (b->menu_open) handle_single_mode_tap(b);
             else if (g_airmouse && g_cursor_hidden) airmouse_show(b);   /* show, do not click */
             else if (g_airmouse) {
@@ -1803,7 +1819,8 @@ static void poll_buttons(struct btn_state *b) {
         if (!b->paused || b->menu_open || g_live || now - b->hold_seek_start_us > 20000000LL) b->hold_seek_dir = 0;
         else if (now >= b->hold_seek_next_us) hold_seek_step(b, now);
     }
-    if ((b->mode_down_us > 0 && !b->mode_chord && (now - b->mode_down_us) >= 1200000LL) ||
+    /* With AirMouse a long X hold recentres the cursor on release; quitting is ALT-hold only. */
+    if ((b->mode_down_us > 0 && !b->mode_chord && !g_airmouse && (now - b->mode_down_us) >= 1200000LL) ||
         (b->alt_down_us > 0 && (now - b->alt_down_us) >= 1200000LL)) {
         printf("[btn] long-press quit\n");
         fflush(stdout);
@@ -3053,7 +3070,9 @@ static void poll_peek(struct playback *p, int64_t now) {
         fflush(stdout);
         if (g_cfg.peek && count == 2 && side == 'L' && !p->prox_off) peek_set(p, !p->peek);
     }
-    if (p->peek && p->peek_paused && !p->buttons->paused) {
+    /* Not only when the peek paused the film itself: if the film was already paused
+     * when the peek started, resuming it must bring the picture back too. */
+    if (p->peek && !g_live && !p->buttons->paused) {
         p->peek_paused = 0;
         peek_set(p, 0);
     }
@@ -3583,7 +3602,13 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         return -1;
     }
 
-    if (!g_quit && shown == 1 && !dropped && p->audio.control < 0) {
+    /* A still picture (JPG/PNG): one frame and no sound. The audio worker is started
+     * for every file and no longer reports whether the file has audio, so ask the
+     * container itself; otherwise a photo closed right after its first frame. */
+    int no_audio = p->audio.control < 0 ||
+                   (!g_audio_url && v->format &&
+                    av_find_best_stream(v->format, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0) < 0);
+    if (!g_quit && shown == 1 && !dropped && no_audio) {
         if (!p->end_us) p->end_us = now_us() + 15 * (int64_t)AV_TIME_BASE;
         p->buttons->seek_delta = 0;
         (void)wait_for_position(p, INT64_MAX);

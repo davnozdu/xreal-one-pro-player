@@ -196,7 +196,7 @@ static struct player_config g_cfg = {
     .volume = 80, .seek_step = 10, .updown_mode = 1, .stretch = 0, .rgb565 = 1,
     .dof_mode = XREAL_DOF_OFF, .screen_pct = 100,
     .distance_cm = 200, .screen_width_cm = 140, .hfov_deg = 50,
-    .prox_screen_s = 8, .prox_pause_s = 1, .peek = 1,
+    .prox_screen_s = 15, .prox_pause_s = 1, .peek = 1,
 };
 
 static struct xreal_imu *g_imu = NULL;
@@ -326,7 +326,7 @@ static void save_config(void) {
 }
 
 static int (*g_disp_set_screen)(int) = NULL;
-static int (*g_disp_set_lum)(int) = NULL;
+static int __attribute__((unused)) (*g_disp_set_lum)(int) = NULL;
 /* Kept so the eye layers can be brought back after the power-save that the
  * proximity sensor triggers: NRDisplaySetScreenEnableBsp(1) powers the panel up
  * but leaves the second eye's VO channel disabled, so that eye stays black. */

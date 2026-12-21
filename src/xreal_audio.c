@@ -614,7 +614,7 @@ static int refill_pcm(struct xreal_audio *a) {
     if (a->pcm_end < 0) return -1;
     if (spatial || channels == 8) {
         spatial_render(&a->spatial, (int32_t *)a->pcm, a->pcm_end, channels,
-                       mode == AUDIO_HEAD && a->use_sink ? (control >> 2) - 180 : 0);
+                       mode == AUDIO_HEAD && a->use_sink ? (control >> 2) - 180 : 0, mode == AUDIO_3D && channels == 2);
     } else if (a->spatial.ready) {
         memset(&a->spatial, 0, sizeof(a->spatial));
     }

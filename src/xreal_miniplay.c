@@ -175,7 +175,8 @@ static int audio_volume(const struct xreal_audio_worker *w, int volume) {
 }
 static int g_rgb565 = 1;
 
-#define CONFIG_PATH "/usrdata/xreal_miniplay.conf"
+/* XREAL_MINIPLAY_CONF: trial runs without touching the saved settings */
+#define CONFIG_PATH (getenv("XREAL_MINIPLAY_CONF") ? getenv("XREAL_MINIPLAY_CONF") : "/usrdata/xreal_miniplay.conf")
 
 struct player_config {
     int volume;      /* 0..100 */
@@ -2003,6 +2004,9 @@ static int ten_bit_video(const AVCodecParameters *params) {
         (params->codec_id == AV_CODEC_ID_HEVC && params->profile == FF_PROFILE_HEVC_MAIN_10);
 }
 
+static void ask_decoder_size(int film_w, int film_h, int *w, int *h);
+static int depth3d_enabled(void);
+
 static int open_video(struct video *v, const char *path, int prefer_hardware, int reorder_depth,
                       int *stream_retry, struct xreal_audio_worker *audio_sink, int audio_track) {
     v->audio_stream_index = -1;
@@ -2084,6 +2088,10 @@ static int open_video(struct video *v, const char *path, int prefer_hardware, in
     pthread_mutex_init(&v->sw.lock, NULL);
     pthread_cond_init(&v->sw.wake, NULL);
     if (prefer_hardware) {
+        if (!g_live) {
+            int w, h;
+            ask_decoder_size(v->stream->codecpar->width, v->stream->codecpar->height, &w, &h);
+        }
         v->hardware_decoder = xreal_vdec_open(v->stream, reorder_depth);
         if (v->hardware_decoder) {
             if (v->audio_sink && v->audio_stream_index >= 0)
@@ -2311,13 +2319,44 @@ static int stereo_disparity_px(int distance_cm) {
     return (int)(80.06 / depth_m + 0.5);
 }
 
+/* Size of the film itself: a picture the decoder already reduced has rounded sides. */
+static void film_size(const struct video *v, int *w, int *h) {
+    int own = v->hardware_decoder && !g_live && v->stream;
+    *w = own ? v->stream->codecpar->width : v->frame->width;
+    *h = own ? v->stream->codecpar->height : v->frame->height;
+}
+
+/* Picture size on the panel at the present DISTANCE; tells the decoder to deliver it. */
+static void ask_decoder_size(int film_w, int film_h, int *w, int *h) {
+    struct display panel = {.width = OLED_WIDTH, .height = OLED_HEIGHT};
+    int vw, vh, x, y;
+    screen_size(&panel, &vw, &vh);
+    compute_fit_rect(film_w, film_h, vw, vh, g_stretch, &x, &y, w, h);
+    *w &= ~15;
+    *h &= ~1;
+    /* Depth 3D leaves no memory for the full restart that undoes the reduction. */
+    if (depth3d_enabled()) xreal_vdec_set_output(0, 0);
+    else xreal_vdec_set_output(*w, *h);
+}
+
+/* The screen came closer than the decoder's reduced pictures allow: read them again. */
+static int decoder_size_too_small(const struct video *v) {
+    if (g_live || !v->hardware_decoder || !v->stream || !v->frame || v->frame->width <= 0) return 0;
+    int film_w = v->stream->codecpar->width, film_h = v->stream->codecpar->height, w, h;
+    if (v->frame->width >= film_w) return 0;
+    ask_decoder_size(film_w, film_h, &w, &h);
+    return w > v->frame->width;
+}
+
 static int prepare_video(struct video *v, struct display *d, struct video_image *image) {
     AVFrame *f = v->frame;
+    int film_w, film_h;
+    film_size(v, &film_w, &film_h);
     if (d->planar) {
         d->prepared_i420 = d->last_i420 = 0;
         int vw=d->width,vh=d->height;
         if (!xreal_game) screen_size(d,&vw,&vh);
-        compute_fit_rect(f->width,f->height,vw,vh,g_stretch,
+        compute_fit_rect(film_w,film_h,vw,vh,g_stretch,
                          &image->x,&image->y,&image->width,&image->height);
         image->x=((image->x+(d->width-vw)/2)&~1);
         image->y=((image->y+(d->height-vh)/2)&~1);
@@ -2354,7 +2393,7 @@ static int prepare_video(struct video *v, struct display *d, struct video_image 
 
     int virt_w = d->width, virt_h = d->height;
     if (!xreal_game) screen_size(d, &virt_w, &virt_h);
-    compute_fit_rect(f->width, f->height, virt_w, virt_h, g_stretch,
+    compute_fit_rect(film_w, film_h, virt_w, virt_h, g_stretch,
                      &image->x, &image->y, &image->width, &image->height);
     image->x += (d->width - virt_w) / 2;
     image->y += (d->height - virt_h) / 2;
@@ -3527,6 +3566,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     int64_t dt_min = INT64_MAX, dt_max = 0, dt_sum = 0;
     int dt_count = 0, dt_spikes = 0;
     int shown = 0, dropped = 0, present_index = 0;
+    int resharpen = 0;   /* the menu was open: DISTANCE may have changed */
     int result = 0, image_index = 0, paused_seek = 0, sync_stream_seek = 0, seek_notice = 0;
 
     while (!g_quit && (!p->end_us || now_us() < p->end_us)) {
@@ -3534,6 +3574,13 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             p->buttons->seek_delta = 0;
             p->buttons->seek_absolute_us = -1;
             p->buttons->seek_notice = 0;
+        }
+        /* once per menu visit: a stream that cannot seek stays as it is */
+        if (p->buttons->menu_open) resharpen = 1;
+        else if (resharpen) {
+            resharpen = 0;
+            if (p->have_frame && !p->buttons->seek_delta && p->buttons->seek_absolute_us < 0 &&
+                last_pts >= 0 && decoder_size_too_small(v)) p->buttons->seek_absolute_us = last_pts;
         }
         if (p->buttons->seek_delta || p->buttons->seek_absolute_us >= 0) {
             /* Coalesce rapid multi-tap seeks (~140 ms window) so multiple taps perform
@@ -3567,6 +3614,10 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             if (p->shared_audio && audio_update(&p->audio, now_us() - at, 1, -1) != 0)
                 return -1;
             v->prefetched = 0;
+            if (v->hardware_decoder && !g_live) {
+                int w, h;
+                ask_decoder_size(v->stream->codecpar->width, v->stream->codecpar->height, &w, &h);
+            }
             if (v->hardware_decoder) xreal_vdec_prepare_seek(v->hardware_decoder);
             else sw_stop(v);   /* the worker owns the codec and the format context */
             /* Fast keyframe seek: forward interactive seeks use flag=0 (next keyframe >= target)
@@ -3821,8 +3872,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         if (!p->have_frame) { printf("[t %lld] first picture on screen\n", (long long)(now_us() / 1000)); fflush(stdout); }
         p->have_frame = 1;
         p->stream_position = pts >= 0 ? pts : 0;
-        p->stream_width = v->frame->width;
-        p->stream_height = v->frame->height;
+        film_size(v, &p->stream_width, &p->stream_height);
         report_stream(p, p->paused_at_us ? STREAM_PAUSED : STREAM_PLAYING, submitted_at);
         shown++;
     }
@@ -4193,7 +4243,8 @@ int main(int argc, char **argv) {
     /* Software decoding has no picture yet: go by the stream header. Without this it took
      * the YUV -> RGB565 -> YUV detour, ~50 ms per picture instead of ~5. */
     int decoded = !demo && video.prefetched > 0 && video.frame;
-    int yuv_w = decoded ? video.frame->width : req_w, yuv_h = decoded ? video.frame->height : req_h;
+    int yuv_w = req_w, yuv_h = req_h;
+    if (decoded) film_size(&video, &yuv_w, &yuv_h);
     int yuv_fmt = demo || !video.stream ? AV_PIX_FMT_NONE : decoded ? video.frame->format : video.stream->codecpar->format;
     if (!native_yuv && !demo && yuv_w >= 64 && yuv_w <= OLED_WIDTH && yuv_h >= 72 && yuv_h <= OLED_HEIGHT &&
         (yuv_fmt == AV_PIX_FMT_YUV420P || yuv_fmt == AV_PIX_FMT_YUVJ420P)) {

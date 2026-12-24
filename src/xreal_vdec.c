@@ -72,6 +72,7 @@ struct vdec_slot {
     uint8_t *y, *u, *v;      /* own copy buffers */
     uint8_t *py, *pu, *pv;   /* planes to show: own buffers, or the decoder's (held) */
     int sy, suv;             /* their strides */
+    int w, h;                /* picture size: smaller than the film when the decoder scaled it */
     int in_use;
     int held, release_req;   /* live zero-copy: decoder frame kept until the picture is shown */
     int scanout_layout;
@@ -97,6 +98,8 @@ struct xreal_vdec {
     int ready_q[VDEC_READY_CAP];
     int q_count, reorder_depth, ready_head, ready_tail, ready_count, current_slot;
     int active, fps, width, height, bitrate, pending, max_pending, eof, pts_logged, live, level;
+    int coded_w, coded_h;   /* with the rows the stream crops away: 1088 for 1080 */
+    int out_w, out_h;       /* visible part of a scaled picture, 0 = not scaled */
     int vendor_codec;   /* 1 = H.264, 2 = HEVC in the vendor API */
     const char *codec_name;
     int hevc_pictures, hevc_state;   /* DPB size from the SPS; HEVC_* feeding state */
@@ -162,6 +165,57 @@ static int env_int(const char *name, int fallback) {
     return v && *v ? (int)strtol(v, NULL, 10) : fallback;
 }
 
+/* The decoder can write its pictures smaller than the film (VPU command DEC_SET_SCALER_INFO):
+ * the reduction for DISTANCE then costs no CPU. Words 5 and 6 of the channel parameters are
+ * the output size, 0 = as coded. The driver reads them with the stream headers, so a new size
+ * takes effect at a start or a seek; until then the CPU scales what comes. */
+static int g_out_w, g_out_h;
+
+void xreal_vdec_set_output(int width, int height) {
+    g_out_w = width;
+    g_out_h = height;
+}
+
+/* The size the decoder can deliver for the wanted one; 0 = as coded. */
+static void output_size(const struct xreal_vdec *d, int *width, int *height) {
+    int w = g_out_w & ~15, h = g_out_h & ~1;
+    /* Up to 1/4 was measured; 1/8 comes back unscaled. */
+    if (d->live || !env_int("XREAL_VDEC_SCALE", 1) || w < 64 || h < 36 || w >= d->width || h >= d->height ||
+        w * 4 < d->width || h * 4 < d->height || d->coded_w != d->width ||
+        d->coded_h < d->height || d->coded_h > d->height + 64) w = h = 0;
+    *width = w;
+    *height = h;
+}
+
+static void apply_output(struct xreal_vdec *d) {
+    int w, h;
+    output_size(d, &w, &h);
+    if (!w) return;   /* the driver has no way to switch the scaler off: see xreal_vdec_reset */
+    int (*get)(int, uint32_t *) = dlsym(RTLD_DEFAULT, "AR_MPI_VDEC_GetChnParam");
+    int (*set)(int, const uint32_t *) = dlsym(RTLD_DEFAULT, "AR_MPI_VDEC_SetChnParam");
+    if (!get || !set) return;
+    /* The scaler takes all coded rows. Ask for as many more rows as the stream hides and
+     * leave them out when the picture is read. */
+    int rows = (int)(((int64_t)h * d->coded_h + d->height / 2) / d->height + 1) & ~1;
+    uint32_t param[64] = {0};
+    if (get(0, param) != 0 || param[0] != (d->vendor_codec == 2 ? 265u : 96u)) return;
+    if (param[5] != (uint32_t)w || param[6] != (uint32_t)rows) {
+        param[5] = (uint32_t)w;
+        param[6] = (uint32_t)rows;
+        int rc = set(0, param);
+        if (rc != 0) {
+            printf("[vdec] output size refused: %x\n", (unsigned)rc);
+            fflush(stdout);
+            return;
+        }
+    }
+    if (d->out_w == w && d->out_h == h) return;
+    d->out_w = w;
+    d->out_h = h;
+    printf("[vdec] output %dx%d (%d rows)\n", w, h, rows);
+    fflush(stdout);
+}
+
 static int start_decoder(struct xreal_vdec *d) {
     int profile = env_int("XREAL_VDEC_PROFILE", d->vendor_codec == 2 ? 1 : 3);
     int high_res = (d->width * d->height) > (1280 * 720);
@@ -212,6 +266,8 @@ static int start_decoder(struct xreal_vdec *d) {
         if (preview) printf("[game] VDEC preview rc=%d\n", preview(0, 1));
     }
     d->active = 1;
+    d->out_w = d->out_h = 0;
+    apply_output(d);
     return 0;
 }
 
@@ -344,6 +400,8 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
     d->audio_stream_index = -1;
     d->width = params->width;
     d->height = params->height;
+    d->coded_w = (d->width + 15) & ~15;
+    d->coded_h = (d->height + 15) & ~15;
     d->level = params->level;
     d->live = xreal_game || env_int("XREAL_LIVE", 0);
     d->live_aud = d->vendor_codec == 1 && env_int("XREAL_LIVE_AUD", xreal_game == GAME_H264);
@@ -393,6 +451,8 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
             goto fail;
         }
         d->hevc_pictures = sps.pictures;
+        d->coded_w = sps.width;
+        d->coded_h = sps.height;
     }
 
     void *library = dlopen("/usrdata/pilot/bin/libxrlinux_codec.so", RTLD_NOW | RTLD_GLOBAL);
@@ -726,7 +786,8 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
     int64_t t_got = vdec_now_us();
 
     const struct frame_metadata *m = hw.metadata;
-    if (m->width != (uint32_t)d->width || m->height != (uint32_t)d->height ||
+    if (m->width < 32 || m->height < 32 || m->width > (uint32_t)d->width || m->height > (uint32_t)d->height ||
+        (d->live && (m->width != (uint32_t)d->width || m->height != (uint32_t)d->height)) ||
         !m->planes[0] || !m->planes[1] || !m->planes[2] ||
         m->stride_y < m->width || m->stride_uv < (m->width + 1) / 2) {
         printf("Hardware decoder frame layout: %ux%u format=%u flags=%u stride=%u/%u planes=%d%d%d bytes=%lu\n",
@@ -817,8 +878,11 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
     }
 
     struct vdec_slot *s = &d->slots[slot_idx];
-    int uv_w = (d->width + 1) / 2;
-    int uv_h = (d->height + 1) / 2;
+    s->w = (int)m->width;
+    s->h = (int)m->height;
+    if (d->out_w && s->w == d->out_w && s->h >= d->out_h) s->h = d->out_h;
+    int uv_w = (s->w + 1) / 2;
+    int uv_h = (s->h + 1) / 2;
     s->pts = picture_timestamp(d, hw.pts);
     s->in_use = 1;
     if (d->live_zero && cached && keep_map) {
@@ -834,13 +898,13 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
         s->held = 1;
         s->release_req = 0;
     } else {
-        copy_plane(s->y, src0, d->width, (int)m->stride_y, d->height);
+        copy_plane(s->y, src0, s->w, (int)m->stride_y, s->h);
         copy_plane(s->u, src1, uv_w, (int)m->stride_uv, uv_h);
         copy_plane(s->v, src2, uv_w, (int)m->stride_uv, uv_h);
         s->py = s->y;
         s->pu = s->u;
         s->pv = s->v;
-        s->sy = d->width;
+        s->sy = s->w;
         s->suv = uv_w;
         s->held = 0;
         if (cached && !keep_map) d->munmap_cache(cached, cached_sz);
@@ -1037,8 +1101,8 @@ int xreal_vdec_next(struct xreal_vdec *d, AVFormatContext *format, AVFrame *fram
         if (d->pts_logged == 12) fflush(stdout);
     }
 
-    frame->width = d->width;
-    frame->height = d->height;
+    frame->width = s->w;
+    frame->height = s->h;
     frame->format = AV_PIX_FMT_YUV420P;
     frame->colorspace = d->stream->codecpar->color_space;
     frame->color_range = d->stream->codecpar->color_range;
@@ -1086,7 +1150,10 @@ int xreal_vdec_reset(struct xreal_vdec *d) {
     stop_worker(d);
     drain_ready(d);
     drop_maps(d);
-    int kept = !d->live && d->active && reset_channel() == 0;
+    int w, h;
+    output_size(d, &w, &h);
+    if (d->out_w && !w) printf("[vdec] output %dx%d: full restart\n", d->width, d->height);
+    int kept = !d->live && d->active && !(d->out_w && !w) && reset_channel() == 0;
     if (!kept) {
         if (d->stop(d->handle) != 0) return -1;
         d->active = 0;
@@ -1097,7 +1164,9 @@ int xreal_vdec_reset(struct xreal_vdec *d) {
     d->ahead_count = d->ahead_head = d->timestamp_count = d->input_eof = 0;
     d->pending = d->eof = 0;
     d->hevc_state = HEVC_WAIT_KEY;
-    return kept ? 0 : start_decoder(d);
+    if (!kept) return start_decoder(d);
+    apply_output(d);
+    return 0;
 }
 
 int xreal_vdec_probe(void) {

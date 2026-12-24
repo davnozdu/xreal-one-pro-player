@@ -32,6 +32,8 @@ void xreal_vdec_allow_live_drop(struct xreal_vdec *decoder, int allow);
 int xreal_vdec_skipped(const struct xreal_vdec *decoder);
 /* Live: per-picture averages since the last call (worker: network read, decoder, copy). */
 void xreal_vdec_take_stats(struct xreal_vdec *decoder, double *read_ms, double *hw_ms, double *copy_ms);
+/* Files: the size wanted from the decoder from the next start or seek on; 0 = as coded. */
+void xreal_vdec_set_output(int width, int height);
 void xreal_vdec_close(struct xreal_vdec *decoder);
 
 #endif

@@ -4,7 +4,8 @@
 #include <stdint.h>
 
 enum { GAME_OFF, GAME_H264, GAME_TS };
-extern int xreal_game;
+extern int xreal_game;       /* GAME_H264: raw Annex B, HEVC when xreal_game_hevc is set */
+extern int xreal_game_hevc;
 
 /* Pipe ABI used by the native XREAL launcher. Each record fits in PIPE_BUF. */
 enum { STREAM_PAUSE = 1, STREAM_RESUME, STREAM_SEEK, STREAM_VOLUME, STREAM_STOP, STREAM_AUDIO_MODE };
@@ -83,7 +84,7 @@ static inline int xreal_open_media(AVFormatContext **format, const char *path, i
         /* Steam already sends an AUD per frame. Read immediately instead
          * of waiting to fill the raw demuxer's fixed packet size. */
         int steam = xreal_game == GAME_H264 && getenv("XREAL_STEAM_AU");
-        input = steam ? &annex_input : av_find_input_format("h264");
+        input = steam || xreal_game_hevc ? &annex_input : av_find_input_format("h264");
         if (!input) input = &annex_input;
         /* The stream starts with SPS/PPS + IDR; a still app screen sends little after that,
          * so a big probe kept the first picture (and the sound) waiting for screen changes. */

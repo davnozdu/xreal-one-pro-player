@@ -14,7 +14,7 @@ STUBS = [
         'close', 'usleep',
         'mkdtemp', 'snprintf', 'unlink', 'rmdir', 'pipe', 'poll', 'fork', 'getpid', 'getppid', 'prctl', 'waitpid',
         'fcntl', 'flock', 'kill', '_exit', 'execl', 'execv', 'alarm', 'opendir', 'readdir', 'closedir',
-        'ioctl', 'signal', 'clock_gettime', '__errno_location', 'mmap', 'munmap',
+        'ioctl', 'syscall', 'signal', 'clock_gettime', '__errno_location', 'mmap', 'munmap',
         'getenv', 'fopen', 'fwrite', 'fclose', 'putchar', 'fprintf', 'stderr',
         'socket', 'bind', 'connect', 'setsockopt', 'access', 'send', 'recv',
         'pwrite', 'ftruncate', 'getaddrinfo', 'freeaddrinfo', 'strcspn', 'fgets', 'inet_pton', 'getsockopt', 'sleep',
@@ -22,7 +22,7 @@ STUBS = [
     ('libdl.so.2', 'GLIBC_2.17', ['dlopen', 'dlsym', 'dlerror', 'dladdr']),
     ('libm.so.6', 'GLIBC_2.17', ['exp', 'atan2', 'tan', 'cos', 'sin', 'lround', 'sqrt', 'pow']),
     ('libpthread.so.0', 'GLIBC_2.17', [
-        'pthread_create', 'pthread_join',
+        'pthread_create', 'pthread_join', 'pthread_detach',
         'pthread_mutex_init', 'pthread_mutex_destroy', 'pthread_mutex_lock', 'pthread_mutex_unlock',
         'pthread_cond_init', 'pthread_cond_destroy', 'pthread_cond_wait', 'pthread_cond_timedwait',
         'pthread_cond_broadcast', 'pthread_condattr_init', 'pthread_condattr_destroy',
@@ -43,7 +43,7 @@ STUBS = [
     ]),
     ('libswscale.so.7', 'LIBSWSCALE_7', ['sws_getCachedContext', 'sws_scale', 'sws_freeContext']),
     ('libavutil.so.58', 'LIBAVUTIL_58', [
-        'av_frame_alloc', 'av_frame_free', 'av_dict_get', 'av_dict_set', 'av_dict_free', 'av_rescale_q', 'av_rescale_rnd', 'av_fast_malloc', 'av_free',
+        'av_frame_alloc', 'av_frame_free', 'av_dict_get', 'av_dict_set', 'av_dict_free', 'av_rescale_q', 'av_rescale_rnd', 'av_fast_malloc', 'av_mallocz', 'av_free',
     ]),
     ('libswresample.so.4', 'LIBSWRESAMPLE_4', [
         'swr_alloc_set_opts2', 'swr_init', 'swr_close', 'swr_free', 'swr_get_out_samples', 'swr_convert',

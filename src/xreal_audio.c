@@ -1,4 +1,5 @@
 #include "xreal_audio.h"
+#include "xreal_phone_audio.h"
 #include "xreal_spatial.h"
 #define XREAL_MEDIA_INPUT
 #include "xreal_stream_io.h"
@@ -11,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -61,6 +63,12 @@ struct xreal_audio {
     int audible, volume, muted, gain;
     /* continuous output through xreal_audiod (/tmp/xreal-audiod.sock), when it runs */
     int sink, sink_flush, use_sink, sink_fresh;
+    /* the same stream over the phone (xreal_phone_audio.h): sink is the phone's socket then */
+    struct xr_phone phone;
+    int on_phone, settle, phone_volume, paused;
+    int64_t due_us;                   /* when the next written sample has to be heard, from now */
+    int32_t *history;                 /* what was sent last: after a pause the phone gets it again */
+    int history_end, history_count;
     /* shared-demuxer packet pipe (HLS) */
     int pkt_fd, pipe_mode;
     uint32_t min_pkt_gen;
@@ -124,6 +132,9 @@ static void close_audio(struct xreal_audio *a) {
         rmdir(a->directory);
     }
     close_source(a);
+    free(a->history);
+    if (__atomic_load_n(&a->phone.state, __ATOMIC_ACQUIRE) == 1) return;   /* its thread still writes there */
+    xr_phone_cancel(&a->phone);
     free(a);
 }
 
@@ -268,6 +279,11 @@ fail:
     return result;
 }
 
+/* Headphones on the phone are 150-300 ms behind: hand the sound over this much earlier. The
+ * phone keeps it and plays every sample at its time. */
+#define PHONE_LEAD_US 800000
+#define HISTORY_SAMPLES RATE          /* 1 s, more than the lead */
+
 static int write_all(int fd, const void *buffer, size_t size);
 static int refill_pcm(struct xreal_audio *a);
 
@@ -296,12 +312,43 @@ static void sink_close(struct xreal_audio *a) {
         a->sink = -1;
     }
     a->sink_fresh = 0;
+    if (a->on_phone) {
+        a->on_phone = 0;
+        a->settle = 1;
+    }
+}
+
+/* Pause and seek: the glasses' stream is closed, the phone's stays open. It is the way the
+ * headphones' play button comes back, and the phone keeps showing the paused film. */
+static void sink_hold(struct xreal_audio *a) {
+    if (a->on_phone && xr_phone_flush(a->sink, a->paused) == 0) a->sink_fresh = 1;
+    else sink_close(a);
+}
+
+/* commands of the headphones, for the player process */
+static int *g_remote;
+
+/* returns -1 when the phone is gone */
+static int phone_listen(struct xreal_audio *a) {
+    int command = xr_phone_command(a->sink);
+    if (command > 0 && g_remote) __atomic_store_n(g_remote, command, __ATOMIC_RELEASE);
+    return command < 0 ? -1 : 0;
+}
+
+int xreal_audio_take_remote(void) {
+    return g_remote ? __atomic_exchange_n(g_remote, 0, __ATOMIC_ACQ_REL) : 0;
 }
 
 /* drop what xreal_audiod still holds (seek, pause): it starts fresh on a new connection */
 static void sink_reset(struct xreal_audio *a) {
     if (!a->use_sink) return;
+    if (a->on_phone) {
+        sink_close(a);
+        xr_phone_lost(&a->phone);
+        return;
+    }
     if (a->sink >= 0) close(a->sink);
+    a->history_count = 0;             /* the glasses play from here on */
     a->sink = sink_connect();
     a->sink_fresh = (a->sink >= 0);
     if (a->sink < 0) {
@@ -312,7 +359,13 @@ static void sink_reset(struct xreal_audio *a) {
 }
 
 /* user audio delay (player menu AUDIO DELAY): + plays the sound later, - earlier */
-static int g_audio_delay_ms;
+static int g_audio_delay_ms, g_phone_delay_ms;
+
+int xreal_audio_on_phone(void) { return xr_phone_wanted(); }
+
+void xreal_audio_set_phone_delay_ms(int ms) {
+    __atomic_store_n(&g_phone_delay_ms, ms, __ATOMIC_RELAXED);
+}
 
 void xreal_audio_set_delay_ms(int ms) {
     __atomic_store_n(&g_audio_delay_ms, ms, __ATOMIC_RELAXED);
@@ -349,13 +402,82 @@ int64_t xreal_audio_latency_us(void) {
 
 static int sink_write_silence(struct xreal_audio *a, int samples);
 
+static int phone_send(struct xreal_audio *a, const int32_t *pcm, int samples) {
+    int delay = __atomic_load_n(&g_phone_delay_ms, __ATOMIC_RELAXED);
+    if (xr_phone_pcm(a->sink, pcm, samples, a->due_us + delay * 1000LL) != 0) return -1;
+    a->due_us += (int64_t)samples * AV_TIME_BASE / RATE;
+    return 0;
+}
+
+/* everything that leaves for the current output */
+static int sink_put(struct xreal_audio *a, const int32_t *pcm, int samples) {
+    if (!a->on_phone) return write_all(a->sink, pcm, (size_t)samples * CHANNELS * sizeof(int32_t));
+    if (phone_send(a, pcm, samples) != 0) return -1;
+    if (!a->history) a->history = malloc((size_t)HISTORY_SAMPLES * CHANNELS * sizeof(int32_t));
+    for (int i = 0; a->history && i < samples; i++) {
+        memcpy(a->history + (size_t)a->history_end * CHANNELS, pcm + (size_t)i * CHANNELS,
+               CHANNELS * sizeof(int32_t));
+        a->history_end = (a->history_end + 1) % HISTORY_SAMPLES;
+        if (a->history_count < HISTORY_SAMPLES) a->history_count++;
+    }
+    return 0;
+}
+
+/* The phone dropped what it had not played yet when the film was paused. Send that part again
+ * instead of leaving a hole as long as the lead. */
+static int phone_replay(struct xreal_audio *a, int64_t lead_us) {
+    int count = lead_us > 0 ? (int)(lead_us * RATE / AV_TIME_BASE) : 0;
+    if (count > a->history_count) count = a->history_count;
+    a->due_us = lead_us - (int64_t)count * AV_TIME_BASE / RATE;
+    int at = (a->history_end + HISTORY_SAMPLES - count) % HISTORY_SAMPLES;
+    while (count > 0) {
+        int n = HISTORY_SAMPLES - at < count ? HISTORY_SAMPLES - at : count;
+        if (phone_send(a, a->history + (size_t)at * CHANNELS, n) != 0) return -1;
+        at = (at + n) % HISTORY_SAMPLES;
+        count -= n;
+    }
+    return 0;
+}
+
+/* Which output plays now. 0 = nothing to write to yet. */
+static int choose_output(struct xreal_audio *a) {
+    if (__atomic_exchange_n(&a->sink_flush, 0, __ATOMIC_ACQ_REL)) sink_hold(a);
+    int wanted = xr_phone_wanted();
+    if (a->on_phone && !wanted) sink_close(a);
+    if (a->on_phone && phone_listen(a) != 0) sink_reset(a);
+    if (!wanted) {
+        xr_phone_cancel(&a->phone);
+    } else if (!a->on_phone) {
+        int fd = xr_phone_poll(&a->phone);
+        if (fd >= 0) {
+            sink_close(a);
+            a->sink = fd;
+            a->on_phone = 1;
+            a->settle = 0;
+            a->sink_fresh = 1;
+            a->audible = 0;
+            a->phone_volume = -1;
+        } else if (fd == -2 && (a->sink < 0 || a->sink_fresh)) {   /* nothing played here yet */
+            return 0;
+        }
+    }
+    if (a->on_phone) {
+        int volume = __atomic_load_n(&a->volume, __ATOMIC_RELAXED);
+        if (volume != a->phone_volume) {      /* same feel as the glasses' own volume */
+            a->phone_volume = volume;
+            if (xr_phone_volume(a->sink, volume * volume / 10) != 0) sink_reset(a);
+        }
+    }
+    return 1;
+}
+
 static int sink_write(struct xreal_audio *a, const int32_t *pcm, int samples) {
     if ((__atomic_load_n(&a->spatial_control, __ATOMIC_RELAXED) & 3) == AUDIO_MUTE)
         return sink_write_silence(a, samples);
     int gain = __atomic_load_n(&a->gain, __ATOMIC_RELAXED);
     if (gain < 0) gain = 0;
     if (gain > 4) gain = 4;
-    if (!gain) return write_all(a->sink, pcm, (size_t)samples * CHANNELS * sizeof(int32_t));
+    if (!gain) return sink_put(a, pcm, samples);
     int32_t out[1024];
     int64_t m = g_gain_milli[gain];
     const int64_t knee = 1610612736LL;            /* 0.75 full scale: soft limit above */
@@ -372,7 +494,7 @@ static int sink_write(struct xreal_audio *a, const int32_t *pcm, int samples) {
             }
             out[i] = (int32_t)s;
         }
-        if (write_all(a->sink, out, (size_t)count * sizeof(int32_t)) != 0) return -1;
+        if (sink_put(a, out, count / CHANNELS) != 0) return -1;
         offset += count;
     }
     return 0;
@@ -384,7 +506,7 @@ static int sink_write_silence(struct xreal_audio *a, int samples) {
     static const int32_t zeros[1024];
     while (samples > 0) {
         int chunk = samples > 512 ? 512 : samples;
-        if (write_all(a->sink, zeros, (size_t)chunk * CHANNELS * sizeof(int32_t)) != 0) return -1;
+        if (sink_put(a, zeros, chunk) != 0) return -1;
         samples -= chunk;
     }
     return 0;
@@ -424,10 +546,23 @@ static int tick_stream(struct xreal_audio *a, int64_t clock_us) {
 }
 
 static int tick_stream_inner(struct xreal_audio *a, int64_t clock_us) {
-    if (a->sink < 0 || __atomic_exchange_n(&a->sink_flush, 0, __ATOMIC_ACQ_REL)) sink_reset(a);
-    if (a->sink < 0) return 0;
+    if (!choose_output(a)) return 0;
     int64_t position_us = audio_now_us() - clock_us;
-    if (a->sink_fresh) {
+    if (a->sink < 0) {
+        /* back from the phone: what it was sent early is decoded already; the glasses join in
+         * when the picture has caught up, or their stream would start with a hole */
+        if (a->settle && a->next_us - position_us > xreal_audio_latency_us()) return 0;
+        a->settle = 0;
+        sink_reset(a);
+        if (a->sink < 0) return 0;
+    }
+    if (a->sink_fresh && a->on_phone) {
+        a->sink_fresh = 0;
+        if (phone_replay(a, a->next_us - position_us) != 0) {
+            sink_reset(a);
+            return 0;
+        }
+    } else if (a->sink_fresh) {
         a->sink_fresh = 0;
         /* After pause/resume in shared-demuxer mode, next_us is already ~latency ahead of
          * position_us because the pre-pause audiod buffer was discarded. Pre-fill silence for
@@ -443,8 +578,8 @@ static int tick_stream_inner(struct xreal_audio *a, int64_t clock_us) {
             }
         }
     }
-    int64_t horizon = position_us + xreal_audio_latency_us() -
-                      (int64_t)__atomic_load_n(&g_audio_delay_ms, __ATOMIC_RELAXED) * 1000;
+    int64_t horizon = position_us + (a->on_phone ? PHONE_LEAD_US : xreal_audio_latency_us() -
+                      (int64_t)__atomic_load_n(&g_audio_delay_ms, __ATOMIC_RELAXED) * 1000);
     for (int rounds = 0; rounds < 64; rounds++) {
         if (a->pcm_read == a->pcm_end) {
             if (a->finished) return 0;
@@ -459,24 +594,28 @@ static int tick_stream_inner(struct xreal_audio *a, int64_t clock_us) {
         }
         if (a->next_us >= horizon) return 0;
         int available = a->pcm_end - a->pcm_read;
-        int64_t late_us = (xreal_game == GAME_TS ? position_us - 30000 : horizon - 150000) - a->next_us;   /* far behind: drop, stay in sync */
+        int64_t late_us = (a->on_phone ? position_us - 500000 :   /* the phone sorts out the rest */
+                           xreal_game == GAME_TS ? position_us - 30000 : horizon - 150000) - a->next_us;   /* far behind: drop, stay in sync */
         if (late_us > 0) {
             int drop = (int)(late_us * RATE / AV_TIME_BASE);
             if (drop > available) drop = available;
             if (drop < 1) drop = 1;
             a->pcm_read += drop;
+            a->history_count = 0;
             advance_audio_clock(a, drop);
             continue;
         }
         int want = (int)((horizon - a->next_us) * RATE / AV_TIME_BASE) + 1;
         int count = available < want ? available : want;
         if (count > RATE / 50) count = RATE / 50;          /* 20 ms per write */
+        a->due_us = a->next_us - (audio_now_us() - clock_us);     /* decoding above took a while */
         if (sink_write(a, (const int32_t *)(a->pcm + (size_t)a->pcm_read * CHANNELS * sizeof(int32_t)), count) != 0) {
             sink_reset(a);
             return 0;
         }
         if (!a->audible) {
-            printf("Audio streaming to xreal_audiod (latency %lld ms)\n", (long long)(xreal_audio_latency_us() / 1000));
+            printf("Audio streaming to %s (latency %lld ms)\n", a->on_phone ? "the phone" : "xreal_audiod",
+                   (long long)((a->on_phone ? PHONE_LEAD_US : xreal_audio_latency_us()) / 1000));
             fflush(stdout);
             a->audible = 1;
         }
@@ -614,7 +753,7 @@ static int refill_pcm(struct xreal_audio *a) {
     if (a->pcm_end < 0) return -1;
     if (spatial || channels == 8) {
         spatial_render(&a->spatial, (int32_t *)a->pcm, a->pcm_end, channels,
-                       mode == AUDIO_HEAD && a->use_sink ? (control >> 2) - 180 : 0, mode == AUDIO_3D && channels == 2);
+                       mode == AUDIO_HEAD && a->use_sink && !a->on_phone ? (control >> 2) - 180 : 0, mode == AUDIO_3D && channels == 2);
     } else if (a->spatial.ready) {
         memset(&a->spatial, 0, sizeof(a->spatial));
     }
@@ -625,6 +764,7 @@ static int refill_pcm(struct xreal_audio *a) {
         if (start - a->next_us > 40000 || start - a->next_us < -40000) {
             a->next_us = start;
             a->sample_remainder = 0;
+            a->history_count = 0;
         }
     }
     if (result && a->skip_until_us != AV_NOPTS_VALUE) {
@@ -874,7 +1014,8 @@ static int seek_audio(struct xreal_audio *a, int64_t position_us, uint32_t pkt_g
         a->first_clip = 1;
         a->sample_remainder = 0;
         a->next_us = a->skip_until_us = position_us;
-        sink_close(a);
+        a->history_count = 0;
+        sink_hold(a);
         return 0;
     }
     /* Containers such as Matroska typically index video keyframes only. Seek
@@ -890,7 +1031,8 @@ static int seek_audio(struct xreal_audio *a, int64_t position_us, uint32_t pkt_g
     a->first_clip = 1;
     a->sample_remainder = 0;
     a->next_us = a->skip_until_us = position_us;
-    sink_close(a);
+    a->history_count = 0;
+    sink_hold(a);
     return 0;
 }
 
@@ -951,6 +1093,10 @@ static void *interrupt_output(void *opaque) {
             }
             continue;
         }
+        if (request.volume == -5) {
+            xreal_audio_set_phone_delay_ms(request.gain);
+            continue;
+        }
         if (request.volume == -3) {   /* AUDIO DELAY from the player's menu (ms in .gain) */
             xreal_audio_set_delay_ms(request.gain);
             continue;
@@ -1008,13 +1154,25 @@ static int run_worker(int control, int urgent, int pkt_fd, const char *path, int
         output_ready = pthread_create(&output_thread, NULL, interrupt_output, &output) == 0;
     }
     struct audio_command command = {.seek_us = -1};
-    struct pollfd event = {.fd = control, .events = POLLIN};
+    /* [1]: the phone while paused, its play button has to wake us */
+    struct pollfd events[2] = {{.fd = control, .events = POLLIN}, {.fd = -1, .events = POLLIN}};
+#define event events[0]
     int opened = 0;
     int64_t retry_at = 0;
     while (output_ready) {
-        int ready = poll(&event, 1, command.playing || command.prepare ? 4 : -1);
+        /* A seek while paused: nobody else reads the packet pipe. Consume it up to the target,
+         * or the decoder thread blocks on the full pipe, the picture of the target never
+         * arrives and playback hangs for good. */
+        int catch_up = opened && !command.playing && audio->pipe_mode && command.seek_us < 0 &&
+            !audio->draining && audio->pcm_read == audio->pcm_end && audio->skip_until_us != AV_NOPTS_VALUE;
+        events[1].fd = !command.playing && audio->on_phone ? audio->sink : -1;
+        int ready = poll(events, 2, catch_up ? 0 : command.playing || command.prepare ? 4 : -1);
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0) break;
+        if (events[1].fd >= 0 && events[1].revents) {
+            if (phone_listen(audio) != 0) sink_reset(audio);
+            if (!event.revents) continue;
+        }
         if (ready > 0) {
             struct audio_command next;
             if (read(control, &next, sizeof(next)) != sizeof(next)) break;
@@ -1024,8 +1182,9 @@ static int run_worker(int control, int urgent, int pkt_fd, const char *path, int
             }
             if (next.seek_us < 0 && !next.release_source) next.seek_us = command.seek_us;
             command = next;
+            audio->paused = !command.playing;
             if (!command.playing && audio->use_sink && audio->sink >= 0) {
-                sink_close(audio);
+                sink_hold(audio);
                 __atomic_store_n(&audio->sink_flush, 0, __ATOMIC_RELEASE);
             }
             if (poll(&event, 1, 0) > 0) continue;
@@ -1034,6 +1193,10 @@ static int run_worker(int control, int urgent, int pkt_fd, const char *path, int
         if (!opened && audio->pkt_fd >= 0) {
             struct pollfd pk = {.fd = audio->pkt_fd, .events = POLLIN};
             pipe_ready = poll(&pk, 1, 0) > 0 && (pk.revents & POLLIN);
+        }
+        if (catch_up && ready == 0) {
+            if (refill_pcm(audio) < 0) break;
+            continue;
         }
         if (!command.playing && !command.prepare && !((opened || pipe_ready) && command.seek_us >= 0)) continue;
         int64_t now = audio_now_us();
@@ -1099,6 +1262,8 @@ static int run_worker(int control, int urgent, int pkt_fd, const char *path, int
     return 0;
 }
 
+#undef event
+
 void xreal_audio_stop(struct xreal_audio_worker *worker) {
     if (worker->pkt_fd >= 0) close(worker->pkt_fd);
     worker->pkt_fd = -1;
@@ -1139,10 +1304,16 @@ int xreal_audio_start(struct xreal_audio_worker *worker, const char *path, int t
         return -1;
     }
     /* Hold ~15 s of compressed AAC so the video demuxer never stalls on seek/prefetch. */
-    (void)fcntl(pkt[1], 1031 /* F_SETPIPE_SZ */, 262144);
+    /* Room for the decoder's lookahead even with PCM sound while nothing is read (pause). */
+    if (fcntl(pkt[1], 1031 /* F_SETPIPE_SZ */, 1048576) < 0)
+        (void)fcntl(pkt[1], 1031, 262144);
     memcpy(worker->dir, "/tmp/xreal-audio-XXXXXX", sizeof("/tmp/xreal-audio-XXXXXX"));
     if (!mkdtemp(worker->dir)) worker->dir[0] = '\0';
     memcpy(g_worker_dir, worker->dir, sizeof(g_worker_dir));
+    if (!g_remote) {
+        void *shared = mmap(NULL, sizeof(int), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (shared != MAP_FAILED) g_remote = shared;
+    }
     pid_t parent = getpid();
     pid_t pid = fork();
     if (pid == 0) {
@@ -1217,6 +1388,18 @@ void xreal_audio_flush_packets(struct xreal_audio_worker *worker) {
     __atomic_add_fetch(&worker->pkt_gen, 1, __ATOMIC_RELEASE);
 }
 
+/* The worker exits by itself when the file has no audio track. Pause and seek must
+ * then keep working on the picture alone instead of ending playback. */
+static int worker_gone(struct xreal_audio_worker *worker) {
+    if (errno != EPIPE) return -1;
+    puts("[audio] worker has finished: continuing without sound");
+    fflush(stdout);
+    close(worker->control);
+    close(worker->urgent);
+    worker->control = worker->urgent = -1;
+    return 0;
+}
+
 int xreal_audio_update(struct xreal_audio_worker *worker, int64_t clock_us,
                        int playing, int64_t seek_us) {
     if (worker->control < 0) return 0;
@@ -1230,9 +1413,9 @@ int xreal_audio_update(struct xreal_audio_worker *worker, int64_t clock_us,
     if (!playing || seek_us >= 0) {
         struct audio_interrupt request = {.generation = command.generation - (playing != 0),
                                            .requested_us = audio_now_us(), .volume = -1};
-        if (write_audio_command(worker->urgent, &request, sizeof(request)) != 0) return -1;
+        if (write_audio_command(worker->urgent, &request, sizeof(request)) != 0) return worker_gone(worker);
     }
-    return write_audio_command(worker->control, &command, sizeof(command));
+    return write_audio_command(worker->control, &command, sizeof(command)) ? worker_gone(worker) : 0;
 }
 
 int xreal_audio_set_volume(const struct xreal_audio_worker *worker, int volume) {
@@ -1263,6 +1446,12 @@ void xreal_audio_release_source(struct xreal_audio_worker *worker) {
 void xreal_audio_send_delay(const struct xreal_audio_worker *worker, int ms) {
     if (worker->urgent < 0) return;
     struct audio_interrupt request = {.volume = -3, .gain = ms};
+    (void)write_all(worker->urgent, &request, sizeof(request));
+}
+
+void xreal_audio_send_phone_delay(const struct xreal_audio_worker *worker, int ms) {
+    if (worker->urgent < 0) return;
+    struct audio_interrupt request = {.volume = -5, .gain = ms};
     (void)write_all(worker->urgent, &request, sizeof(request));
 }
 

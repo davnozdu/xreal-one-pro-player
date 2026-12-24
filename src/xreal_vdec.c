@@ -1,7 +1,13 @@
 #include "xreal_vdec.h"
+#include "xreal_frame.h"
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
+#include <fcntl.h>
 #include "xreal_stream_io.h"
 #include "xreal_audio.h"
 #include "xreal_h264_sps.h"
+#include "xreal_hevc.h"
 
 #include <dlfcn.h>
 #include <pthread.h>
@@ -41,6 +47,16 @@ struct decoder_frame {
     struct frame_metadata *metadata;
 };
 
+/* AR_MPI_VDEC_SendStream argument, as libxrlinux_codec fills it (the pointer is unaligned). */
+struct __attribute__((packed)) vdec_stream {
+    uint32_t size, reserved;
+    int64_t pts;
+    uint32_t end_of_frame, end_of_stream, display;
+    const uint8_t *data;
+    uint32_t tail[7];
+};
+
+_Static_assert(offsetof(struct vdec_stream, data) == 0x1c, "vdec stream ABI");
 _Static_assert(sizeof(struct decoder_packet) == 56, "decoder packet ABI");
 _Static_assert(sizeof(struct decoder_frame) == 56, "decoder frame ABI");
 _Static_assert(offsetof(struct frame_metadata, stride_y) == 0x70, "decoder metadata ABI");
@@ -58,6 +74,7 @@ struct vdec_slot {
     int sy, suv;             /* their strides */
     int in_use;
     int held, release_req;   /* live zero-copy: decoder frame kept until the picture is shown */
+    int scanout_layout;
     struct decoder_frame hw;
 };
 
@@ -72,12 +89,18 @@ struct xreal_vdec {
     int64_t timestamps[VDEC_TIMESTAMPS];
     int timestamp_count;
     struct vdec_slot slots[VDEC_SLOTS];
+    struct xreal_frame_shm *scanout;
+    int pinned[3];
+    int64_t replaced[3];
+    unsigned published;
     int queue[VDEC_SLOTS];
     int ready_q[VDEC_READY_CAP];
     int q_count, reorder_depth, ready_head, ready_tail, ready_count, current_slot;
     int active, fps, width, height, bitrate, pending, max_pending, eof, pts_logged, live, level;
     int vendor_codec;   /* 1 = H.264, 2 = HEVC in the vendor API */
     const char *codec_name;
+    int hevc_pictures, hevc_state;   /* DPB size from the SPS; HEVC_* feeding state */
+    int (*send_stream)(int, const struct vdec_stream *, int);
     int skipped;   /* live: decoded pictures dropped because a newer one was already ready */
     int live_aud, live_idle, live_zero, allow_live_drop;
     int64_t st_read_us, st_hw_us, st_copy_us;   /* live stats, taken by xreal_vdec_take_stats */
@@ -146,7 +169,7 @@ static int start_decoder(struct xreal_vdec *d) {
     /* Size the reference pool from the H.264 level and frame size, while
      * keeping it within a fixed memory budget. 1080p Level 4.1 allows four
      * DPB pictures, which fit in the budget after stride alignment. */
-    int dpb = d->vendor_codec == 2 ? 8 : dpb_frames(d->level, d->width, d->height);
+    int dpb = d->vendor_codec == 2 ? d->hevc_pictures : dpb_frames(d->level, d->width, d->height);
     int default_references = dpb > 0 ? dpb : (high_res ? 2 : 4);
     if (!high_res && default_references > 8) default_references -= 2;
     int aligned_w = (d->width + 63) & ~63;
@@ -158,6 +181,12 @@ static int start_decoder(struct xreal_vdec *d) {
     int references = env_int("XREAL_VDEC_REFS", default_references);
     if (references < 1) references = default_references;
     if (references > budget_references) references = budget_references;
+    /* HEVC: the library makes a pool of refs + 5 pictures and the driver refuses a stream
+     * whose SPS asks for more than it can give, so the H.264 budget does not apply. */
+    if (d->vendor_codec == 2) {
+        references = env_int("XREAL_VDEC_REFS", d->hevc_pictures > 5 ? d->hevc_pictures : 5);
+        d->hevc_state = HEVC_WAIT_KEY;
+    }
     /* AcquireFrameBuffer is polled without waiting, and a stream with B-frames
      * needs several packets before the first picture leaves the decoder. With 3
      * in flight a 1080p start failed on the first poll; 8 starts and plays it
@@ -210,11 +239,23 @@ static void release_current_slot(struct xreal_vdec *d) {
     }
 }
 
+/* HEVC goes straight to the driver. XrlinuxCodecSendPacketBuffer takes only NAL type 19
+ * (IDR_W_RADL) for a key frame and drops everything until it sees one: x265 writes type 20
+ * and CRA (21), so no picture ever came out. The driver itself takes all of them. */
+static int submit(struct xreal_vdec *d, const struct decoder_packet *packet) {
+    if (d->vendor_codec != 2) return d->send(d->handle, packet);
+    const struct vdec_stream stream = {
+        .size = packet->size, .pts = packet->pts, .end_of_frame = 1,
+        .end_of_stream = !packet->size, .display = !!packet->size, .data = packet->size ? packet->data : NULL,
+    };
+    return d->send_stream(0, &stream, 2000);
+}
+
 static int finish_decoder(struct xreal_vdec *d) {
     static const uint8_t end[] = {0, 0, 0, 1, 0};
     const struct decoder_packet packet = {.pts = -1, .data = end};
     d->eof = 1;
-    return d->send(d->handle, &packet);
+    return submit(d, &packet);
 }
 
 static void stop_worker(struct xreal_vdec *d) {
@@ -235,7 +276,10 @@ void xreal_vdec_prepare_seek(struct xreal_vdec *d) {
     stop_worker(d);
 }
 
+#include "xreal_scanout.h"
+
 static void drain_ready(struct xreal_vdec *d) {
+    stop_scanout(d);
     release_current_slot(d);
     for (int i = 0; i < VDEC_SLOTS; i++) free_slot(d, i);
     release_requested(d);   /* the worker is stopped here */
@@ -288,10 +332,7 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
     if ((params->codec_id != AV_CODEC_ID_H264 && params->codec_id != AV_CODEC_ID_HEVC) ||
         params->width <= 0 || params->height <= 0 ||
         params->width > 1920 || params->height > 1080) return NULL;
-    /* The vendor HEVC channel starts but never returns a picture, and a start it does
-     * not finish keeps the VDEC module busy for the rest of the boot, which would cost
-     * us the working H.264 path. Kept behind an environment switch as an experiment. */
-    if (params->codec_id == AV_CODEC_ID_HEVC && !env_int("XREAL_VDEC_HEVC", 0)) return NULL;
+    if (params->codec_id == AV_CODEC_ID_HEVC && !env_int("XREAL_VDEC_HEVC", 1)) return NULL;
     const AVBitStreamFilter *bsf = av_bsf_get_by_name(
         params->codec_id == AV_CODEC_ID_HEVC ? "hevc_mp4toannexb" : "h264_mp4toannexb");
     if (!bsf) return NULL;
@@ -305,9 +346,14 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
     d->height = params->height;
     d->level = params->level;
     d->live = xreal_game || env_int("XREAL_LIVE", 0);
-    d->live_aud = env_int("XREAL_LIVE_AUD", xreal_game == GAME_H264);
-    d->live_idle = env_int("XREAL_LIVE_IDLE", xreal_game ? 2 : 20);
-    d->live_zero = d->live && env_int("XREAL_LIVE_ZERO", 1);
+    d->live_aud = d->vendor_codec == 1 && env_int("XREAL_LIVE_AUD", xreal_game == GAME_H264);
+    /* Avoid blocking for the next Steam packet while the current picture
+     * is still being decoded, especially with depth processing active. */
+    int steam = xreal_game == GAME_H264 && getenv("XREAL_STEAM_AU");
+    d->live_idle = env_int("XREAL_LIVE_IDLE", steam ? 5 : (xreal_game ? 2 : 20));
+    /* Files too: the picture is read once, straight from the cached decoder mapping,
+     * instead of being copied to a slot first (3 MB per 1080p picture). */
+    d->live_zero = d->live ? env_int("XREAL_LIVE_ZERO", 1) : env_int("XREAL_FILE_ZERO", 0);
     d->sps_fix = xreal_game == GAME_H264 && d->vendor_codec == 1 && env_int("XREAL_GAME_SPS_FIX", 1);
     if (d->live_idle < 1) d->live_idle = 1;
     d->ahead_limit = d->live && xreal_game != GAME_TS ? 1 : VDEC_LOOKAHEAD;
@@ -336,6 +382,18 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
         avcodec_parameters_copy(d->filter->par_in, params) < 0) goto fail;
     d->filter->time_base_in = stream->time_base;
     if (av_bsf_init(d->filter) < 0) goto fail;
+    if (d->vendor_codec == 2) {
+        /* 10-bit pictures hang the decoder for the rest of the boot (H.264 too), so only
+         * a stream whose SPS says 8-bit 4:2:0 may reach it. */
+        struct hevc_sps sps = {0};
+        const AVCodecParameters *out = d->filter->par_out;
+        if (hevc_find_sps(out->extradata, (uint32_t)(out->extradata_size > 0 ? out->extradata_size : 0), &sps) < 0 ||
+            sps.depth != 8 || sps.chroma != 1) {
+            printf("HEVC %d-bit chroma=%d: no hardware decoding\n", sps.depth, sps.chroma);
+            goto fail;
+        }
+        d->hevc_pictures = sps.pictures;
+    }
 
     void *library = dlopen("/usrdata/pilot/bin/libxrlinux_codec.so", RTLD_NOW | RTLD_GLOBAL);
     if (!library) {
@@ -351,6 +409,7 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
     d->release_frame = dlsym(library, "XrlinuxCodecReleaseFrameBuffer");
     if (!create || !d->start || !d->stop || !d->release ||
         !d->send || !d->receive || !d->release_frame) goto fail;
+    d->send_stream = dlsym(RTLD_DEFAULT, "AR_MPI_VDEC_SendStream");
     void *hal = dlopen("/usr/lib/libhal_sys.so", RTLD_LAZY | RTLD_GLOBAL);
     if (hal) {
         d->mmap_cache = dlsym(hal, "ar_hal_sys_mmap_cache");
@@ -378,6 +437,9 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
         }
     }
     if (create(&d->handle) != 0 || !d->handle || start_decoder(d) != 0) goto fail;
+    /* The library loads libmpi_vdec itself, at the latest while it starts. */
+    if (!d->send_stream) d->send_stream = dlsym(RTLD_DEFAULT, "AR_MPI_VDEC_SendStream");
+    if (d->vendor_codec == 2 && !d->send_stream) goto fail;
     printf("Hardware %s decoder ready: %dx%d at %d fps (cached=%d)\n", d->codec_name,
            d->width, d->height, d->fps, !!(d->mmap_cache && d->munmap_cache && d->invalid_cache_pa));
     fflush(stdout);
@@ -482,6 +544,11 @@ static int send_packet(struct xreal_vdec *d, AVFormatContext *format) {
             break;
         }
         if (result < 0 || d->timestamp_count >= VDEC_TIMESTAMPS) return -1;
+        if (d->vendor_codec == 2 &&
+            !hevc_keep_packet(&d->hevc_state, hevc_picture_type(d->ahead[tail]->data, (uint32_t)d->ahead[tail]->size))) {
+            av_packet_unref(d->ahead[tail]);
+            continue;
+        }
         d->timestamps[d->timestamp_count++] = d->ahead[tail]->pts;
         d->ahead_count++;
     }
@@ -517,7 +584,7 @@ static int send_packet(struct xreal_vdec *d, AVFormatContext *format) {
     const struct decoder_packet packet = {
         .pts = source->pts, .data = data, .size = size,
     };
-    int result = d->send(d->handle, &packet);
+    int result = submit(d, &packet);
     if (vdbg_on()) {
         static int n;
         if (n++ < 12) { printf("[vdbg] send #%d rc=%d size=%u pts=%ld\n", n, result, packet.size, (long)packet.pts); fflush(stdout); }
@@ -763,6 +830,7 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
         s->sy = (int)m->stride_y;
         s->suv = (int)m->stride_uv;
         s->hw = hw;
+        s->scanout_layout = m->format == 23 && (!hw.contiguous || m->planes[0] == hw.contiguous);
         s->held = 1;
         s->release_req = 0;
     } else {
@@ -999,18 +1067,37 @@ void xreal_vdec_take_stats(struct xreal_vdec *d, double *read_ms, double *hw_ms,
     if (d) d->st_read_us = d->st_hw_us = d->st_copy_us = d->st_n = 0;
 }
 
+/* Empty the channel but keep its memory. A full stop hands ~55 MB back, and the display
+ * pool made since then sits in the hole the decoder needs again: with Depth 3D on, every
+ * 1080p seek then died with AR_ERR_VDEC_NOMEM and went on in software. */
+static int reset_channel(void) {
+    int (*halt)(int) = dlsym(RTLD_DEFAULT, "AR_MPI_VDEC_StopRecvStream");
+    int (*reset)(int) = dlsym(RTLD_DEFAULT, "AR_MPI_VDEC_ResetChn");
+    int (*resume)(int) = dlsym(RTLD_DEFAULT, "AR_MPI_VDEC_StartRecvStream");
+    if (!halt || !reset || !resume || !env_int("XREAL_VDEC_KEEP", 1)) return -1;
+    if (halt(0) != 0) return -1;
+    int rc = reset(0);
+    int rc2 = resume(0);
+    if (rc || rc2) printf("[vdec] channel reset rc=%x/%x: full restart\n", (unsigned)rc, (unsigned)rc2);
+    return rc || rc2 ? -1 : 0;
+}
+
 int xreal_vdec_reset(struct xreal_vdec *d) {
     stop_worker(d);
     drain_ready(d);
     drop_maps(d);
-    if (d->stop(d->handle) != 0) return -1;
-    d->active = 0;
+    int kept = !d->live && d->active && reset_channel() == 0;
+    if (!kept) {
+        if (d->stop(d->handle) != 0) return -1;
+        d->active = 0;
+    }
     av_bsf_flush(d->filter);
     av_packet_unref(d->packet);
     for (int i = 0; i < d->ahead_limit; i++) av_packet_unref(d->ahead[i]);
     d->ahead_count = d->ahead_head = d->timestamp_count = d->input_eof = 0;
     d->pending = d->eof = 0;
-    return start_decoder(d);
+    d->hevc_state = HEVC_WAIT_KEY;
+    return kept ? 0 : start_decoder(d);
 }
 
 int xreal_vdec_probe(void) {

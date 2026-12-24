@@ -37,6 +37,12 @@ void xreal_audio_set_gain(const struct xreal_audio_worker *worker, int gain);
 /* shifts the sound against the picture: + later, - earlier (continuous output only) */
 void xreal_audio_set_delay_ms(int ms);
 void xreal_audio_send_delay(const struct xreal_audio_worker *worker, int ms);
+/* sound over the phone (switch: XR_PHONE_FLAG); its delay is separate from the glasses' own */
+int xreal_audio_on_phone(void);
+/* 1 = pause, 2 = play asked for by the headphones since the last call, 0 = nothing */
+int xreal_audio_take_remote(void);
+void xreal_audio_set_phone_delay_ms(int ms);
+void xreal_audio_send_phone_delay(const struct xreal_audio_worker *worker, int ms);
 int xreal_audio_set_spatial(const struct xreal_audio_worker *worker, int mode, int yaw);
 void xreal_audio_stop(struct xreal_audio_worker *worker);
 

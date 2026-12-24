@@ -18,6 +18,9 @@ struct yuv_matrix {
 };
 
 struct scale_job {
+    int copy_i420, range;
+    const uint8_t *plane;
+    int plane_stride, plane_height;
     const AVFrame *frame;
     uint8_t *pixels;
     int dst_stride;
@@ -317,7 +320,93 @@ static void render_band_rgb565_clipped(const struct xreal_scale *s, int row_begi
     }
 }
 
+/* 16..235 -> 0..255 and 16..240 -> 0..255 around 128, rounded. */
+static inline uint8x16_t expand_range(uint8x16_t v, int range) {
+    if (range == XREAL_RANGE_LUMA) {
+        uint8x16_t x = vqsubq_u8(v, vdupq_n_u8(16));
+        const uint8x8_t k = vdup_n_u8(42);
+        return vqaddq_u8(x, vcombine_u8(vrshrn_n_u16(vmull_u8(vget_low_u8(x), k), 8),
+                                        vrshrn_n_u16(vmull_u8(vget_high_u8(x), k), 8)));
+    }
+    if (range == XREAL_RANGE_CHROMA) {
+        const uint8x8_t mid = vdup_n_u8(128);
+        int16x8_t lo = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(v), mid));
+        int16x8_t hi = vreinterpretq_s16_u16(vsubl_u8(vget_high_u8(v), mid));
+        lo = vaddq_s16(vaddq_s16(lo, vrshrq_n_s16(vmulq_n_s16(lo, 71), 9)), vdupq_n_s16(128));
+        hi = vaddq_s16(vaddq_s16(hi, vrshrq_n_s16(vmulq_n_s16(hi, 71), 9)), vdupq_n_s16(128));
+        return vcombine_u8(vqmovun_s16(lo), vqmovun_s16(hi));
+    }
+    return v;
+}
+
+static void copy_expanded(uint8_t *dst, const uint8_t *src, int width, int range) {
+    int x = 0;
+    for (; x + 16 <= width; x += 16) vst1q_u8(dst + x, expand_range(vld1q_u8(src + x), range));
+    if (x < width) {
+        uint8_t tail[16] = {0};
+        memcpy(tail, src + x, (size_t)(width - x));
+        vst1q_u8(tail, expand_range(vld1q_u8(tail), range));
+        memcpy(dst + x, tail, (size_t)(width - x));
+    }
+}
+
+static void render_plane(const struct xreal_scale *s, int begin, int end) {
+    const struct scale_job *j = &s->job;
+    const uint8_t *source = j->plane;
+    uint8_t *destination = j->pixels;
+    int stride = j->plane_stride, dst_stride = j->dst_stride;
+    int source_width = s->width, source_height = j->plane_height;
+    int width = j->width, height = j->height;
+    for (int row = begin; row < end; row++) {
+        const uint8_t *line = source + (size_t)(row * source_height / height) * stride;
+        uint8_t narrow[64] = {0};
+        if (s->downscale && source_width < 64) {
+            memcpy(narrow,line,(size_t)source_width);
+            line=narrow;
+        }
+        uint8_t *out = destination + (size_t)row * dst_stride;
+        for (int g = 0; g < width / 16; g++) {
+            const struct pixel_group *group = &s->groups[g];
+            const uint8_t *p = line + group->luma_base;
+            uint8x16_t a, b;
+            if (s->downscale) {
+                uint8x16x4_t bytes = {{vld1q_u8(p),vld1q_u8(p+16),vld1q_u8(p+32),vld1q_u8(p+48)}};
+                a=vqtbl4q_u8(bytes,group->luma_idx0);b=vqtbl4q_u8(bytes,group->luma_idx1);
+            } else {
+                uint8x16_t bytes=vld1q_u8(p);
+                a=vqtbl1q_u8(bytes,group->luma_idx0);b=vqtbl1q_u8(bytes,group->luma_idx1);
+            }
+            vst1q_u8(out+g*16,expand_range(vrhaddq_u8(a,b),j->range));
+        }
+    }
+}
+
 static void render_band(const struct xreal_scale *s, int row_begin, int row_end) {
+    if (s->job.copy_i420) {
+        const AVFrame *f = s->job.frame;
+        uint8_t *dst = s->job.pixels;
+        /* Divide in pairs of luma rows so each worker owns whole chroma rows. */
+        for (int i = 0; i < 3; ++i) {
+            int width = f->width >> !!i;
+            int first = row_begin * (i ? 1 : 2);
+            int end = row_end * (i ? 1 : 2);
+            int stride = f->linesize[i];
+            if (s->job.range) {
+                int range = i ? XREAL_RANGE_CHROMA : XREAL_RANGE_LUMA;
+                for (int y = first; y < end; ++y)
+                    copy_expanded(dst + y * width, f->data[i] + (size_t)y * stride, width, range);
+            } else if (stride == width)
+                memcpy(dst + first * width, f->data[i] + first * width, (end-first) * width);
+            else for (int y = first; y < end; ++y)
+                memcpy(dst + y * width, f->data[i] + (size_t)y * stride, width);
+            dst += width * (f->height >> !!i);
+        }
+        return;
+    }
+    if (s->job.plane) {
+        render_plane(s, row_begin, row_end);
+        return;
+    }
     if (s->job.rgb565) {
         if (s->job.clipped)
             render_band_rgb565_clipped(s, row_begin, row_end);
@@ -572,13 +661,62 @@ static struct xreal_scale *make_scale(int width, int out_width) {
     return s;
 }
 
+static int dispatch_bands(struct xreal_scale *s, int r0, int r1) {
+    int span = r1 - r0;
+    if (!s->pool_ready) {
+        render_band(s, r0, r1);
+        return 1;
+    }
+
+    pthread_mutex_lock(&s->lock);
+    s->pending = SCALE_THREADS - 1;
+    s->generation++;
+    pthread_cond_broadcast(&s->start_cond);
+    pthread_mutex_unlock(&s->lock);
+
+    render_band(s, r0, r0 + span / SCALE_THREADS);
+
+    pthread_mutex_lock(&s->lock);
+    while (s->pending > 0) {
+        pthread_cond_wait(&s->done_cond, &s->lock);
+    }
+    pthread_mutex_unlock(&s->lock);
+    return 1;
+}
+
+int xreal_copy_i420_1080(struct xreal_scale **pool, const AVFrame *f, uint8_t *dst, int expand) {
+    if (!pool || !dst || !f || f->width != 1920 || f->height != 1080 ||
+        (f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P)) return 0;
+    for (int i = 0; i < 3; ++i)
+        if (!f->data[i] || f->linesize[i] < (i ? 960 : 1920)) return 0;
+    if (!*pool || (*pool)->width != f->width || (*pool)->output_width != f->width) {
+        xreal_scale_free(*pool);
+        *pool = make_scale(f->width, f->width);
+        if (!*pool) return 0;
+    }
+    (*pool)->job = (struct scale_job){
+        .copy_i420 = 1, .range = expand, .frame = f, .pixels = dst, .height = f->height / 2,
+    };
+    return dispatch_bands(*pool, 0, f->height / 2);
+}
+
 int xreal_scale_plane_strided(struct xreal_scale **scaler, const uint8_t *source, int stride,
                               int source_width, int source_height, uint8_t *destination,
                               int dst_stride, int width, int height) {
+    return xreal_scale_plane_range(scaler, source, stride, source_width, source_height, destination,
+                                   dst_stride, width, height, XREAL_RANGE_KEEP);
+}
+
+int xreal_scale_plane_range(struct xreal_scale **scaler, const uint8_t *source, int stride,
+                            int source_width, int source_height, uint8_t *destination,
+                            int dst_stride, int width, int height, int range) {
     if (!source || !destination || stride < source_width || dst_stride < width ||
         source_width <= 0 || source_height <= 0 || width <= 0 || height <= 0) return 0;
     if (source_width == width && source_height == height) {
-        if (stride == width && dst_stride == width) memcpy(destination, source, (size_t)width * height);
+        if (range) {
+            for (int row = 0; row < height; ++row)
+                copy_expanded(destination + (size_t)row * dst_stride, source + (size_t)row * stride, width, range);
+        } else if (stride == width && dst_stride == width) memcpy(destination, source, (size_t)width * height);
         else for (int row = 0; row < height; row++)
             memcpy(destination + (size_t)row * dst_stride, source + (size_t)row * stride, (size_t)width);
         return 1;
@@ -589,28 +727,14 @@ int xreal_scale_plane_strided(struct xreal_scale **scaler, const uint8_t *source
         *scaler = make_scale(source_width, width);
         if (!*scaler) return 0;
     }
-    for (int row = 0; row < height; row++) {
-        const uint8_t *line = source + (size_t)(row * source_height / height) * stride;
-        uint8_t narrow[64] = {0};
-        if ((*scaler)->downscale && source_width < 64) {
-            memcpy(narrow,line,(size_t)source_width);
-            line=narrow;
-        }
-        uint8_t *out = destination + (size_t)row * dst_stride;
-        for (int g = 0; g < width / 16; g++) {
-            const struct pixel_group *group = &(*scaler)->groups[g];
-            const uint8_t *p = line + group->luma_base;
-            uint8x16_t a, b;
-            if ((*scaler)->downscale) {
-                uint8x16x4_t bytes = {{vld1q_u8(p),vld1q_u8(p+16),vld1q_u8(p+32),vld1q_u8(p+48)}};
-                a=vqtbl4q_u8(bytes,group->luma_idx0);b=vqtbl4q_u8(bytes,group->luma_idx1);
-            } else {
-                uint8x16_t bytes=vld1q_u8(p);
-                a=vqtbl1q_u8(bytes,group->luma_idx0);b=vqtbl1q_u8(bytes,group->luma_idx1);
-            }
-            vst1q_u8(out+g*16,vrhaddq_u8(a,b));
-        }
-    }
+    struct xreal_scale *s = *scaler;
+    s->job = (struct scale_job){
+        .plane = source, .range = range, .plane_stride = stride, .plane_height = source_height,
+        .pixels = destination, .dst_stride = dst_stride, .width = width, .height = height,
+    };
+    if (width * (size_t)height >= 500000)
+        return dispatch_bands(s, 0, height);
+    render_plane(s, 0, height);
     return 1;
 }
 int xreal_scale_plane(struct xreal_scale **scaler, const uint8_t *source, int stride,
@@ -659,25 +783,7 @@ static int run_scale_job_ex(struct xreal_scale **scaler, const AVFrame *f, uint8
         .clipped = clipped, .rgb565 = rgb565, .matrix = m,
     };
 
-    if (!s->pool_ready) {
-        render_band(s, r0, r1);
-        return 1;
-    }
-
-    pthread_mutex_lock(&s->lock);
-    s->pending = SCALE_THREADS - 1;
-    s->generation++;
-    pthread_cond_broadcast(&s->start_cond);
-    pthread_mutex_unlock(&s->lock);
-
-    render_band(s, r0, r0 + span / SCALE_THREADS);
-
-    pthread_mutex_lock(&s->lock);
-    while (s->pending > 0) {
-        pthread_cond_wait(&s->done_cond, &s->lock);
-    }
-    pthread_mutex_unlock(&s->lock);
-    return 1;
+    return dispatch_bands(s, r0, r1);
 }
 
 int xreal_scale_yuv420(struct xreal_scale **scaler, const AVFrame *f, uint8_t *pixels,

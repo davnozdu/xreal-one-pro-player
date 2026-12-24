@@ -45,6 +45,7 @@
 #include <dlfcn.h>
 
 #include "xreal_audio.h"
+#include "xreal_phone_audio.h"
 #define XREAL_MEDIA_INPUT
 #include "xreal_stream_io.h"
 #include "xreal_imu.h"
@@ -117,6 +118,9 @@ struct display {
     int (*configure_yuv)(const uint32_t *);
     int yuv_configured;
     int compositor_yuv;
+    int (*prepare_i420)(int (*)(void *, uint8_t *), void *);
+    int (*finish_i420)(uint8_t *, uint32_t);
+    int prepared_i420, last_i420;
     int rgb565;
     int width, height;
     int pose_period_us;
@@ -187,6 +191,7 @@ struct player_config {
     int audio_boost; /* 0..4 = +0, +3, +6, +9, +12 dB (soft-limited) */
     int audio_mode; /* stereo / virtual surround / head tracking / mute */
     int audio_delay_ms; /* -1000..1000: + sound later, - sound earlier */
+    int phone_delay_ms; /* the same for headphones on the phone */
     int prox_screen_s;  /* continuous "away" before the panel goes off, seconds */
     int prox_pause_s;   /* continuous "away" before playback pauses, 0 = never */
     int peek;           /* 1 = 2x tap on the left temple gives see-through "peek" */
@@ -196,7 +201,7 @@ static struct player_config g_cfg = {
     .volume = 80, .seek_step = 10, .updown_mode = 1, .stretch = 0, .rgb565 = 1,
     .dof_mode = XREAL_DOF_OFF, .screen_pct = 100,
     .distance_cm = 200, .screen_width_cm = 140, .hfov_deg = 50,
-    .prox_screen_s = 15, .prox_pause_s = 1, .peek = 1,
+    .prox_screen_s = 8, .prox_pause_s = 1, .peek = 1,
 };
 
 static struct xreal_imu *g_imu = NULL;
@@ -274,6 +279,9 @@ static void load_config(void) {
         } else if (starts_with(line, "audio_delay=")) {
             int ms = (int)strtol(line + 12, NULL, 10);
             if (ms >= -1000 && ms <= 1000) g_cfg.audio_delay_ms = ms;
+        } else if (starts_with(line, "phone_delay=")) {
+            int ms = (int)strtol(line + 12, NULL, 10);
+            if (ms >= -1000 && ms <= 1000) g_cfg.phone_delay_ms = ms;
         } else if (starts_with(line, "prox_screen_s=")) {
             int v = (int)strtol(line + 14, NULL, 10);
             if (v >= 1 && v <= 120) g_cfg.prox_screen_s = v;
@@ -305,6 +313,7 @@ static void save_config(void) {
                        "hfov=%d\n"
                        "audio_boost=%d\n"
                        "audio_delay=%d\n"
+                       "phone_delay=%d\n"
                        "audio_mode=%d\n"
                        "prox_screen_s=%d\n"
                        "prox_pause_s=%d\n"
@@ -315,7 +324,7 @@ static void save_config(void) {
                        g_cfg.dof_mode == XREAL_DOF_ANCHOR ? "anchor" :
                        (g_cfg.dof_mode == XREAL_DOF_FOLLOW ? "follow" : "off"),
                        g_cfg.screen_pct, g_cfg.distance_cm,
-                       g_cfg.screen_width_cm, g_cfg.hfov_deg, g_cfg.audio_boost, g_cfg.audio_delay_ms, g_cfg.audio_mode,
+                       g_cfg.screen_width_cm, g_cfg.hfov_deg, g_cfg.audio_boost, g_cfg.audio_delay_ms, g_cfg.phone_delay_ms, g_cfg.audio_mode,
                        g_cfg.prox_screen_s, g_cfg.prox_pause_s, g_cfg.peek);
     if (len <= 0) return;
     int fd = open(CONFIG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -352,6 +361,9 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
             return -1;
         }
         d->yuv_configured = 1;
+        /* Proximity and peek power the panel down through this pointer in every output
+         * mode. The eye layers belong to the compositor here, so they stay untouched. */
+        g_disp_set_screen = dlsym(library, "NRDisplaySetScreenEnableBsp");
         int (*comp_active)(void) = dlsym(RTLD_DEFAULT, "xreal_comp_active");
         d->compositor_yuv = comp_active && comp_active();
         printf("%s YUV output ready: 1920x1080\n", d->compositor_yuv ? "Compositor" : "Firmware");
@@ -609,6 +621,12 @@ static int open_display(struct display *d, int native_yuv, int req_w, int req_h,
 
 static int show_frame(struct display *d) {
     if (d->planar) {
+        if (d->prepared_i420) {
+            d->prepared_i420 = 0;
+            d->last_i420 = 1;
+            return d->finish_i420(NULL, 0);
+        }
+        d->last_i420 = 0;
         int result = d->draw_yuv(d->planar, PLANAR_BYTES);
         if (result != 0) printf("YUV frame submission failed: %d\n", result);
         return result;
@@ -653,6 +671,7 @@ volatile int xreal_io_abort = 0;   /* see xreal_stream_io.h */
 #define PILOT_SV_CTL "/etc/services/pilot/supervise/control"
 static int64_t g_lead_us;
 int xreal_game;
+int xreal_game_hevc;   /* --game-hevc */
 /* AirMouse (live only): head motion moves a cursor drawn over the picture; the temple keys
  * tap / go back / scroll at the cursor, sent to the phone as GET <media url>/input/... */
 static int g_airmouse;   /* 0 off, 1 always shown, 2 auto: hides after AIRMOUSE_IDLE_US */
@@ -925,7 +944,7 @@ static void fill_rect(uint32_t *pixels, int stride_px, int x, int y, int width, 
 
 static void fill_panel(struct display *d, int x, int y, int width, int height, uint8_t shade) {
     if (d->planar) {
-        uint8_t luma = 16 + shade * 219 / 255;
+        uint8_t luma = shade;   /* the compositor's input is full range */
         for (int row = y; row < y + height; row++) {
             memset(d->planar + row * OLED_WIDTH + x, luma, width);
         }
@@ -942,6 +961,16 @@ static void fill_panel(struct display *d, int x, int y, int width, int height, u
     }
     uint32_t color = 0xff000000 | (uint32_t)shade * 0x010101;
     fill_rect(display_pixels(d), d->width, x, y, width, height, color);
+}
+
+/* Panels are grey: drop the picture's colour underneath them. */
+static void clear_chroma(struct display *d, int x, int y, int width, int height) {
+    if (!d->planar) return;
+    for (int plane = 0; plane < 2; plane++) {
+        uint8_t *base = d->planar + OLED_PIXELS + plane * (OLED_PIXELS / 4);
+        for (int row = y / 2; row < (y + height + 1) / 2; row++)
+            memset(base + row * (OLED_WIDTH / 2) + x / 2, 128, (size_t)(width + 1) / 2);
+    }
 }
 
 static void draw_text(struct display *d, int x, int y, const char *text, int max_chars) {
@@ -1227,6 +1256,10 @@ static void draw_cursor(struct display *d, int left, int top, int width, int hei
 }
 
 static void draw_progress(struct display *d, const char *title, int64_t position, int64_t duration) {
+    if (d->prepared_i420 || d->last_i420) {
+        if (d->finish_i420(d->planar, PLANAR_BYTES)) return;
+        d->prepared_i420 = d->last_i420 = 0;
+    }
     int left = 48, top = d->height - 100, width = d->width - 2 * left;
     if (position < 0) position = 0;
     int64_t seconds = position / AV_TIME_BASE;
@@ -1275,7 +1308,7 @@ static void render_argb_demo(uint32_t *px, int w, int stride_px, int h, int fram
     }
 }
 
-enum { MENU_ITEMS = 10, MENU_ITEMS_INTRO = 11 };
+enum { MENU_ITEMS = 11, MENU_ITEMS_INTRO = 12 };
 
 struct btn_state {
     int fd;
@@ -1321,7 +1354,7 @@ static int intro_button_available(const struct btn_state *b) {
 
 static int menu_item_count(const struct btn_state *b) {
     /* While the menu is open its rows must not shift: if the intro ends under an open
-     * menu, the SKIP INTRO row (index 9) would otherwise turn into EXIT PLAYER. */
+     * menu, the SKIP INTRO row (index 10) would otherwise turn into EXIT PLAYER. */
     int intro = b->menu_open ? b->menu_intro : intro_button_available(b);
     return MENU_ITEMS + (intro ? 1 : 0);
 }
@@ -1340,6 +1373,7 @@ static int step_seek_value(int cur, int dir) {
 static void draw_hud(struct display *d, const struct btn_state *b, int volume) {
     int w = 520, h = b->hud_text[0] ? 64 : 84;
     int x = (d->width - w) / 2, y = 44;
+    clear_chroma(d, x - 3, y - 3, w + 6, h + 6);
     fill_panel(d, x - 3, y - 3, w + 6, h + 6, 180);
     fill_panel(d, x, y, w, h, 24);
     if (b->hud_text[0]) {
@@ -1357,8 +1391,9 @@ static void draw_hud(struct display *d, const struct btn_state *b, int volume) {
 
 static void draw_menu(struct display *d, const struct btn_state *b, const struct player_config *cfg) {
     int count = menu_item_count(b);
-    int w = 860, h = count == MENU_ITEMS_INTRO ? 692 : 640;
+    int w = 860, h = count == MENU_ITEMS_INTRO ? 744 : 692;
     int x = (d->width - w) / 2, y = (d->height - h) / 2;
+    clear_chroma(d, x - 4, y - 4, w + 8, h + 8);
     fill_panel(d, x - 4, y - 4, w + 8, h + 8, 200);
     fill_panel(d, x, y, w, h, 22);
     draw_text(d, x + 36, y + 22, "XREAL MENU (2x X/ALT=CLOSE)", 30);
@@ -1377,13 +1412,15 @@ static void draw_menu(struct display *d, const struct btn_state *b, const struct
     else snprintf(lines[4], sizeof(lines[4]), "SEEK STEP: %ds", cfg->seek_step);
     snprintf(lines[5], sizeof(lines[5]), "ASPECT: %s", cfg->stretch ? "STRETCH" : "FIT");
     snprintf(lines[6], sizeof(lines[6]), "AUDIO BOOST: +%d dB", cfg->audio_boost * 3);
-    snprintf(lines[7], sizeof(lines[7]), "AUDIO DELAY: %+d ms", cfg->audio_delay_ms);
+    snprintf(lines[7], sizeof(lines[7]), "AUDIO DELAY: %+d ms",
+             xreal_audio_on_phone() ? cfg->phone_delay_ms : cfg->audio_delay_ms);
     snprintf(lines[8], sizeof(lines[8]), "AUDIO MODE: %s", g_no_audio ? "N/A" : audio_mode_name(cfg->audio_mode));
+    snprintf(lines[9], sizeof(lines[9]), "SOUND TO: %s", access(XR_PHONE_FLAG, F_OK) == 0 ? "PHONE" : "GLASSES");
     if (count == MENU_ITEMS_INTRO) {
         /* The native player's bitmap font is ASCII only. */
-        snprintf(lines[9], sizeof(lines[9]), "SKIP INTRO");
-        snprintf(lines[10], sizeof(lines[10]), "EXIT PLAYER");
-    } else snprintf(lines[9], sizeof(lines[9]), "EXIT PLAYER");
+        snprintf(lines[10], sizeof(lines[10]), "SKIP INTRO");
+        snprintf(lines[11], sizeof(lines[11]), "EXIT PLAYER");
+    } else snprintf(lines[10], sizeof(lines[10]), "EXIT PLAYER");
 
     int row_y = y + 76;
     for (int i = 0; i < count; i++) {
@@ -1450,7 +1487,7 @@ static void toggle_menu(struct btn_state *b, const char *button) {
     if (b->menu_open) {
         b->menu_intro = intro_button_available(b);
         b->menu_cursor = (xreal_game == GAME_H264 && getenv("XREAL_STEAM_MENU")) ? 4 :
-                         (b->menu_intro ? 9 : 0);
+                         (b->menu_intro ? 10 : 0);
     }
     b->menu_activity_us = now_us();
     b->menu_edit_vol = 0;
@@ -1465,7 +1502,7 @@ static void handle_single_mode_tap(struct btn_state *b) {
         pid_t parent = getppid();
         if (parent > 1) kill(parent, SIGUSR1);
         g_quit = 1;
-    } else if (count == MENU_ITEMS_INTRO && b->menu_cursor == 9) {
+    } else if (count == MENU_ITEMS_INTRO && b->menu_cursor == 10) {
         /* The intro may have ended while the menu was open: then just close the menu
          * instead of seeking back to its end. */
         if (intro_button_available(b)) {
@@ -1750,16 +1787,25 @@ static void poll_buttons(struct btn_state *b) {
                         g_cfg.audio_boost = (g_cfg.audio_boost + (up ? 1 : 4)) % 5;
                         b->vol_changed = 1;
                     } else if (b->menu_cursor == 7) {
-                        g_cfg.audio_delay_ms += up ? 50 : -50;
-                        if (g_cfg.audio_delay_ms < -1000) g_cfg.audio_delay_ms = -1000;
-                        if (g_cfg.audio_delay_ms > 1000) g_cfg.audio_delay_ms = 1000;
+                        int *delay = xreal_audio_on_phone() ? &g_cfg.phone_delay_ms : &g_cfg.audio_delay_ms;
+                        *delay += up ? 50 : -50;
+                        if (*delay < -1000) *delay = -1000;
+                        if (*delay > 1000) *delay = 1000;
                         xreal_audio_set_delay_ms(g_cfg.audio_delay_ms);
                         b->vol_changed = 1;   /* sends it to the audio worker */
-                        printf("[menu] audio delay %+d ms\n", g_cfg.audio_delay_ms);
+                        printf("[menu] audio delay %+d ms\n", *delay);
                     } else if (b->menu_cursor == 8 && !g_no_audio) {
                         g_cfg.audio_mode = (g_cfg.audio_mode + (up ? 1 : 3)) % 4;
                         g_audio_pose_reset = 1;
                         b->vol_changed = 1;
+                    }
+                    else if (b->menu_cursor == 9) {
+                        /* one switch for the player, games and the Settings menu */
+                        if (access(XR_PHONE_FLAG, F_OK) == 0) unlink(XR_PHONE_FLAG);
+                        else {
+                            int ffd = open(XR_PHONE_FLAG, O_CREAT | O_WRONLY, 0644);
+                            if (ffd >= 0) close(ffd);
+                        }
                     }
                     save_config();
                     b->ui_dirty = 1;
@@ -1951,6 +1997,11 @@ struct video {
 static void forward_audio_packet(void *opaque, int64_t pts, const uint8_t *data, int size) {
     xreal_audio_feed_packet((struct xreal_audio_worker *)opaque, pts, data, size);
 }
+static int ten_bit_video(const AVCodecParameters *params) {
+    return params->format == AV_PIX_FMT_YUV420P10 || params->format == AV_PIX_FMT_YUV422P10 ||
+        params->format == AV_PIX_FMT_YUV420P12 ||
+        (params->codec_id == AV_CODEC_ID_HEVC && params->profile == FF_PROFILE_HEVC_MAIN_10);
+}
 
 static int open_video(struct video *v, const char *path, int prefer_hardware, int reorder_depth,
                       int *stream_retry, struct xreal_audio_worker *audio_sink, int audio_track) {
@@ -2012,6 +2063,15 @@ static int open_video(struct video *v, const char *path, int prefer_hardware, in
         *stream_retry = STREAM_NEEDS_SCALE;
         return -1;
     }
+    /* 10-bit pictures hang the hardware decoder and take ~170 ms of CPU each in software:
+     * 1080p24 ran at 9.5 fps with every core at 1.92 GHz, 360p lost half its frames. The phone converts such a file
+     * to 8-bit H.264 on its own hardware (the RETRY CODEC path), so ask for that. */
+    if (stream_retry && v->format->duration > 0 &&
+        ten_bit_video(params)) {
+        puts("10-bit video: asking the phone to convert it");
+        *stream_retry = STREAM_NEEDS_CODEC;
+        return -1;
+    }
     if (params->codec_id == AV_CODEC_ID_AV1) {
         /* FFmpeg 6's native AV1 decoder needs a hardware backend absent on this target. */
         decoder = avcodec_find_decoder_by_name("libdav1d");
@@ -2031,6 +2091,12 @@ static int open_video(struct video *v, const char *path, int prefer_hardware, in
                                           forward_audio_packet, v->audio_sink);
             return 0;
         }
+    }
+    if (xreal_game_hevc) {
+        /* Software HEVC is far too slow for a game. Fail at once: the receiver
+         * then asks the host for H.264. */
+        puts("[game] no hardware decoder for this HEVC stream");
+        return -1;
     }
     if (!decoder) {
         if (stream_retry) *stream_retry = STREAM_NEEDS_CODEC;
@@ -2248,6 +2314,7 @@ static int stereo_disparity_px(int distance_cm) {
 static int prepare_video(struct video *v, struct display *d, struct video_image *image) {
     AVFrame *f = v->frame;
     if (d->planar) {
+        d->prepared_i420 = d->last_i420 = 0;
         int vw=d->width,vh=d->height;
         if (!xreal_game) screen_size(d,&vw,&vh);
         compute_fit_rect(f->width,f->height,vw,vh,g_stretch,
@@ -2256,22 +2323,32 @@ static int prepare_video(struct video *v, struct display *d, struct video_image 
         image->y=((image->y+(d->height-vh)/2)&~1);
         image->width &= ~15; image->height &= ~1;
         if (image->width < 64 || image->height < 36) return -1;
+        /* The compositor takes full range. Untouched video black (16) glows on the OLED.
+         * Games keep their samples: their pictures can also bypass this copy. */
+        int expand = d->compositor_yuv && !xreal_game && f->color_range != AVCOL_RANGE_JPEG &&
+            f->format != AV_PIX_FMT_YUVJ420P;
+        int luma_range = expand ? XREAL_RANGE_LUMA : XREAL_RANGE_KEEP;
+        int chroma_range = expand ? XREAL_RANGE_CHROMA : XREAL_RANGE_KEEP;
         /* Clear borders and old overlays; video samples stay in their original
          * YUV representation instead of passing through 16-bit RGB. */
         if (image->width != OLED_WIDTH || image->height != OLED_HEIGHT) {
-            memset(d->planar,(f->color_range == AVCOL_RANGE_JPEG || f->format == AV_PIX_FMT_YUVJ420P) ? 0 : 16,OLED_PIXELS);
+            memset(d->planar,d->compositor_yuv || f->color_range == AVCOL_RANGE_JPEG ||
+                   f->format == AV_PIX_FMT_YUVJ420P ? 0 : 16,OLED_PIXELS);
             memset(d->planar+OLED_PIXELS,128,OLED_PIXELS/2);
         }
+        if (d->prepare_i420 && image->width == OLED_WIDTH && image->height == OLED_HEIGHT &&
+            !image->x && !image->y && xreal_copy_i420_1080(&v->fast_scaler, f, d->planar, expand))
+            return 0;
         uint8_t *y=d->planar+(size_t)image->y*OLED_WIDTH+image->x;
         uint8_t *u=d->planar+OLED_PIXELS+(size_t)(image->y/2)*(OLED_WIDTH/2)+image->x/2;
         uint8_t *v_plane=u+OLED_PIXELS/4;
         if ((f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P) ||
-            !xreal_scale_plane_strided(&v->fast_scaler,f->data[0],f->linesize[0],f->width,f->height,
-                                       y,OLED_WIDTH,image->width,image->height) ||
-            !xreal_scale_plane_strided(&v->chroma_scaler,f->data[1],f->linesize[1],(f->width+1)/2,(f->height+1)/2,
-                                       u,OLED_WIDTH/2,image->width/2,image->height/2) ||
-            !xreal_scale_plane_strided(&v->chroma_scaler,f->data[2],f->linesize[2],(f->width+1)/2,(f->height+1)/2,
-                                       v_plane,OLED_WIDTH/2,image->width/2,image->height/2)) return -1;
+            !xreal_scale_plane_range(&v->fast_scaler,f->data[0],f->linesize[0],f->width,f->height,
+                                       y,OLED_WIDTH,image->width,image->height,luma_range) ||
+            !xreal_scale_plane_range(&v->chroma_scaler,f->data[1],f->linesize[1],(f->width+1)/2,(f->height+1)/2,
+                                       u,OLED_WIDTH/2,image->width/2,image->height/2,chroma_range) ||
+            !xreal_scale_plane_range(&v->chroma_scaler,f->data[2],f->linesize[2],(f->width+1)/2,(f->height+1)/2,
+                                       v_plane,OLED_WIDTH/2,image->width/2,image->height/2,chroma_range)) return -1;
         return 0;
     }
 
@@ -2648,6 +2725,7 @@ struct playback {
     int64_t cpu_headroom_since, cpu_hold_until;
     int prox_off, prox_paused, prox_override;
     int64_t prox_next_us, prox_off_since_us, prox_on_since_us;
+    int menu_drawn; /* paused without a presenter: the menu is painted over the picture */
     int peek, peek_paused; /* see-through "peek": panel off + clear lenses, 2x tap left temple */
 };
 
@@ -2662,7 +2740,20 @@ static const char *const playback_frequencies[] = {
 /* CPU_FAST is the top step the hardware decoder needs (1584). Software decoding of a
  * 1080p VP9 stream is the one case measured to want more: 25.8 ms/frame at 1920 against
  * 27-30 at 1584, which is 56 dropped frames instead of 23 over 12 s. */
-enum { CPU_IDLE = 1, CPU_SPATIAL_STEREO = CPU_IDLE, CPU_SPATIAL_MULTI = 2, CPU_FAST = 4, CPU_SW_HD = 5 };
+enum { CPU_IDLE = 1, CPU_SPATIAL_STEREO = CPU_IDLE, CPU_SPATIAL_MULTI = 2, CPU_DEPTH = 2, CPU_FAST = 4, CPU_SW_HD = 5 };
+
+/* dpgdc also builds depth maps for player pictures. cpufreqd keeps 1008 MHz for that
+ * mode, and it hands the clock over to the player during playback. */
+static int depth3d_enabled(void) {
+    FILE *f = fopen("/usrdata/xreal_launcher.conf", "r");
+    if (!f) return 0;
+    char line[128];
+    int depth = 0;
+    while (fgets(line, sizeof(line), f))
+        if (starts_with(line, "depth3d=")) depth = (int)strtol(line + 8, NULL, 10);
+    fclose(f);
+    return depth > 0;
+}
 
 static int playback_cpu_floor(const struct playback *p) {
     int floor = p->cpu_floor;
@@ -2730,7 +2821,7 @@ static void tune_playback_cpu(struct playback *p, int64_t due_us, int64_t interv
         /* Change the limit during existing idle time, after two stable seconds. */
         if (!p->cpu_headroom_since) p->cpu_headroom_since = now;
         else if (now >= p->cpu_hold_until && now - p->cpu_headroom_since >= 2000000LL &&
-                 slack >= 12000 && slack >= interval / 3) {
+                 slack >= (interval < 24000 ? interval / 2 : 12000) && slack >= interval / 3) {
             playback_cpu_step(p, p->cpu_step - 1);
             p->cpu_headroom_since = now;
         }
@@ -2778,6 +2869,23 @@ static void wait_for_paused_input(const struct playback *p, int64_t now) {
     }
 }
 
+/* Between pictures: keys and commands wake the player at once, so it need not look for
+ * them every 3 ms. The cap keeps tap deadlines and the 25 Hz head pose on time. */
+static void wait_for_playing_input(const struct btn_state *b, int timeout_ms) {
+    static int64_t last_wake;
+    struct pollfd inputs[] = {
+        { .fd = b->stream_control, .events = POLLIN },
+        { .fd = b->fd, .events = POLLIN },
+        { .fd = b->rc_init ? b->rc_fd : -1, .events = POLLIN },
+    };
+    if (timeout_ms > 30) timeout_ms = 30;
+    if (poll(inputs, sizeof(inputs) / sizeof(inputs[0]), timeout_ms) == 0) return;
+    /* A closed input stays ready forever: never spin on it. */
+    int64_t now = now_us();
+    if (now - last_wake < 3000) usleep(3000);
+    last_wake = now_us();
+}
+
 /* The launcher is the only owner of EC lens dimming and OLED brightness (camera ALS
  * included); the player only signals it:
  *   /tmp/xreal_peek       exists while peek wants see-through lenses;
@@ -2806,21 +2914,11 @@ static int player_is_worn(void) {
     int fd = open("/dev/cap_sensor", O_RDWR);
     if (fd < 0) return -1;
     uint8_t state = 0;
-    /* IQS323: the state byte alone can flap. Require a plausible baseline
-     * on at least one channel and no strong contact on the other. */
+    /* Only the cached state byte. The raw channel reads (0x80044903, 0x8004490b) wait for the
+     * chip's ready interrupt without a timeout and hold the driver mutex meanwhile. When it
+     * never comes, the launcher hangs on the same mutex and the lenses stay clear after the
+     * glasses are put back on. Flapping is left to the delays in poll_proximity. */
     int rc = ioctl(fd, 0x80014901UL, &state);
-    if (!rc && state == 2) {
-        int near_base = 0;
-        for (int i = 0; i < 2; ++i) {
-            uint32_t raw = 0;
-            if (ioctl(fd, i ? 0x8004490bUL : 0x80044903UL, &raw) != 0) continue;
-            int count = raw & 65535, base = raw >> 16;
-            if (!base || !count) continue;
-            if (count > base + 128) rc = -1;
-            if (count >= base - 64 && count <= base + 32) near_base++;
-        }
-        if (!near_base) rc = -1;
-    }
     close(fd);
     if (rc != 0) return -1;
     if (state == 1) return 1;
@@ -3035,6 +3133,23 @@ static void poll_proximity(struct playback *p, int64_t now) {
     }
 }
 
+/* Headphones on the phone: an earbud taken out pauses the film, put back in resumes it. */
+static void poll_headphones(struct playback *p) {
+    int command = xreal_audio_take_remote();
+    if (!command || g_live) return;
+    if (command == 1) {
+        p->prox_paused = 0;             /* putting the glasses back on must not start it */
+        p->peek_paused = 0;
+        p->buttons->paused = 1;
+    } else if (p->prox_off_since_us && g_cfg.prox_pause_s > 0) {
+        p->prox_paused = p->buttons->paused;    /* glasses are off: go on when they are worn */
+    } else {
+        p->buttons->paused = 0;
+    }
+    printf("[phone-audio] headphones: %s\n", command == 1 ? "pause" : "play");
+    fflush(stdout);
+}
+
 /* Returns 1 for a new gesture. The first call only remembers the current sequence so a
  * gesture made before the player started is not replayed. */
 static int poll_temple_tap(int64_t now, int *count, char *side) {
@@ -3189,7 +3304,13 @@ static void update_spatial_audio(struct playback *p, int64_t now, int force) {
     float relative = source && !g_audio_pose_reset ? yaw-anchor : (force ? 0 : last_yaw);
     while (relative > 180) relative -= 360;
     while (relative < -180) relative += 360;
-    int angle = (int)relative;
+    float delta = relative - (float)last_yaw;
+    while (delta > 180) delta -= 360;
+    while (delta < -180) delta += 360;
+    int angle = (force || sent_mode != mode || delta >= 1.5f || delta <= -1.5f)
+        ? (int)lround(relative) : last_yaw;
+    if (angle > 180) angle -= 360;
+    if (angle < -180) angle += 360;
     if (force || sent_mode != mode || angle != last_yaw) {
         if (xreal_audio_set_spatial(&p->audio, mode, angle) == 0) {
             sent_mode = mode;
@@ -3207,6 +3328,7 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
         int64_t now = now_us();
         poll_proximity(p, now);
         poll_peek(p, now);
+        poll_headphones(p);
         update_spatial_audio(p, now, p->buttons->vol_changed);
         int phase_changed = p->buttons->paused != (p->paused_at_us != 0);
         int ui_changed = p->buttons->ui_dirty || p->buttons->vol_changed || phase_changed;
@@ -3216,6 +3338,7 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
             (void)audio_volume(&p->audio, g_cfg.volume);
             if (!g_no_audio) xreal_audio_set_gain(&p->audio, g_cfg.audio_boost);
             if (!g_no_audio) xreal_audio_send_delay(&p->audio, g_cfg.audio_delay_ms);
+            if (!g_no_audio) xreal_audio_send_phone_delay(&p->audio, g_cfg.phone_delay_ms);
         }
         if (p->buttons->paused) {
             if (!p->paused_at_us) {
@@ -3257,7 +3380,9 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
         report_stream(p, p->paused_at_us ? STREAM_PAUSED : STREAM_PLAYING, now);
         if (g_quit || (p->end_us && now >= p->end_us) || p->buttons->seek_delta ||
             p->buttons->seek_absolute_us >= 0) return 0;
-        if (p->paused_at_us && (p->buttons->resize_dirty || (g_direct && ui_changed))) {
+        int menu_closed = p->menu_drawn && !p->buttons->menu_open;
+        p->menu_drawn = !presenter->started && p->paused_at_us && p->buttons->menu_open;
+        if (p->paused_at_us && (p->buttons->resize_dirty || menu_closed || (g_direct && ui_changed))) {
             p->buttons->resize_dirty = 0;
             return 2;
         }
@@ -3265,13 +3390,42 @@ static int wait_for_position(struct playback *p, int64_t due_us) {
             int64_t position = now - p->clock_us;
             if (position >= due_us) return 1;
             int64_t rem = due_us - position;
-            useconds_t slp = rem > 4000 ? 3000 : (rem > 500 ? (useconds_t)(rem - 300) : 200);
-            usleep(slp);
+            if (rem > 4000) wait_for_playing_input(p->buttons, (int)((rem - 1000) / 1000));
+            else usleep(rem > 500 ? (useconds_t)(rem - 300) : 200);
             continue;
         }
         wait_for_paused_input(p, now_us());
     }
     return 0;
+}
+
+/* Without a presenter thread the playback loop draws the overlays itself. */
+static int planar_ui(const struct playback *p, int64_t now) {
+    return p->buttons->paused || now < p->progress_until || p->buttons->menu_open ||
+        now < p->buttons->hud_until;
+}
+
+/* Call after the picture is in d->planar. */
+static void draw_planar_ui(struct playback *p, struct display *d, int64_t pts, int64_t now) {
+    if (p->buttons->paused || now < p->progress_until) draw_progress(d, p->title, pts, p->duration);
+    if (p->buttons->menu_open) draw_menu(d, p->buttons, &g_cfg);
+    else if (now < p->buttons->hud_until) draw_hud(d, p->buttons, g_cfg.volume);
+    p->buttons->ui_dirty = 0;
+}
+
+struct planar_frame {
+    struct video *video;
+    struct display *display;
+    struct video_image *image;
+};
+
+static int render_planar_frame(void *ctx, uint8_t *dst) {
+    struct planar_frame *frame = ctx;
+    if (xreal_game && xreal_copy_i420_1080(&frame->video->fast_scaler, frame->video->frame, dst, 0))
+        return 0;
+    struct display target = *frame->display;
+    target.planar = dst;
+    return prepare_video(frame->video, &target, frame->image);
 }
 
 static int play_video(struct video *v, struct display *d, struct playback *p, int max_secs) {
@@ -3319,9 +3473,14 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
                present_stride, present_stride == 2 ? "nd" : "th", src_fps);
         fflush(stdout);
     }
-    p->adaptive_cpu = p->adaptive_cpu && v->hardware_decoder && !d->planar &&
-        fps.num > 0 && fps.den > 0 && (int64_t)fps.num <= 30LL * fps.den;
+    /* Compositor YUV needs ~5 ms of CPU per picture, so files up to 60 fps can leave the
+     * top step too. Live input has no slack to measure and keeps its startup clock. */
+    int compositor_file = d->compositor_yuv && !g_live;
+    int64_t max_adaptive_fps = compositor_file ? 60 : 30;
+    p->adaptive_cpu = p->adaptive_cpu && v->hardware_decoder && (!d->planar || compositor_file) &&
+        fps.num > 0 && fps.den > 0 && (int64_t)fps.num <= (max_adaptive_fps + 1) * fps.den;
     p->cpu_floor = v->stream->codecpar->width <= 1280 && v->stream->codecpar->height <= 720 ? 0 : 1;
+    if (compositor_file && (src_fps > 31.0 || depth3d_enabled())) p->cpu_floor = CPU_DEPTH;
     int audio_index = v->audio_stream_index;
     if (!g_no_audio && !g_audio_url && audio_index < 0)
         audio_index = av_find_best_stream(v->format, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
@@ -3345,6 +3504,15 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     g_direct = g_live && d->rgb565 && d->num_buffers >= 4 &&
                access("/usrdata/opt/var/nodirect", F_OK) != 0;
     for (int i = 0; i < d->num_buffers; i++) if (!d->cached_pixels[i]) g_direct = 0;
+    int (*submit_planes)(int (*)(void *, uint8_t *), void *) = NULL;
+    if (d->compositor_yuv && g_live && xreal_game == GAME_H264 &&
+        getenv("XREAL_STEAM_AU") && !getenv("XREAL_DISABLE_PLANES"))
+        submit_planes = dlsym(RTLD_DEFAULT, "xreal_comp_render_i420");
+    int scanout = submit_planes && g_stretch && !getenv("XREAL_DISABLE_SCANOUT");
+    if (d->compositor_yuv && !g_live && !xreal_game && !getenv("XREAL_DISABLE_PLANES")) {
+        d->finish_i420 = dlsym(RTLD_DEFAULT, "xreal_comp_finish_i420");
+        if (d->finish_i420) d->prepare_i420 = dlsym(RTLD_DEFAULT, "xreal_comp_prepare_i420");
+    }
     xreal_vdec_allow_live_drop(v->hardware_decoder, xreal_game == GAME_H264 && !g_direct);
     printf("[player] %s (%d display buffers)\n",
            g_direct ? "direct conversion into display buffers (no compose copy)" : "copy path",
@@ -3532,7 +3700,15 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
             __atomic_store_n(&p->presenter.next_video_us, vsync_slot(p->clock_us + pts - g_lead_us),
                              __ATOMIC_RELAXED);
         int64_t prepare_start = now_us();
-        if (prepare_video(v, d, image) != 0) return -1;
+        /* The compositor calls render_planar_frame before returning. The
+         * decoder keeps the source valid until the next wait or decode. */
+        int planes = submit_planes && !p->presenter.started && !planar_ui(p, prepare_start);
+        if (!planes) {
+            struct planar_frame movie = {v, d, image};
+            d->prepared_i420 = d->prepare_i420 && !p->presenter.started && !planar_ui(p, prepare_start) &&
+                !d->prepare_i420(render_planar_frame, &movie);
+            if (!d->prepared_i420 && prepare_video(v, d, image) != 0) return -1;
+        }
         v->prepare_us += now_us() - prepare_start;
         if (g_live) {
             static int64_t report_at, prep0, dec0, frames0;
@@ -3584,8 +3760,10 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
                         if (g_direct) direct_next = (direct_next + 1) % d->num_buffers;
                         image->buffer = g_direct ? direct_next : -1;
                         resized = 1;
-                    } else if (show_frame(d) != 0) {
-                        return -1;
+                    } else {
+                        if (d->planar) draw_planar_ui(p, d, last_pts, now_us());
+                        if (show_frame(d) != 0) return -1;
+                        resized = 1;   /* the overlay is painted into this picture */
                     }
                     continue;
                 }
@@ -3606,15 +3784,30 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
                                   duration, p->progress_until) != 0) return -1;
             image_index ^= 1;
         } else {
-            if (p->buttons->paused || submit_begin < p->progress_until)
-                draw_progress(d, p->title, pts, duration);
-            if (show_frame(d) != 0) return -1;
+            int overlay = planar_ui(p, submit_begin);
+            struct planar_frame frame = {v, d, image};
+            int published = scanout && planes && !overlay && xreal_vdec_publish(v->hardware_decoder, v->frame);
+            if (!published && (!planes || overlay || submit_planes(render_planar_frame, &frame))) {
+                if (planes && prepare_video(v, d, image) != 0) return -1;
+                if (overlay) {
+                    /* A key pressed while waiting: the prepared picture is in the compositor. */
+                    if (d->prepared_i420 && prepare_video(v, d, image) != 0) return -1;
+                    draw_planar_ui(p, d, pts, submit_begin);
+                }
+                if (show_frame(d) != 0) return -1;
+            }
         }
         paused_seek = 0;
         int64_t submitted_at = now_us();
         if (p->have_frame && !p->paused_at_us && submitted_at - (p->clock_us + pts - g_lead_us) > interval / 4)
             boost_playback_cpu(p);
-        if (!p->presenter.started) v->submit_us += submitted_at - submit_begin;
+        if (!p->presenter.started) {
+            v->submit_us += submitted_at - submit_begin;
+            if (g_live) {
+                g_st_show += submitted_at - submit_begin;
+                g_st_shown++;
+            }
+        }
         if (last_rendered_at > 0) {
             int64_t dt = submitted_at - last_rendered_at;
             if (dt < dt_min) dt_min = dt;
@@ -3727,14 +3920,60 @@ static int ensure_decoder_memory(int width, int height) {
            free_kb, need, width, height);
     fflush(stdout);
     int paused = game_dp_mode(1);
-    for (int i = 0; i < 20; i++) {
+    /* No transition means no pool release to wait for in the portal. */
+    if (!paused && xreal_game == GAME_H264 && getenv("XREAL_STEAM_AU")) return 0;
+    /* Steam's receiver holds DP off across changes of H.264 parameters.
+     * With Depth 3D active the available pool settles near 60 MB. Check
+     * the actual free memory twice before proceeding. Keep the original
+     * two-second budget if it is still low or keeps changing. */
+    int steam = xreal_game == GAME_H264 && getenv("XREAL_STEAM_AU");
+    int step = steam ? 25000 : 100000, settled = 0;
+    for (int elapsed = 0; elapsed < 2000000 && !g_quit; elapsed += step) {
+        long previous = free_kb;
         free_kb = mmz_remain_kb();
         if (free_kb >= need) break;
-        usleep(100000);
+        if (steam && elapsed && free_kb >= 60000 && free_kb == previous) break;
+        /* Files: with Depth 3D on, 60 MB is all there is. Stop once it no longer grows. */
+        settled = free_kb >= 50000 && free_kb == previous ? settled + 1 : 0;
+        if (!steam && settled >= 3) break;
+        usleep(step);
     }
     printf("[player] MMZ free after DP pause: %ld KB (need %ld KB)\n", free_kb, need);
     fflush(stdout);
     return paused;
+}
+
+/* In Steam, the parent can keep event0 open between H.264 decoders.
+ * Acknowledge the grab on the reverse side of the video socket. Older
+ * receivers provide no descriptor and use the original per-player grab. */
+static int open_player_buttons(void) {
+    const char *key = xreal_game == GAME_H264 && getenv("XREAL_STEAM_AU")
+        ? getenv("XREAL_STEAM_BUTTONS") : NULL;
+    int fd = -1, held = 0;
+    if (key && (!strncmp(key, "held:", 5) || !strncmp(key, "open:", 5))) {
+        char *end;
+        long n = strtol(key + 5, &end, 10);
+        if (!*end && n > 2 && n <= INT32_MAX) {
+            int flags = fcntl((int)n, F_GETFL);
+            if (flags >= 0 && (flags & O_NONBLOCK)) {
+                fd = (int)n;
+                held = key[0] == 'h';
+            }
+        }
+    }
+    int shared = fd >= 0;
+    if (!shared) fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
+    if (fd < 0) return -1;
+    if (!held && ioctl(fd, EVIOCGRAB_REQ, 1) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (shared) {
+        struct input_event_64 events[16];
+        for (int i=0; i<16 && read(fd, events, sizeof events)>0; ++i) {}
+        (void)send(STDIN_FILENO, "K", 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+    }
+    return fd;
 }
 
 #include "steam_menu.h"
@@ -3744,6 +3983,7 @@ int main(int argc, char **argv) {
     printf("[t %lld] player start\n", (long long)(now_us() / 1000));
     load_config();
     xreal_audio_set_delay_ms(g_cfg.audio_delay_ms);
+    xreal_audio_set_phone_delay_ms(g_cfg.phone_delay_ms);
     g_stretch = g_cfg.stretch;
     g_rgb565 = g_cfg.rgb565;
 
@@ -3763,6 +4003,7 @@ int main(int argc, char **argv) {
     while (argc > 1) {
         if (strcmp(argv[1], "--vdec-probe") == 0) return xreal_vdec_probe();
         if (!strcmp(argv[1], "--game")) xreal_game = GAME_H264;
+        else if (!strcmp(argv[1], "--game-hevc")) { xreal_game = GAME_H264; xreal_game_hevc = 1; }
         else if (!strcmp(argv[1], "--game-ts")) xreal_game = GAME_TS;
         else if (strcmp(argv[1], "--yuv") == 0) native_yuv = 1;
         else if (strcmp(argv[1], "--hwdecode") == 0) hardware_decode = 1;
@@ -3819,7 +4060,7 @@ int main(int argc, char **argv) {
         argv++;
     }
     if (argc < 2) {
-        puts("Usage: xreal_miniplay --demo [seconds] | xreal_miniplay [--game | --game-ts] [--hwdecode] [--audio-mode stereo|3d|head|mute] [--argb] [--stretch] <media> [seconds]");
+        puts("Usage: xreal_miniplay --demo [seconds] | xreal_miniplay [--game | --game-hevc | --game-ts] [--hwdecode] [--audio-mode stereo|3d|head|mute] [--argb] [--stretch] <media> [seconds]");
         return 1;
     }
 
@@ -3832,7 +4073,7 @@ int main(int argc, char **argv) {
         g_live = 1;
         g_airmouse = 0;
         if (xreal_game == GAME_H264) g_no_audio = 1;
-        printf("[game] %s\n", xreal_game == GAME_TS ? "MPEG-TS shared timestamps" : "Annex B video only");
+        printf("[game] %s\n", xreal_game == GAME_TS ? "MPEG-TS shared timestamps" : xreal_game_hevc ? "Annex B HEVC video only" : "Annex B video only");
     }
     if (stream_control >= 0) {
         int flags = fcntl(stream_control, F_GETFL);
@@ -3884,9 +4125,10 @@ int main(int argc, char **argv) {
         return 0;
     }
     char saved_freq[32] = {0};
-    int boosted = (set_cpu_max_freq(playback_frequencies[CPU_FAST], saved_freq, sizeof(saved_freq)) == 0);
+    int startup_step = xreal_game == GAME_H264 ? CPU_SW_HD : CPU_FAST;
+    int boosted = (set_cpu_max_freq(playback_frequencies[startup_step], saved_freq, sizeof(saved_freq)) == 0);
     playback.adaptive_cpu = boosted;
-    playback.cpu_step = CPU_FAST;
+    playback.cpu_step = startup_step;
     int restore_dp = xreal_game && game_dp_mode(1);
     int paused_dp_for_decoder = 0;
     if (unload_pilot_for_playback() < 0) goto cleanup;
@@ -3942,21 +4184,27 @@ int main(int argc, char **argv) {
      * its 8 MB pool into the free hole that task buffer needed, and 1080p High failed
      * with AR_ERR_VDEC_NOMEM at 64 MB free. Decode the first picture before the display
      * pool exists; the display then fits into what is left. play_video() shows it first. */
+    if (g_quit) goto cleanup;
     if (!demo && video.hardware_decoder) video.prefetched = decode_video(&video);
+    if (g_quit) goto cleanup;
     /* The hardware decoder allocates its frames from the same MMZ only after the
      * first packets: four 1080p display buffers left too little even for 576p. */
     int reserve_mmz = stream_control >= 0 || (!demo && video.hardware_decoder);
-    if (!native_yuv && !demo && video.frame && video.frame->width >= 64 && video.frame->width <= OLED_WIDTH &&
-        video.frame->height >= 72 && video.frame->height <= OLED_HEIGHT &&
-        (video.frame->format == AV_PIX_FMT_YUV420P || video.frame->format == AV_PIX_FMT_YUVJ420P)) {
+    /* Software decoding has no picture yet: go by the stream header. Without this it took
+     * the YUV -> RGB565 -> YUV detour, ~50 ms per picture instead of ~5. */
+    int decoded = !demo && video.prefetched > 0 && video.frame;
+    int yuv_w = decoded ? video.frame->width : req_w, yuv_h = decoded ? video.frame->height : req_h;
+    int yuv_fmt = demo || !video.stream ? AV_PIX_FMT_NONE : decoded ? video.frame->format : video.stream->codecpar->format;
+    if (!native_yuv && !demo && yuv_w >= 64 && yuv_w <= OLED_WIDTH && yuv_h >= 72 && yuv_h <= OLED_HEIGHT &&
+        (yuv_fmt == AV_PIX_FMT_YUV420P || yuv_fmt == AV_PIX_FMT_YUVJ420P)) {
         int (*comp_active)(void) = dlsym(RTLD_DEFAULT,"xreal_comp_active");
         const char *opt=getenv("XREAL_NATIVE_YUV");
         native_yuv=comp_active && comp_active() && !(opt && opt[0]=='0');
     }
     if (open_display(&display, native_yuv && !demo, req_w, req_h, reserve_mmz) != 0) goto cleanup;
 
-    btn.fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
-    if (btn.fd < 0 || ioctl(btn.fd, EVIOCGRAB_REQ, 1) != 0) {
+    btn.fd = open_player_buttons();
+    if (btn.fd < 0) {
         puts("Cannot grab the temple buttons on /dev/input/event0");
         goto cleanup;
     }
@@ -3990,6 +4238,10 @@ int main(int argc, char **argv) {
         fflush(stdout);
         int64_t initial_seek = btn.seek_absolute_us;
         int result = play_video(&video, &display, &playback, max_secs);
+        /* The decoder took the memory of the compositor buffers: nothing was shown yet.
+         * Software decoding gives that memory back. */
+        if (result != 0 && !playback.have_frame && display.compositor_yuv && video.hardware_decoder)
+            playback.hardware_decode_failed = 1;
         if (result != 0 && playback.hardware_decode_failed && !g_quit && !g_live) {
             int64_t resume = playback.have_frame && playback.stream_seekable
                 ? playback.stream_position : initial_seek;
@@ -4006,6 +4258,7 @@ int main(int argc, char **argv) {
                                       g_audio_url ? -1 : audio_track) < 0) goto cleanup;
                 xreal_audio_set_gain(&playback.audio, g_cfg.audio_boost);
                 xreal_audio_send_delay(&playback.audio, g_cfg.audio_delay_ms);
+                xreal_audio_send_phone_delay(&playback.audio, g_cfg.phone_delay_ms);
                 update_spatial_audio(&playback, now_us(), 1);
             }
             btn.seek_absolute_us = resume;
@@ -4027,6 +4280,13 @@ int main(int argc, char **argv) {
 cleanup:
     report_stream(&playback, g_quit ? STREAM_STOPPED : status ? STREAM_ERROR : STREAM_ENDED, now_us());
     stop_presenter(&playback.presenter);
+    /* Quitting while the panel is off (glasses removed, peek) must not leave it dark. */
+    if ((playback.prox_off || playback.peek) && g_disp_set_screen) {
+        (void)g_disp_set_screen(1);
+        restore_eye_layers(&playback);
+        if (playback.peek) lens_signal_peek(0);
+        lens_kick();
+    }
     if (g_audio_imu) {
         xreal_imu_stop(g_audio_imu);
         g_audio_imu = NULL;

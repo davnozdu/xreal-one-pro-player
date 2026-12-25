@@ -339,8 +339,45 @@ static inline uint8x16_t expand_range(uint8x16_t v, int range) {
     return v;
 }
 
-static void copy_expanded(uint8_t *dst, const uint8_t *src, int width, int range) {
+/* expand_range() for a whole row, 64 bytes per turn. The prefetch matters most: the picture
+ * was just written by the decoder, so every line comes from the memory. */
+static int copy_expanded_luma(uint8_t *dst, const uint8_t *src, int width) {
+    const uint8x16_t black = vdupq_n_u8(16), k = vdupq_n_u8(42);
     int x = 0;
+    for (; x + 64 <= width; x += 64) {
+        __builtin_prefetch(src + x + 384);
+        uint8x16_t v[4];
+        for (int i = 0; i < 4; i++) {
+            uint8x16_t a = vqsubq_u8(vld1q_u8(src + x + i * 16), black);
+            v[i] = vqaddq_u8(a, vrshrn_high_n_u16(vrshrn_n_u16(vmull_u8(vget_low_u8(a), vget_low_u8(k)), 8),
+                                                  vmull_high_u8(a, k), 8));
+        }
+        for (int i = 0; i < 4; i++) vst1q_u8(dst + x + i * 16, v[i]);
+    }
+    return x;
+}
+
+static int copy_expanded_chroma(uint8_t *dst, const uint8_t *src, int width) {
+    const uint8x16_t mid = vdupq_n_u8(128);
+    const int8x16_t k = vdupq_n_s8(71);
+    int x = 0;
+    for (; x + 64 <= width; x += 64) {
+        __builtin_prefetch(src + x + 384);
+        uint8x16_t v[4];
+        for (int i = 0; i < 4; i++) {
+            int8x16_t a = vreinterpretq_s8_u8(veorq_u8(vld1q_u8(src + x + i * 16), mid));
+            int16x8_t lo = vrsraq_n_s16(vmovl_s8(vget_low_s8(a)), vmull_s8(vget_low_s8(a), vget_low_s8(k)), 9);
+            int16x8_t hi = vrsraq_n_s16(vmovl_high_s8(a), vmull_high_s8(a, k), 9);
+            v[i] = veorq_u8(vreinterpretq_u8_s8(vqmovn_high_s16(vqmovn_s16(lo), hi)), mid);
+        }
+        for (int i = 0; i < 4; i++) vst1q_u8(dst + x + i * 16, v[i]);
+    }
+    return x;
+}
+
+static void copy_expanded(uint8_t *dst, const uint8_t *src, int width, int range) {
+    int x = range == XREAL_RANGE_LUMA ? copy_expanded_luma(dst, src, width) :
+            range == XREAL_RANGE_CHROMA ? copy_expanded_chroma(dst, src, width) : 0;
     for (; x + 16 <= width; x += 16) vst1q_u8(dst + x, expand_range(vld1q_u8(src + x), range));
     if (x < width) {
         uint8_t tail[16] = {0};

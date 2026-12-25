@@ -1,3 +1,4 @@
+#include "xreal_nal_fast.h"
 #include "xreal_vdec.h"
 #include "xreal_frame.h"
 #include <sys/mman.h>
@@ -61,11 +62,32 @@ _Static_assert(sizeof(struct decoder_packet) == 56, "decoder packet ABI");
 _Static_assert(sizeof(struct decoder_frame) == 56, "decoder frame ABI");
 _Static_assert(offsetof(struct frame_metadata, stride_y) == 0x70, "decoder metadata ABI");
 
-enum { VDEC_REORDER_DEPTH = 4, VDEC_READY_CAP = 3, VDEC_SLOTS = 8, VDEC_LOOKAHEAD = 96, VDEC_MAX_PENDING = 16 };
+enum { VDEC_REORDER_DEPTH = 4, VDEC_READY_CAP = 3, VDEC_SLOTS = 8, VDEC_LOOKAHEAD = 96, VDEC_MAX_PENDING = 16, VDEC_FILE_QUEUE = 4, VDEC_FILE_STARVED = 4 };
 enum { VDEC_TIMESTAMPS = VDEC_LOOKAHEAD + VDEC_MAX_PENDING + VDEC_SLOTS };
 /* Bound the decoder's reference surfaces independently of the torrent ring.
  * 12.5 MiB fits four aligned 1080p NV12 surfaces, with a little headroom. */
 #define VDEC_REFERENCE_BUDGET (12u * 1024u * 1024u + 512u * 1024u)
+
+/* libmpi_vdec.so calls these through its PLT, so the program's copies win over its own. */
+#define VDEC_EXPORT __attribute__((visibility("default"), used))
+VDEC_EXPORT int h264_find_nal_unit(const uint8_t *b, int n, int *start, int *end) { return nal_find_unit(b, n, start, end); }
+VDEC_EXPORT int h265_find_nal_unit(const uint8_t *b, int n, int *start, int *end) { return nal_find_unit(b, n, start, end); }
+VDEC_EXPORT int h264_nal_to_rbsp(const uint8_t *nal, int *n, uint8_t *out, int *room) { return nal_unescape(nal, n, out, room); }
+VDEC_EXPORT int h265_nal_to_rbsp(const uint8_t *nal, int *n, uint8_t *out, int *room) { return nal_unescape(nal, n, out, room); }
+
+/* Files shown straight from the decoder's buffers. Its pool (10-12 pictures at 1080p) also holds
+ * the references, so only this many may be kept; further pictures are copied as before. */
+#define VDEC_FILE_HOLD 3
+/* The library asks for a stream buffer of 2073600 bytes. The decoder stops at two unfetched
+ * pictures and leaves about three packets in there: 2 MB in a heavy scene. Sending into a full
+ * buffer blocks, and the thread that would fetch the pictures is the same one: this is how
+ * films froze on resume. Never fill it up. */
+#define VDEC_STREAM_BYTES 2000000u
+/* Pictures the decoder may have out at once, waiting or kept by the player. The library sets 3,
+ * which leaves nothing in reserve once the player keeps two of them. Each one more adds a
+ * picture (3060 KB at 1080p) to the decoder's pool. */
+#define VDEC_LIBRARY_DISPLAY 3
+#define VDEC_FILE_DISPLAY 5
 
 struct vdec_slot {
     int64_t pts;
@@ -76,6 +98,7 @@ struct vdec_slot {
     int in_use;
     int held, release_req;   /* live zero-copy: decoder frame kept until the picture is shown */
     int scanout_layout;
+    int stale;        /* the CPU cache has not been cleared of the previous picture yet */
     struct decoder_frame hw;
 };
 
@@ -97,6 +120,10 @@ struct xreal_vdec {
     int queue[VDEC_SLOTS];
     int ready_q[VDEC_READY_CAP];
     int q_count, reorder_depth, ready_head, ready_tail, ready_count, current_slot;
+    int starved;      /* waits without a picture although the queue was full, lately */
+    int64_t starved_us;
+    int file_queue;   /* packets a file keeps in the decoder; grows to max_pending on demand */
+    int file_started; /* a picture has come out since the start or the last seek */
     int active, fps, width, height, bitrate, pending, max_pending, eof, pts_logged, live, level;
     int coded_w, coded_h;   /* with the rows the stream crops away: 1088 for 1080 */
     int out_w, out_h;       /* visible part of a scaled picture, 0 = not scaled */
@@ -106,6 +133,11 @@ struct xreal_vdec {
     int (*send_stream)(int, const struct vdec_stream *, int);
     int skipped;   /* live: decoded pictures dropped because a newer one was already ready */
     int live_aud, live_idle, live_zero, allow_live_drop;
+    int display;              /* files: pictures the decoder may have out, 0 = not chosen yet */
+    uint32_t sent_size[64];   /* sizes of the last packets sent */
+    unsigned sent;
+    int (*query)(int, uint32_t *);
+    int kept, copied;         /* pictures shown without / with a copy */
     int64_t st_read_us, st_hw_us, st_copy_us;   /* live stats, taken by xreal_vdec_take_stats */
     /* cached CPU mappings of the decoder's output buffers (its pool is small and fixed):
      * mapping 3 MB per picture cost several ms */
@@ -121,7 +153,9 @@ struct xreal_vdec {
     pthread_cond_t cond;
     pthread_t thread;
     int sync_init, thread_running, stop_thread, thread_eof, thread_err;
-    int (*start)(void *, int, int, int, int, int, int, int, int);
+    /* The last two are a stream header and its size. They are passed on the stack, so leaving
+     * them out makes the library read whatever lies there: std::bad_alloc when it is not 0. */
+    int (*start)(void *, int, int, int, int, int, int, int, int, const void *, int);
     int (*stop)(void *);
     int (*release)(void *);
     int (*send)(void *, const struct decoder_packet *);
@@ -216,6 +250,60 @@ static void apply_output(struct xreal_vdec *d) {
     fflush(stdout);
 }
 
+static int free_video_memory_kb(void) {
+    FILE *f = fopen("/proc/media-mem", "r");
+    if (!f) return 0;
+    char line[512];
+    int kb = 0;
+    while (fgets(line, sizeof(line), f)) {
+        const char *p = strstr(line, "remain=");
+        if (p) kb = (int)strtol(p + 7, NULL, 10);
+    }
+    fclose(f);
+    return kb;
+}
+
+/* Before the first start: how many pictures the memory allows to have out. Without room for at
+ * least one more than the library's three the pictures are copied, as before. */
+static void choose_display(struct xreal_vdec *d, int references) {
+    if (d->live || !d->live_zero || d->display) return;
+    /* Measured at 1080p with three pictures out: H.264 57 MB, HEVC 46 MB with five references;
+     * the three display buffers made after the first picture take 9 MB more. */
+    int picture = (int)((int64_t)3060 * d->coded_w * d->coded_h / (1920 * 1088)) + 1;
+    int need = (d->vendor_codec == 2 ? 15 * picture + (references > 5 ? (references - 5) * picture : 0)
+                                     : 19 * picture) + 9200 + 1500;
+    int left = free_video_memory_kb() - need;
+    int extra = left > 0 ? left / picture : 0;
+    d->display = VDEC_LIBRARY_DISPLAY + extra;
+    if (d->display > VDEC_FILE_DISPLAY) d->display = VDEC_FILE_DISPLAY;
+    d->display = env_int("XREAL_VDEC_DISPLAY", d->display);
+    if (d->display <= VDEC_LIBRARY_DISPLAY) d->live_zero = 0;
+    /* H.264: with pictures kept back the decoder stops with packets unread, after almost every
+     * seek and in streams without B-frames; more packets (10, 12) or pictures (9, 10) did not
+     * help (2026-12-24). Returning them at once does. */
+    if (d->vendor_codec != 2 && !getenv("XREAL_FILE_ZERO")) d->live_zero = 0;
+    if (d->live_zero && !getenv("XREAL_VDEC_PENDING")) d->max_pending += d->display - VDEC_LIBRARY_DISPLAY;
+    printf("[vdec] %d MB over the need: %s\n", left / 1024, d->live_zero ? "pictures without a copy" : "copying pictures");
+}
+
+/* The library asks the decoder to scale to the film size without the rows the stream
+ * hides: all 1088 were squeezed into 1080, blurred and up to 7 rows off at the bottom. The
+ * parameters read back have no output size, and writing them as they are ends the scaling. */
+static void apply_display(struct xreal_vdec *d) {
+    int (*get)(int, uint32_t *) = dlsym(RTLD_DEFAULT, "AR_MPI_VDEC_GetChnParam");
+    int (*set)(int, const uint32_t *) = dlsym(RTLD_DEFAULT, "AR_MPI_VDEC_SetChnParam");
+    uint32_t param[64] = {0};
+    int ok = get && set && get(0, param) == 0 && param[0] == (d->vendor_codec == 2 ? 265u : 96u);
+    if (ok) {
+        if (!d->live && d->live_zero) param[4] = (uint32_t)d->display;
+        param[5] = param[6] = 0;
+        ok = set(0, param) == 0;
+    }
+    if (ok || d->live || !d->live_zero) return;
+    puts("[vdec] display count refused: copying pictures");
+    d->live_zero = 0;
+}
+
 static int start_decoder(struct xreal_vdec *d) {
     int profile = env_int("XREAL_VDEC_PROFILE", d->vendor_codec == 2 ? 1 : 3);
     int high_res = (d->width * d->height) > (1280 * 720);
@@ -253,11 +341,12 @@ static int start_decoder(struct xreal_vdec *d) {
     if (pending > VDEC_MAX_PENDING) pending = VDEC_MAX_PENDING;
     d->max_pending = env_int("XREAL_VDEC_PENDING", d->live ? 1 : pending);
     if (d->max_pending > VDEC_MAX_PENDING) d->max_pending = VDEC_MAX_PENDING;
+    choose_display(d, references);
     printf("[vdec] start profile=%d queue=%d refs=%d %dx%d br=%d fps=%d level=%d pending=%d\n",
             profile, queued_frames, references, d->width, d->height, d->bitrate, d->fps, d->level, d->max_pending);
     {
         int rc = d->start(d->handle, d->vendor_codec, profile, d->width, d->height,
-                          d->bitrate, d->fps, queued_frames, references);
+                          d->bitrate, d->fps, queued_frames, references, NULL, 0);
         if (vdbg_on()) { printf("[vdbg] start rc=%d %dx%d q=%d refs=%d\n", rc, d->width, d->height, queued_frames, references); fflush(stdout); }
         if (rc != 0) return -1;
     }
@@ -267,6 +356,7 @@ static int start_decoder(struct xreal_vdec *d) {
     }
     d->active = 1;
     d->out_w = d->out_h = 0;
+    apply_display(d);
     apply_output(d);
     return 0;
 }
@@ -357,6 +447,8 @@ static void drop_maps(struct xreal_vdec *d) {
 void xreal_vdec_close(struct xreal_vdec *d) {
     if (!d) return;
     stop_worker(d);
+    if (!d->live && d->kept + d->copied)
+        printf("[vdec] pictures without a copy: %d, copied: %d, queue %d\n", d->kept, d->copied, d->file_queue);
     if (d->munmap_cache) drop_maps(d);
     if (d->active) {
         drain_ready(d);
@@ -410,8 +502,9 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
     int steam = xreal_game == GAME_H264 && getenv("XREAL_STEAM_AU");
     d->live_idle = env_int("XREAL_LIVE_IDLE", steam ? 5 : (xreal_game ? 2 : 20));
     /* Files too: the picture is read once, straight from the cached decoder mapping,
-     * instead of being copied to a slot first (3 MB per 1080p picture). */
-    d->live_zero = d->live ? env_int("XREAL_LIVE_ZERO", 1) : env_int("XREAL_FILE_ZERO", 0);
+     * instead of being copied to a slot first (3 MB per 1080p picture). Off from 2026-12-23
+     * while films froze on resume; receive_file() and VDEC_FILE_HOLD are the answer to that. */
+    d->live_zero = d->live ? env_int("XREAL_LIVE_ZERO", 1) : env_int("XREAL_FILE_ZERO", 1);
     d->sps_fix = xreal_game == GAME_H264 && d->vendor_codec == 1 && env_int("XREAL_GAME_SPS_FIX", 1);
     if (d->live_idle < 1) d->live_idle = 1;
     d->ahead_limit = d->live && xreal_game != GAME_TS ? 1 : VDEC_LOOKAHEAD;
@@ -467,6 +560,7 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
     d->send = dlsym(library, "XrlinuxCodecSendPacketBuffer");
     d->receive = dlsym(library, "XrlinuxCodecAcquireFrameBuffer");
     d->release_frame = dlsym(library, "XrlinuxCodecReleaseFrameBuffer");
+    d->query = dlsym(RTLD_DEFAULT, "AR_MPI_VDEC_QueryStatus");
     if (!create || !d->start || !d->stop || !d->release ||
         !d->send || !d->receive || !d->release_frame) goto fail;
     d->send_stream = dlsym(RTLD_DEFAULT, "AR_MPI_VDEC_SendStream");
@@ -499,6 +593,7 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
     if (create(&d->handle) != 0 || !d->handle || start_decoder(d) != 0) goto fail;
     /* The library loads libmpi_vdec itself, at the latest while it starts. */
     if (!d->send_stream) d->send_stream = dlsym(RTLD_DEFAULT, "AR_MPI_VDEC_SendStream");
+    if (!d->query) d->query = dlsym(RTLD_DEFAULT, "AR_MPI_VDEC_QueryStatus");
     if (d->vendor_codec == 2 && !d->send_stream) goto fail;
     printf("Hardware %s decoder ready: %dx%d at %d fps (cached=%d)\n", d->codec_name,
            d->width, d->height, d->fps, !!(d->mmap_cache && d->munmap_cache && d->invalid_cache_pa));
@@ -654,7 +749,27 @@ static int send_packet(struct xreal_vdec *d, AVFormatContext *format) {
     d->ahead_count--;
     if (result != 0) return -1;
     d->pending++;
+    d->sent_size[d->sent++ % 64] = size;
     return 1;
+}
+
+static uint32_t last_packets(const struct xreal_vdec *d, unsigned count) {
+    uint32_t bytes = 0;
+    if (count > 64) count = 64;
+    for (unsigned i = 1; i <= count && i <= d->sent; i++) bytes += d->sent_size[(d->sent - i) % 64];
+    return bytes;
+}
+
+/* Does the next packet fit into the driver's stream buffer? Only near the limit is the decoder
+ * asked: words 3, 6 and 7 of the channel status are packets not read yet, received, decoded.
+ * The packet being read still takes its place, and one that does not fit at the end of the
+ * ring starts over at its beginning, so up to its own size may be lost there. */
+static int stream_room(const struct xreal_vdec *d) {
+    uint32_t next = d->ahead_count ? (uint32_t)d->ahead[d->ahead_head]->size : 0;
+    if (d->pending <= 0 || last_packets(d, (unsigned)d->pending) + 2 * next <= VDEC_STREAM_BYTES) return 1;
+    uint32_t status[64] = {0};
+    if (!d->query || d->query(0, status) != 0) return 0;
+    return status[6] == status[7] || last_packets(d, status[3] + 1) + 2 * next <= VDEC_STREAM_BYTES;
 }
 
 /* The firmware outputs pictures in display order but can echo decode-order PTS.
@@ -703,16 +818,78 @@ static int send_packet_now(struct xreal_vdec *d, AVFormatContext *format) {
  * sleeps in the read as before instead of polling. */
 #define GAME_PICTURE_WAIT_US 100000
 
+/* Files without a copy: feed and fetch in turns so that neither can block the other.
+ * 1 = picture, 0 = end of the film, -1 = decoder failure. */
+static int receive_file(struct xreal_vdec *d, AVFormatContext *format, struct decoder_frame *hw) {
+    int64_t begin = vdec_now_us(), since = begin;
+    /* A packet without a free picture keeps the decoder service polling: 12 % of a core all
+     * through a film with ten packets queued, nothing with four. */
+    if (!d->file_queue) d->file_queue = d->max_pending < VDEC_FILE_QUEUE ? d->max_pending : VDEC_FILE_QUEUE;
+    for (;;) {
+        while (!d->eof && d->pending < d->file_queue && stream_room(d)) {
+            if (send_packet(d, format) < 0) return -1;
+            begin = since = vdec_now_us();   /* a slow network is not a decoder failure */
+        }
+        if (d->eof && d->pending <= 0) return 0;
+        memset(hw, 0, sizeof(*hw));
+        /* waits up to 40 ms for a picture by itself, or comes back at once */
+        int64_t asked = vdec_now_us();
+        if (d->receive(d->handle, hw, 0) == 0 && hw->metadata) {
+            d->file_started = 1;
+            return 1;
+        }
+        if (d->stop_thread) return -1;
+        pthread_mutex_lock(&d->lock);
+        release_requested(d);   /* the decoder may be waiting for one of these */
+        int waiting = d->ready_count;
+        pthread_mutex_unlock(&d->lock);
+        int64_t now = vdec_now_us();
+        if (waiting && !d->eof) begin = now;   /* one is left to show, always so in a pause */
+        if (now - begin > (d->eof ? 300000 : 5000000)) return d->eof ? 0 : -1;
+        /* Ask for the state only after a real wait. Asking every millisecond was the one thing
+         * new when the decoder service hung twice at the start of a film (2026-12-24). */
+        if (!d->eof && now - since >= 30000) {
+            uint32_t status[64] = {0};
+            int known = d->query && d->query(0, status) == 0;
+            since = now;
+            if (!known || (!status[3] && status[6] == status[7])) {
+                /* All is decoded and no picture came out: the stream needs more packets. Before
+                 * the first picture after a seek that says nothing about the rest of it. */
+                if (d->pending < 48 && stream_room(d)) {
+                    if (d->file_started && !waiting && d->file_queue < d->max_pending) d->file_queue++;
+                    if (send_packet(d, format) < 0) return -1;
+                    begin = since = vdec_now_us();
+                }
+            } else if (!waiting && d->live_zero && !status[4]) {
+                /* Packets left unread: pictures kept back may be what the decoder is short of. */
+                d->starved = now - d->starved_us < 10000000 ? d->starved + 1 : 1;
+                d->starved_us = now;
+                if (d->starved >= VDEC_FILE_STARVED) {
+                    puts("[vdec] decoder short of pictures: copying from here on");
+                    d->live_zero = 0;
+                }
+            }
+        }
+        if (now - asked < 1000) usleep(1000);
+    }
+}
+
 static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
     int64_t t_start = vdec_now_us(), t_read = 0;
-    while (!d->eof && d->pending < d->max_pending) {
+    /* Files, copied or not: heavy packets sent without looking at the stream buffer overwrote
+     * unread ones, and half a picture came out as an old one. */
+    int file = !d->live;
+    while (!file && !d->eof && d->pending < d->max_pending) {
         int64_t t0 = vdec_now_us();
         if (send_packet(d, format) < 0) return -1;
         t_read += vdec_now_us() - t0;
     }
-    if (d->eof && d->pending <= 0) return 0;
     struct decoder_frame hw = {0};
-    {
+    if (file) {
+        int got = receive_file(d, format, &hw);
+        if (got <= 0) return got;
+    } else {
+        if (d->eof && d->pending <= 0) return 0;
         int rc = d->receive(d->handle, &hw, 0);
         /* Live: a screen stream has no B-frames, so wait briefly for the picture of the
          * packet just sent instead of queueing more input (each queued packet is a frame
@@ -798,8 +975,10 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
         return -1;
     }
 
-    int slot_idx = -1;
+    int slot_idx = -1, kept = 0;
     pthread_mutex_lock(&d->lock);
+    if (file) release_requested(d);
+    for (int i = 0; i < VDEC_SLOTS; i++) kept += d->slots[i].held;
     for (int i = 0; i < VDEC_SLOTS; i++) {
         if (!d->slots[i].in_use) {
             d->slots[i].in_use = 1;
@@ -858,7 +1037,9 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
                 }
             }
             if (v && v != (void *)-1) {
-                int irc = d->invalid_cache_pa(hw.physical_address, sz);
+                /* A game picture goes to the display as it is; see xreal_vdec_cpu_reads(). */
+                int direct = xreal_game == GAME_H264 && d->live_zero && cached_map;
+                int irc = direct ? 0 : d->invalid_cache_pa(hw.physical_address, sz);
                 if (d->pts_logged == 0 && d->q_count == 0) {
                     printf("VDEC invalid_cache_pa rc=0x%x\n", (unsigned)irc);
                     fflush(stdout);
@@ -885,7 +1066,10 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
     int uv_h = (s->h + 1) / 2;
     s->pts = picture_timestamp(d, hw.pts);
     s->in_use = 1;
-    if (d->live_zero && cached && keep_map) {
+    int keep = d->live_zero && cached && keep_map && (d->live || kept < VDEC_FILE_HOLD);
+    if (keep) d->kept++;
+    else d->copied++;
+    if (keep) {
         /* Live: show straight from the decoder's buffer (cache already invalidated); the
          * 3 MB copy was ~7 ms of the ~18 ms per picture. Released once shown. */
         s->py = (uint8_t *)src0;
@@ -896,6 +1080,7 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
         s->hw = hw;
         s->scanout_layout = m->format == 23 && (!hw.contiguous || m->planes[0] == hw.contiguous);
         s->held = 1;
+        s->stale = xreal_game == GAME_H264;
         s->release_req = 0;
     } else {
         copy_plane(s->y, src0, s->w, (int)m->stride_y, s->h);
@@ -1119,6 +1304,17 @@ void xreal_vdec_allow_live_drop(struct xreal_vdec *d, int allow) {
     if (d) __atomic_store_n(&d->allow_live_drop, !!allow, __ATOMIC_RELAXED);
 }
 
+/* Before the CPU reads a picture. Clearing the cache costs 0.8 ms of CPU time per picture. */
+void xreal_vdec_cpu_reads(struct xreal_vdec *d, const AVFrame *frame) {
+    if (!d) return;
+    for (int i = 0; i < VDEC_SLOTS; i++) {
+        struct vdec_slot *s = &d->slots[i];
+        if (!s->held || !s->stale || s->py != frame->data[0]) continue;
+        d->invalid_cache_pa(s->hw.physical_address, (uint32_t)s->hw.size);
+        s->stale = 0;
+    }
+}
+
 int xreal_vdec_skipped(const struct xreal_vdec *d) {
     return d ? d->skipped : 0;
 }
@@ -1149,12 +1345,12 @@ static int reset_channel(void) {
 int xreal_vdec_reset(struct xreal_vdec *d) {
     stop_worker(d);
     drain_ready(d);
-    drop_maps(d);
     int w, h;
     output_size(d, &w, &h);
     if (d->out_w && !w) printf("[vdec] output %dx%d: full restart\n", d->width, d->height);
     int kept = !d->live && d->active && !(d->out_w && !w) && reset_channel() == 0;
     if (!kept) {
+        drop_maps(d);   /* the picture on screen may be drawn again: keep the maps while the pool lives */
         if (d->stop(d->handle) != 0) return -1;
         d->active = 0;
     }
@@ -1162,7 +1358,8 @@ int xreal_vdec_reset(struct xreal_vdec *d) {
     av_packet_unref(d->packet);
     for (int i = 0; i < d->ahead_limit; i++) av_packet_unref(d->ahead[i]);
     d->ahead_count = d->ahead_head = d->timestamp_count = d->input_eof = 0;
-    d->pending = d->eof = 0;
+    d->pending = d->eof = d->file_started = 0;
+    d->sent = 0;
     d->hevc_state = HEVC_WAIT_KEY;
     if (!kept) return start_decoder(d);
     apply_output(d);

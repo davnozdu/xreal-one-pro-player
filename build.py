@@ -135,7 +135,8 @@ def main():
             '-Wl,--dynamic-linker,/lib/ld-linux-aarch64.so.1',
             '-Wl,--disable-new-dtags,-rpath,/usrdata/opt/ffmpeg60/lib:/usrdata/pilot/bin:/lib:/usr/lib',
             '-Wl,--no-undefined',
-            *([] if args.launcher else ['-Wl,--export-dynamic-symbol=select']),
+            *([] if args.launcher else [f'-Wl,--export-dynamic-symbol={name}' for name in (
+                'select', 'h264_find_nal_unit', 'h265_find_nal_unit', 'h264_nal_to_rbsp', 'h265_nal_to_rbsp')]),
             str(crt), *[str(ROOT / 'src' / source) for source in sources],
             '-L', str(stubs),
             *[f'-l:{soname}' for soname, _, _ in libraries],

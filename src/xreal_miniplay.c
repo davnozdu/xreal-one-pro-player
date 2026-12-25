@@ -2351,6 +2351,7 @@ static int decoder_size_too_small(const struct video *v) {
 static int prepare_video(struct video *v, struct display *d, struct video_image *image) {
     AVFrame *f = v->frame;
     int film_w, film_h;
+    xreal_vdec_cpu_reads(v->hardware_decoder, f);
     film_size(v, &film_w, &film_h);
     if (d->planar) {
         d->prepared_i420 = d->last_i420 = 0;
@@ -2761,6 +2762,10 @@ struct playback {
     int stream_status, stream_width, stream_height, stream_seekable, stream_retry;
     int64_t stream_report_at, stream_position;
     int adaptive_cpu, cpu_step, cpu_floor;
+    int game_step;            /* clock step of a running game, 0 = leave the clock alone */
+    int game_skipped;
+    int game_behind;          /* pictures in a row with the next one already waiting in the pipe */
+    int64_t game_check_us, game_hold_until;
     int64_t cpu_headroom_since, cpu_hold_until;
     int prox_off, prox_paused, prox_override;
     int64_t prox_next_us, prox_off_since_us, prox_on_since_us;
@@ -2779,7 +2784,7 @@ static const char *const playback_frequencies[] = {
 /* CPU_FAST is the top step the hardware decoder needs (1584). Software decoding of a
  * 1080p VP9 stream is the one case measured to want more: 25.8 ms/frame at 1920 against
  * 27-30 at 1584, which is 56 dropped frames instead of 23 over 12 s. */
-enum { CPU_IDLE = 1, CPU_SPATIAL_STEREO = CPU_IDLE, CPU_SPATIAL_MULTI = 2, CPU_DEPTH = 2, CPU_FAST = 4, CPU_SW_HD = 5 };
+enum { CPU_IDLE = 1, CPU_SPATIAL_STEREO = CPU_IDLE, CPU_SPATIAL_MULTI = 2, CPU_DEPTH = 2, CPU_GAME = 3, CPU_FAST = 4, CPU_SW_HD = 5 };
 
 /* dpgdc also builds depth maps for player pictures. cpufreqd keeps 1008 MHz for that
  * mode, and it hands the clock over to the player during playback. */
@@ -2865,6 +2870,36 @@ static void tune_playback_cpu(struct playback *p, int64_t due_us, int64_t interv
             p->cpu_headroom_since = now;
         }
     }
+}
+
+/* A game starts at the top step (1920 MHz, 1000 mV). Once it runs, the decoder and the display
+ * do the work without the CPU, so 1272 MHz (675 mV) shows the pictures just as early. Pictures
+ * dropped because they came late bring the top step back for ten seconds; Depth 3D keeps it. */
+static void tune_game_cpu(struct playback *p, int skipped) {
+    int64_t now = now_us();
+    if (!p->game_step) return;
+    /* A player that keeps up has read all there is when a picture comes out. One that is
+     * behind loses no pictures, it shows them late, so skipped ones alone do not tell. */
+    int waiting = 0;
+    if (ioctl(STDIN_FILENO, FIONREAD, &waiting) != 0) waiting = 0;
+    p->game_behind = waiting > 64 ? p->game_behind + 1 : 0;
+    int behind = p->game_check_us && p->game_behind >= 6;
+    if (behind) p->game_hold_until = now + 10000000LL;
+    if (now < p->game_check_us && !(behind && p->cpu_step != CPU_SW_HD)) return;
+    if (!p->game_check_us) p->game_hold_until = now + 3000000LL;
+    p->game_check_us = now + 1000000LL;
+    /* One late picture is the network; several within a second may be the clock. */
+    if (skipped - p->game_skipped >= 3) p->game_hold_until = now + 10000000LL;
+    p->game_skipped = skipped;
+    int step = now < p->game_hold_until || depth3d_enabled() ? CPU_SW_HD : p->game_step;
+    if (step == p->cpu_step) return;
+    if (set_cpu_max_freq(playback_frequencies[step], NULL, 0) != 0) {
+        p->game_step = 0;
+        return;
+    }
+    p->cpu_step = step;
+    printf("[game] CPU limit %ld MHz\n", strtol(playback_frequencies[step], NULL, 10) / 1000);
+    fflush(stdout);
 }
 
 static void report_stream(struct playback *p, int phase, int64_t now) {
@@ -3460,6 +3495,7 @@ struct planar_frame {
 
 static int render_planar_frame(void *ctx, uint8_t *dst) {
     struct planar_frame *frame = ctx;
+    xreal_vdec_cpu_reads(frame->video->hardware_decoder, frame->video->frame);
     if (xreal_game && xreal_copy_i420_1080(&frame->video->fast_scaler, frame->video->frame, dst, 0))
         return 0;
     struct display target = *frame->display;
@@ -3515,6 +3551,11 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
     /* Compositor YUV needs ~5 ms of CPU per picture, so files up to 60 fps can leave the
      * top step too. Live input has no slack to measure and keeps its startup clock. */
     int compositor_file = d->compositor_yuv && !g_live;
+    if (p->adaptive_cpu && g_live && xreal_game == GAME_H264 && v->hardware_decoder) {
+        const char *step = getenv("XREAL_GAME_CPU");
+        p->game_step = step ? (int)strtol(step, NULL, 10) : CPU_GAME;
+        if (p->game_step < 0 || p->game_step > CPU_SW_HD) p->game_step = 0;
+    }
     int64_t max_adaptive_fps = compositor_file ? 60 : 30;
     p->adaptive_cpu = p->adaptive_cpu && v->hardware_decoder && (!d->planar || compositor_file) &&
         fps.num > 0 && fps.den > 0 && (int64_t)fps.num <= (max_adaptive_fps + 1) * fps.den;
@@ -3726,8 +3767,10 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         } else if (g_live && !p->shared_audio) {
             /* Live screen stream: show every frame as soon as it is decoded. */
             p->clock_us = now_us() - pts;
+            tune_game_cpu(p, xreal_vdec_skipped(v->hardware_decoder));
         } else {
-            int64_t now = now_us();
+            /* The clock stands still in a pause: after a seek there the next pictures are not late. */
+            int64_t now = p->paused_at_us ? p->paused_at_us : now_us();
             if (now - p->clock_us - pts > (int64_t)present_stride * 2 * interval &&
                 now - last_rendered_at < (int64_t)present_stride * 2 * interval) {
                 playback_cpu_drop(p);

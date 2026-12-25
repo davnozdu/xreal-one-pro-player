@@ -7,6 +7,8 @@
 struct xreal_vdec;
 int xreal_vdec_publish(struct xreal_vdec *d, const AVFrame *frame);
 
+void xreal_vdec_cpu_reads(struct xreal_vdec *d, const AVFrame *frame);
+
 struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth);
 typedef void (*xreal_audio_pkt_cb)(void *opaque, int64_t pts, const uint8_t *data, int size);
 void xreal_vdec_set_audio_sink(struct xreal_vdec *decoder, int stream_index,

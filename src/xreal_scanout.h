@@ -28,12 +28,15 @@ int xreal_vdec_publish(struct xreal_vdec *d, const AVFrame *frame) {
         d->height != 1080 || d->fps < 50 || d->fps > 60)
         return 0;
     struct vdec_slot *s = &d->slots[d->current_slot];
+    /* H.264 pictures have 1088 rows in memory, HEVC ones 1080. */
+    uint32_t rows = (uintptr_t)s->pu == (uintptr_t)s->py + 1920*1080 ? 1080 : 1088;
+    uint32_t bytes = 1920*rows*3/2;
     if (!s->held || s->py != frame->data[0] || s->sy != 1920 || s->suv != 960 ||
-        s->hw.size < 3133440 || !s->scanout_layout ||
-        (uintptr_t)s->pu != (uintptr_t)s->py + 1920*1088 ||
-        (uintptr_t)s->pv != (uintptr_t)s->pu + 960*544 ||
+        s->hw.size < bytes || !s->scanout_layout ||
+        (uintptr_t)s->pu != (uintptr_t)s->py + 1920*rows ||
+        (uintptr_t)s->pv != (uintptr_t)s->pu + 960*rows/2 ||
         s->hw.physical_address < 0x33000000 ||
-        s->hw.physical_address > 0x40000000 - 3133440) return 0;
+        s->hw.physical_address > 0x40000000 - bytes) return 0;
     if (!d->scanout) d->scanout = open_scanout();
     struct xreal_frame_shm *fs = d->scanout;
     if (!fs || (fs->active && fs->pid != getpid()) ||
@@ -55,8 +58,8 @@ int xreal_vdec_publish(struct xreal_vdec *d, const AVFrame *frame) {
     fs->stride_y = 1920;
     fs->stride_c = 960;
     fs->pa_y = (uint32_t)s->hw.physical_address;
-    fs->pa_u = fs->pa_y + 1920*1088;
-    fs->pa_v = fs->pa_u + 960*544;
+    fs->pa_u = fs->pa_y + 1920*rows;
+    fs->pa_v = fs->pa_u + 960*rows/2;
     fs->fmt = 2;
     fs->frame++;
     fs->active = 1;

@@ -278,10 +278,6 @@ static void choose_display(struct xreal_vdec *d, int references) {
     if (d->display > VDEC_FILE_DISPLAY) d->display = VDEC_FILE_DISPLAY;
     d->display = env_int("XREAL_VDEC_DISPLAY", d->display);
     if (d->display <= VDEC_LIBRARY_DISPLAY) d->live_zero = 0;
-    /* H.264: with pictures kept back the decoder stops with packets unread, after almost every
-     * seek and in streams without B-frames; more packets (10, 12) or pictures (9, 10) did not
-     * help (2026-12-24). Returning them at once does. */
-    if (d->vendor_codec != 2 && !getenv("XREAL_FILE_ZERO")) d->live_zero = 0;
     if (d->live_zero && !getenv("XREAL_VDEC_PENDING")) d->max_pending += d->display - VDEC_LIBRARY_DISPLAY;
     printf("[vdec] %d MB over the need: %s\n", left / 1024, d->live_zero ? "pictures without a copy" : "copying pictures");
 }
@@ -415,6 +411,12 @@ static void stop_worker(struct xreal_vdec *d) {
     d->stop_thread = 0;
     d->thread_eof = 0;
     d->thread_err = 0;
+    /* Pictures nobody has asked for yet. One was forgotten here at every resume, and its buffer
+     * was missing in the decoder until the end of the film. */
+    for (int i = 0; i < d->ready_count; i++) free_slot(d, d->ready_q[(d->ready_head + i) % VDEC_READY_CAP]);
+    for (int i = 0; i < d->q_count; i++) free_slot(d, d->queue[i]);
+    release_requested(d);
+    d->q_count = 0;
     d->ready_head = d->ready_tail = d->ready_count = 0;
 }
 
@@ -852,9 +854,10 @@ static int receive_file(struct xreal_vdec *d, AVFormatContext *format, struct de
             uint32_t status[64] = {0};
             int known = d->query && d->query(0, status) == 0;
             since = now;
-            if (!known || (!status[3] && status[6] == status[7])) {
-                /* All is decoded and no picture came out: the stream needs more packets. Before
-                 * the first picture after a seek that says nothing about the rest of it. */
+            if (!known || status[6] - status[7] <= 1) {
+                /* All is decoded and no picture came out: the stream needs more packets. H.264
+                 * packets are decoded when the next one arrives, so the last does not count.
+                 * Before the first picture after a seek that says nothing about the rest of it. */
                 if (d->pending < 48 && stream_room(d)) {
                     if (d->file_started && !waiting && d->file_queue < d->max_pending) d->file_queue++;
                     if (send_packet(d, format) < 0) return -1;
@@ -1344,6 +1347,7 @@ static int reset_channel(void) {
 
 int xreal_vdec_reset(struct xreal_vdec *d) {
     stop_worker(d);
+    if (!d->live && !d->sent && !d->pending) return 0;   /* nothing went in yet */
     drain_ready(d);
     int w, h;
     output_size(d, &w, &h);

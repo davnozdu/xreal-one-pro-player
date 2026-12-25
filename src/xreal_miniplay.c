@@ -3673,7 +3673,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
                 __atomic_store_n(&p->presenter.next_video_us, 0, __ATOMIC_RELAXED);
                 if (v->audio_sink) xreal_audio_flush_packets(v->audio_sink);
                 if (v->hardware_decoder) {
-                    if (v->decoded && xreal_vdec_reset(v->hardware_decoder) != 0) return -1;
+                    if ((v->decoded || !g_live) && xreal_vdec_reset(v->hardware_decoder) != 0) return -1;
                     next_hw_pts = target;
                     last_hw_pts = AV_NOPTS_VALUE;
                 } else {

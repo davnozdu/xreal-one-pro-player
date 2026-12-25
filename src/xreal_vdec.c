@@ -113,7 +113,7 @@ struct xreal_vdec {
     AVPacket *ahead[VDEC_LOOKAHEAD];
     int ahead_head, ahead_count, ahead_limit, input_eof, input_failed;
     struct pts_queue times;
-    int lost, damaged;        /* packets that gave no picture; packets left out */
+    int damaged;              /* packets left out */
     struct vdec_slot slots[VDEC_SLOTS];
     struct xreal_frame_shm *scanout;
     int pinned[3];
@@ -452,8 +452,8 @@ void xreal_vdec_close(struct xreal_vdec *d) {
     if (!d) return;
     stop_worker(d);
     if (!d->live && d->kept + d->copied)
-        printf("[vdec] pictures without a copy: %d, copied: %d, queue %d, without a picture: %d, damaged: %d\n",
-               d->kept, d->copied, d->file_queue, d->lost, d->damaged);
+        printf("[vdec] pictures without a copy: %d, copied: %d, queue %d, damaged: %d\n",
+               d->kept, d->copied, d->file_queue, d->damaged);
     if (d->munmap_cache) drop_maps(d);
     if (d->active) {
         drain_ready(d);
@@ -722,7 +722,8 @@ static int send_packet(struct xreal_vdec *d, AVFormatContext *format) {
     while (!d->input_eof && d->ahead_count < target) {
         int tail = (d->ahead_head + d->ahead_count) % d->ahead_limit;
         int result = read_packet(d, format, d->ahead[tail]);
-        if (result == AVERROR_EOF) {
+        /* A source that fails still shows what was read before: up to four seconds. */
+        if (result == AVERROR_EOF || (result < 0 && d->input_failed && !d->live)) {
             d->input_eof = 1;
             break;
         }
@@ -802,20 +803,6 @@ static int stream_room(const struct xreal_vdec *d) {
     uint32_t status[64] = {0};
     if (!d->query || d->query(0, status) != 0) return 0;
     return status[6] == status[7] || last_packets(d, status[3] + 1) + 2 * next <= VDEC_STREAM_BYTES;
-}
-
-/* The firmware outputs pictures in display order but can echo decode-order PTS.
- * Match each output picture to the earliest presentation timestamp in the input
- * window. The lookahead stays in compressed memory and does not grow the HW pool. */
-static int64_t picture_timestamp(struct xreal_vdec *d, int64_t named) {
-    int lost;
-    if (d->live) d->times.good = 0;   /* one packet in flight: nothing to find out */
-    int64_t time = pts_take(&d->times, named, &lost);
-    if (lost) {
-        d->lost += lost;
-        d->pending = d->pending > lost ? d->pending - lost : 0;
-    }
-    return time;
 }
 
 static void copy_plane(uint8_t *dst, const uint8_t *src, int dst_stride, int src_stride, int rows) {
@@ -1096,7 +1083,7 @@ static int acquire_to_slot(struct xreal_vdec *d, AVFormatContext *format) {
     if (d->out_w && s->w == d->out_w && s->h >= d->out_h) s->h = d->out_h;
     int uv_w = (s->w + 1) / 2;
     int uv_h = (s->h + 1) / 2;
-    s->pts = picture_timestamp(d, hw.pts);
+    s->pts = pts_take(&d->times, hw.pts);
     s->in_use = 1;
     int keep = d->live_zero && cached && keep_map && (d->live || kept < VDEC_FILE_HOLD);
     if (keep) d->kept++;
@@ -1213,7 +1200,7 @@ int xreal_vdec_next_raw(struct xreal_vdec *d, AVFormatContext *format, struct xr
     }
     if (rc != 0 || !hw.metadata) return d->eof ? 0 : -1;
     d->pending--;
-    (void)picture_timestamp(d, hw.pts);   /* keep the timestamp window from filling up */
+    (void)pts_take(&d->times, hw.pts);   /* keep the timestamp window from filling up */
     const struct frame_metadata *m = hw.metadata;
     if (!m->planes[0] || !m->planes[1] || !m->planes[2] || !hw.physical_address) {
         d->release_frame(d->handle, &hw);

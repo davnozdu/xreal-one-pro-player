@@ -2193,10 +2193,7 @@ static int decode_into(struct video *v, AVFrame *out) {
             }
         } while ((result == 0 && v->packet->stream_index != v->stream->index) ||
                  (result == AVERROR_INVALIDDATA && ++v->damaged < 1000));
-        if (result < 0 && result != AVERROR_EOF) {
-            v->input_failed = 1;
-            return -1;
-        }
+        if (result < 0 && result != AVERROR_EOF) v->input_failed = 1;   /* show what was read before */
         v->draining = result < 0;
         result = avcodec_send_packet(v->codec, v->draining ? NULL : v->packet);
         if (result == AVERROR_INVALIDDATA && ++v->damaged < 1000) continue;
@@ -3531,7 +3528,9 @@ static int render_planar_frame(void *ctx, uint8_t *dst) {
 /* The server or the network went away. FFmpeg reports it as an error or as an early end. */
 static int input_lost(const struct video *v, int64_t position) {
     if (g_quit || g_live || !v->format) return 0;
-    if (v->input_failed || xreal_vdec_input_failed(v->hardware_decoder)) return 1;
+    /* After a broken connection the demuxer reports an error at the real end too. */
+    if (v->input_failed || xreal_vdec_input_failed(v->hardware_decoder))
+        return v->format->duration <= 0 || position < v->format->duration - AV_TIME_BASE;
     /* The error of a read that worked the second time stays there: at the real end it means nothing. */
     const AVIOContext *pb = v->format->pb;
     return pb && pb->error < 0 && pb->error != AVERROR_EOF && v->format->duration > 0 &&
@@ -3714,7 +3713,7 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
                 } else {
                     avcodec_flush_buffers(v->codec);
                 }
-                v->draining = 0;
+                v->draining = v->input_failed = 0;
                 last_pts = target - interval;
                 last_rendered_at = 0;
                 /* For interactive relative seeks: display the VERY FIRST decoded keyframe

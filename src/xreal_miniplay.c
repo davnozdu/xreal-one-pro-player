@@ -1988,7 +1988,7 @@ struct video {
     struct xreal_vdec *hardware_decoder;
     struct video_image images[2];
     int64_t decode_us, prepare_us, submit_us;
-    int decoded, draining;
+    int decoded, draining, damaged, input_failed;
     int64_t origin_us;
     int prefetched; /* result of a decode_video() call made before the display was opened */
     int audio_stream_index;
@@ -2006,6 +2006,9 @@ static int ten_bit_video(const AVCodecParameters *params) {
 
 static void ask_decoder_size(int film_w, int film_h, int *w, int *h);
 static int depth3d_enabled(void);
+static int game_dp_mode(int pause);
+static int ensure_decoder_memory(int width, int height);
+static int g_dp_paused;   /* DP switched off for the decoder's memory: back on at the end */
 
 static int open_video(struct video *v, const char *path, int prefer_hardware, int reorder_depth,
                       int *stream_retry, struct xreal_audio_worker *audio_sink, int audio_track) {
@@ -2092,7 +2095,19 @@ static int open_video(struct video *v, const char *path, int prefer_hardware, in
             int w, h;
             ask_decoder_size(v->stream->codecpar->width, v->stream->codecpar->height, &w, &h);
         }
+        /* Before the decoder takes its share, and only once. Afterwards the memory was never
+         * enough: every film waited up to two seconds for more, and the decoder had already
+         * settled for copying the pictures. */
+        static int memory_asked;
+        if (!g_live && !memory_asked && (params->codec_id == AV_CODEC_ID_H264 || params->codec_id == AV_CODEC_ID_HEVC)) {
+            memory_asked = 1;
+            g_dp_paused = ensure_decoder_memory(params->width, params->height);
+        }
         v->hardware_decoder = xreal_vdec_open(v->stream, reorder_depth);
+        if (!v->hardware_decoder && g_dp_paused) {
+            game_dp_mode(0);
+            g_dp_paused = 0;
+        }
         if (v->hardware_decoder) {
             if (v->audio_sink && v->audio_stream_index >= 0)
                 xreal_vdec_set_audio_sink(v->hardware_decoder, v->audio_stream_index,
@@ -2160,9 +2175,14 @@ static void close_video(struct video *v) {
 
 static int decode_into(struct video *v, AVFrame *out) {
     while (1) {
+        /* Damaged data costs a picture, not the film. */
         int result = avcodec_receive_frame(v->codec, out);
-        if (result == 0) return 1;
+        if (result == 0) {
+            v->damaged = 0;
+            return 1;
+        }
         if (result == AVERROR_EOF) return 0;
+        if (result == AVERROR_INVALIDDATA && ++v->damaged < 1000) continue;
         if (result != AVERROR(EAGAIN)) return -1;
         if (v->draining) return 0;
         do {
@@ -2171,10 +2191,15 @@ static int decode_into(struct video *v, AVFrame *out) {
             if (result == 0 && v->audio_sink && v->packet->stream_index == v->audio_stream_index) {
                 xreal_audio_feed_packet(v->audio_sink, v->packet->pts, v->packet->data, v->packet->size);
             }
-        } while (result == 0 && v->packet->stream_index != v->stream->index);
+        } while ((result == 0 && v->packet->stream_index != v->stream->index) ||
+                 (result == AVERROR_INVALIDDATA && ++v->damaged < 1000));
+        if (result < 0 && result != AVERROR_EOF) {
+            v->input_failed = 1;
+            return -1;
+        }
         v->draining = result < 0;
-        if (result < 0 && result != AVERROR_EOF) return -1;
         result = avcodec_send_packet(v->codec, v->draining ? NULL : v->packet);
+        if (result == AVERROR_INVALIDDATA && ++v->damaged < 1000) continue;
         if (result < 0 && result != AVERROR_EOF) return -1;
     }
 }
@@ -2758,7 +2783,7 @@ struct playback {
     struct video_presenter presenter;
     const char *title;
     int64_t duration, progress_until;
-    int have_frame, hardware_decode_failed, shared_audio, audio_channels;
+    int have_frame, hardware_decode_failed, input_lost, shared_audio, audio_channels;
     int stream_status, stream_width, stream_height, stream_seekable, stream_retry;
     int64_t stream_report_at, stream_position;
     int adaptive_cpu, cpu_step, cpu_floor;
@@ -3503,6 +3528,16 @@ static int render_planar_frame(void *ctx, uint8_t *dst) {
     return prepare_video(frame->video, &target, frame->image);
 }
 
+/* The server or the network went away. FFmpeg reports it as an error or as an early end. */
+static int input_lost(const struct video *v, int64_t position) {
+    if (g_quit || g_live || !v->format) return 0;
+    if (v->input_failed || xreal_vdec_input_failed(v->hardware_decoder)) return 1;
+    /* The error of a read that worked the second time stays there: at the real end it means nothing. */
+    const AVIOContext *pb = v->format->pb;
+    return pb && pb->error < 0 && pb->error != AVERROR_EOF && v->format->duration > 0 &&
+        position < v->format->duration - 5 * (int64_t)AV_TIME_BASE;
+}
+
 static int play_video(struct video *v, struct display *d, struct playback *p, int max_secs) {
     int64_t duration = v->format->duration;
     int64_t start = now_us();
@@ -3728,6 +3763,17 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         else result = decode_video(v);
         v->decode_us += now_us() - decode_start;
         if (result > 0) v->decoded++;
+        if (result == 0 && !g_quit && !g_live && shown > 1 && p->stream_seekable && !input_lost(v, last_pts)) {
+            /* The last picture stays while the sound ends. Rewinding from here used to close the
+             * film, and so did the menu during a pause. */
+            int64_t end = last_pts + interval;
+            if (p->audio.control >= 0 && duration > end) end = duration;
+            int waited;
+            do waited = wait_for_position(p, end); while (waited == 2);
+            if (waited < 0) return -1;
+            if (!waited && !g_quit && (p->buttons->seek_delta || p->buttons->seek_absolute_us >= 0)) continue;
+            break;
+        }
         if (result <= 0) break;
         int64_t pts = v->frame->best_effort_timestamp;
         if (v->hardware_decoder) {
@@ -3918,6 +3964,13 @@ static int play_video(struct video *v, struct display *d, struct playback *p, in
         film_size(v, &p->stream_width, &p->stream_height);
         report_stream(p, p->paused_at_us ? STREAM_PAUSED : STREAM_PLAYING, submitted_at);
         shown++;
+    }
+    if (result <= 0 && input_lost(v, last_pts)) {
+        printf("Reading the film stopped at %lld ms\n", (long long)(p->stream_position / 1000));
+        fflush(stdout);
+        sw_stop(v);
+        p->input_lost = 1;
+        return -1;
     }
     if (result < 0) {
         p->hardware_decode_failed = v->hardware_decoder != NULL;
@@ -4223,7 +4276,6 @@ int main(int argc, char **argv) {
     playback.adaptive_cpu = boosted;
     playback.cpu_step = startup_step;
     int restore_dp = xreal_game && game_dp_mode(1);
-    int paused_dp_for_decoder = 0;
     if (unload_pilot_for_playback() < 0) goto cleanup;
     const char *prepare = "/usrdata/opt/bin/pilot-off.sh";
     if (hardware_decode && !demo && access(prepare, R_OK) == 0) {
@@ -4270,8 +4322,8 @@ int main(int argc, char **argv) {
     if (!demo && report_tracks && stream_status >= 0) report_audio_tracks(video.format, stream_status);
     int req_w = (!demo && video.stream) ? video.stream->codecpar->width : OLED_WIDTH;
     int req_h = (!demo && video.stream) ? video.stream->codecpar->height : OLED_HEIGHT;
-    /* Free the DP input pool when MMZ is too tight for the hardware decoder. */
-    if (!demo && video.hardware_decoder) paused_dp_for_decoder = ensure_decoder_memory(req_w, req_h);
+    /* Free the DP input pool when MMZ is too tight for the hardware decoder. Files: open_video(). */
+    if (!demo && g_live && video.hardware_decoder) g_dp_paused = ensure_decoder_memory(req_w, req_h);
     /* The hardware decoder allocates the rest of its MMZ (an 11.5 MB task buffer among
      * others) only when the first picture is decoded. Opening the display first put
      * its 8 MB pool into the free hole that task buffer needed, and 1080p High failed
@@ -4331,40 +4383,72 @@ int main(int argc, char **argv) {
                video.stream->codecpar->height, OLED_WIDTH, OLED_HEIGHT);
         fflush(stdout);
         int64_t initial_seek = btn.seek_absolute_us;
+        int64_t opened_at = now_us();
         int result = play_video(&video, &display, &playback, max_secs);
-        /* The decoder took the memory of the compositor buffers: nothing was shown yet.
-         * Software decoding gives that memory back. */
-        if (result != 0 && !playback.have_frame && display.compositor_yuv && video.hardware_decoder)
-            playback.hardware_decode_failed = 1;
-        if (result != 0 && playback.hardware_decode_failed && !g_quit && !g_live) {
+        int losses = 0;
+        while (result != 0 && !g_quit && !g_live) {
+            int again = playback.input_lost;
+            /* The decoder took the memory of the compositor buffers: nothing was shown yet.
+             * Software decoding gives that memory back. */
+            if (!again && !playback.have_frame && display.compositor_yuv && video.hardware_decoder)
+                playback.hardware_decode_failed = 1;
+            if (!again && !playback.hardware_decode_failed) break;
             int64_t resume = playback.have_frame && playback.stream_seekable
                 ? playback.stream_position : initial_seek;
-            printf("Hardware decode failed; reopening in software at %lld ms\n",
+            /* A lost connection: go on in the same place with the same decoder, but not for ever
+             * when it breaks again at once. */
+            if (again && playback.have_frame && now_us() - opened_at > 30000000) losses = 0;
+            if (again && ++losses > 5) break;
+            int hardware = again && video.hardware_decoder;
+            printf(again ? "Opening the film again at %lld ms\n" :
+                   "Hardware decode failed; reopening in software at %lld ms\n",
                    (long long)(resume > 0 ? resume / 1000 : 0));
+            fflush(stdout);
             int had_presenter = playback.presenter.started;
             stop_presenter(&playback.presenter);
             memset(&playback.presenter, 0, sizeof(playback.presenter));
-            close_video(&video);
-            memset(&video, 0, sizeof(video));
-            if (!g_no_audio) {
-                xreal_audio_stop(&playback.audio);
-                if (xreal_audio_start(&playback.audio, g_audio_url ? g_audio_url : argv[1],
-                                      g_audio_url ? -1 : audio_track) < 0) goto cleanup;
-                xreal_audio_set_gain(&playback.audio, g_cfg.audio_boost);
-                xreal_audio_send_delay(&playback.audio, g_cfg.audio_delay_ms);
-                xreal_audio_send_phone_delay(&playback.audio, g_cfg.phone_delay_ms);
-                update_spatial_audio(&playback, now_us(), 1);
+            int opened = -1;
+            int64_t give_up = now_us() + 60000000;
+            for (int tries = 0; opened != 0 && (!tries || (again && now_us() < give_up)) && !g_quit; tries++) {
+                for (int i = 0; tries && i < 20 && !g_quit; i++) {   /* a second, keys alive */
+                    poll_buttons(&btn);
+                    usleep(50000);
+                }
+                sw_stop(&video);
+                av_frame_free(&video.sw.frame);
+                close_video(&video);
+                memset(&video, 0, sizeof(video));
+                if (!g_no_audio) {
+                    xreal_audio_stop(&playback.audio);
+                    if (xreal_audio_start(&playback.audio, g_audio_url ? g_audio_url : argv[1],
+                                          g_audio_url ? -1 : audio_track) < 0) goto cleanup;
+                    xreal_audio_set_gain(&playback.audio, g_cfg.audio_boost);
+                    xreal_audio_send_delay(&playback.audio, g_cfg.audio_delay_ms);
+                    xreal_audio_send_phone_delay(&playback.audio, g_cfg.phone_delay_ms);
+                    update_spatial_audio(&playback, now_us(), 1);
+                }
+                opened = open_video(&video, argv[1], hardware, reorder_depth,
+                                    report_tracks ? &playback.stream_retry : NULL,
+                                    &playback.audio, audio_track);
             }
-            btn.seek_absolute_us = resume;
+            if (opened != 0) goto cleanup;
+            /* A rewind asked for while waiting counts from the place where the film stopped. */
+            if (btn.seek_absolute_us < 0) {
+                btn.seek_absolute_us = resume;
+                if (btn.seek_delta) {
+                    btn.seek_absolute_us = (resume > 0 ? resume : 0) + btn.seek_delta * (int64_t)AV_TIME_BASE;
+                    if (btn.seek_absolute_us < 0) btn.seek_absolute_us = 0;
+                }
+            }
+            btn.seek_delta = 0;
+            initial_seek = btn.seek_absolute_us;   /* lost again before the first picture */
             playback.have_frame = 0;
             playback.paused_at_us = 0;
             playback.stream_report_at = 0;
-            playback.hardware_decode_failed = 0;
-            if (open_video(&video, argv[1], 0, reorder_depth,
-                           report_tracks ? &playback.stream_retry : NULL,
-                           &playback.audio, audio_track) != 0) goto cleanup;
+            playback.hardware_decode_failed = playback.input_lost = 0;
             if (had_presenter &&
                 start_presenter(&playback.presenter, &display, playback.title) != 0) goto cleanup;
+            opened_at = now_us();
             result = play_video(&video, &display, &playback, max_secs);
         }
         if (result != 0) goto cleanup;
@@ -4401,7 +4485,7 @@ cleanup:
     close_display(&display);
     close_video(&video);
     if (!g_no_audio) xreal_audio_stop(&playback.audio);
-    if (paused_dp_for_decoder) game_dp_mode(0);
+    if (g_dp_paused) game_dp_mode(0);
     if (restore_dp) game_dp_mode(0);
     if (boosted && saved_freq[0]) {
         set_cpu_max_freq(saved_freq, NULL, 0);

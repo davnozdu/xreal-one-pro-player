@@ -47,6 +47,8 @@ struct xreal_audio {
     SwrContext *resampler;
     struct xreal_spatial spatial;
     int spatial_control, resample_channels;
+    AVChannelLayout in_layout;        /* what the resampler was made for */
+    int in_format, in_rate, damaged;
     AVStream *stream;
     AVStream *seek_stream;
     int (*play_wav)(const char *);
@@ -675,8 +677,13 @@ static int open_output(struct xreal_audio *a) {
 static int decode_audio(struct xreal_audio *a) {
     while (1) {
         int result = avcodec_receive_frame(a->codec, a->frame);
-        if (result == 0) return 1;
+        if (result == 0) {
+            a->damaged = 0;
+            return 1;
+        }
         if (result == AVERROR_EOF) return 0;
+        /* A damaged packet is a short gap; as an error it ended the sound of the whole film. */
+        if (result == AVERROR_INVALIDDATA && ++a->damaged < 1000) continue;
         if (result != AVERROR(EAGAIN)) return -1;
         if (a->draining) return 0;
         if (a->pipe_mode) {
@@ -716,10 +723,12 @@ static int decode_audio(struct xreal_audio *a) {
         do {
             av_packet_unref(a->packet);
             result = av_read_frame(a->format, a->packet);
-        } while (result == 0 && a->packet->stream_index != a->stream->index);
+        } while ((result == 0 && a->packet->stream_index != a->stream->index) ||
+                 (result == AVERROR_INVALIDDATA && ++a->damaged < 1000));
         a->draining = result < 0;
         if (result < 0 && result != AVERROR_EOF) return -1;
         result = avcodec_send_packet(a->codec, a->draining ? NULL : a->packet);
+        if (result == AVERROR_INVALIDDATA && ++a->damaged < 1000) continue;
         if (result < 0 && result != AVERROR_EOF) return -1;
     }
 }
@@ -732,13 +741,20 @@ static int refill_pcm(struct xreal_audio *a) {
     int mode = control & 3;
     int spatial = mode == AUDIO_3D || mode == AUDIO_HEAD;
     int channels = result ? (spatial && a->frame->ch_layout.nb_channels > 2 ? 8 : 2) : a->resample_channels;
-    if (result && a->resampler && channels != a->resample_channels) {
+    /* Broadcasts switch between 5.1 and stereo: the old resampler would read channels that the
+     * new frames do not have. */
+    if (result && a->resampler && (channels != a->resample_channels || a->frame->format != a->in_format ||
+                                   a->frame->sample_rate != a->in_rate ||
+                                   av_channel_layout_compare(&a->frame->ch_layout, &a->in_layout))) {
         swr_free(&a->resampler);
     }
     if (!a->resampler) {
         if (!result) return 0;
         AVChannelLayout layout = channels == 8 ? (AVChannelLayout)AV_CHANNEL_LAYOUT_7POINT1 : (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
         a->resample_channels = channels;
+        a->in_format = a->frame->format;
+        a->in_rate = a->frame->sample_rate;
+        if (av_channel_layout_copy(&a->in_layout, &a->frame->ch_layout) < 0) return -1;
         if (swr_alloc_set_opts2(&a->resampler, &layout, AV_SAMPLE_FMT_S32, RATE,
                                &a->frame->ch_layout, a->frame->format, a->frame->sample_rate,
                                0, NULL) < 0 || swr_init(a->resampler) < 0) return -1;

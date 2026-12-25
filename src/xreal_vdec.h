@@ -32,6 +32,8 @@ int xreal_vdec_reset(struct xreal_vdec *decoder);
 /* Live mode: pictures dropped so far because a newer one was ready (present-latest). */
 void xreal_vdec_allow_live_drop(struct xreal_vdec *decoder, int allow);
 int xreal_vdec_skipped(const struct xreal_vdec *decoder);
+/* The source could not be read: the decoder itself is fine. */
+int xreal_vdec_input_failed(const struct xreal_vdec *decoder);
 /* Live: per-picture averages since the last call (worker: network read, decoder, copy). */
 void xreal_vdec_take_stats(struct xreal_vdec *decoder, double *read_ms, double *hw_ms, double *copy_ms);
 /* Files: the size wanted from the decoder from the next start or seek on; 0 = as coded. */

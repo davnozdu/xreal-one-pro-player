@@ -1,4 +1,5 @@
 #include "xreal_nal_fast.h"
+#include "xreal_pts.h"
 #include "xreal_vdec.h"
 #include "xreal_frame.h"
 #include <sys/mman.h>
@@ -20,6 +21,7 @@
 #include <time.h>
 #include <stdlib.h>
 
+#include <libavcodec/avcodec.h>
 #include <libavcodec/bsf.h>
 
 /* libxrlinux_codec firmware ABI on the Kuiper-9411 aarch64 build. */
@@ -63,7 +65,7 @@ _Static_assert(sizeof(struct decoder_frame) == 56, "decoder frame ABI");
 _Static_assert(offsetof(struct frame_metadata, stride_y) == 0x70, "decoder metadata ABI");
 
 enum { VDEC_REORDER_DEPTH = 4, VDEC_READY_CAP = 3, VDEC_SLOTS = 8, VDEC_LOOKAHEAD = 96, VDEC_MAX_PENDING = 16, VDEC_FILE_QUEUE = 4, VDEC_FILE_STARVED = 4 };
-enum { VDEC_TIMESTAMPS = VDEC_LOOKAHEAD + VDEC_MAX_PENDING + VDEC_SLOTS };
+_Static_assert(PTS_ROOM >= VDEC_LOOKAHEAD + VDEC_MAX_PENDING + VDEC_SLOTS, "room for every packet on its way");
 /* Bound the decoder's reference surfaces independently of the torrent ring.
  * 12.5 MiB fits four aligned 1080p NV12 surfaces, with a little headroom. */
 #define VDEC_REFERENCE_BUDGET (12u * 1024u * 1024u + 512u * 1024u)
@@ -109,9 +111,9 @@ struct xreal_vdec {
     AVBSFContext *filter;
     AVPacket *packet;
     AVPacket *ahead[VDEC_LOOKAHEAD];
-    int ahead_head, ahead_count, ahead_limit, input_eof;
-    int64_t timestamps[VDEC_TIMESTAMPS];
-    int timestamp_count;
+    int ahead_head, ahead_count, ahead_limit, input_eof, input_failed;
+    struct pts_queue times;
+    int lost, damaged;        /* packets that gave no picture; packets left out */
     struct vdec_slot slots[VDEC_SLOTS];
     struct xreal_frame_shm *scanout;
     int pinned[3];
@@ -450,7 +452,8 @@ void xreal_vdec_close(struct xreal_vdec *d) {
     if (!d) return;
     stop_worker(d);
     if (!d->live && d->kept + d->copied)
-        printf("[vdec] pictures without a copy: %d, copied: %d, queue %d\n", d->kept, d->copied, d->file_queue);
+        printf("[vdec] pictures without a copy: %d, copied: %d, queue %d, without a picture: %d, damaged: %d\n",
+               d->kept, d->copied, d->file_queue, d->lost, d->damaged);
     if (d->munmap_cache) drop_maps(d);
     if (d->active) {
         drain_ready(d);
@@ -483,6 +486,17 @@ struct xreal_vdec *xreal_vdec_open(AVStream *stream, int reorder_depth) {
         params->width <= 0 || params->height <= 0 ||
         params->width > 1920 || params->height > 1080) return NULL;
     if (params->codec_id == AV_CODEC_ID_HEVC && !env_int("XREAL_VDEC_HEVC", 1)) return NULL;
+    /* 10-bit pictures hang the decoder, and it has no 4:2:2 or 4:4:4. HEVC: below. */
+    if (params->codec_id == AV_CODEC_ID_H264) {
+        int profile = params->profile & ~(FF_PROFILE_H264_CONSTRAINED | FF_PROFILE_H264_INTRA);
+        if ((params->format != AV_PIX_FMT_NONE && params->format != AV_PIX_FMT_YUV420P &&
+             params->format != AV_PIX_FMT_YUVJ420P) ||
+            (params->profile > 0 && profile > FF_PROFILE_H264_HIGH && profile != FF_PROFILE_H264_STEREO_HIGH &&
+             profile != FF_PROFILE_H264_MULTIVIEW_HIGH && params->format == AV_PIX_FMT_NONE)) {
+            printf("H.264 profile %d, format %d: no hardware decoding\n", params->profile, params->format);
+            return NULL;
+        }
+    }
     const AVBitStreamFilter *bsf = av_bsf_get_by_name(
         params->codec_id == AV_CODEC_ID_HEVC ? "hevc_mp4toannexb" : "h264_mp4toannexb");
     if (!bsf) return NULL;
@@ -615,19 +629,35 @@ void xreal_vdec_set_audio_sink(struct xreal_vdec *d, int stream_index,
     d->audio_opaque = opaque;
 }
 
+/* A damaged packet costs one picture, not the hardware decoder. */
+static int skip_damaged(struct xreal_vdec *d, int result) {
+    if (d->live || result != AVERROR_INVALIDDATA || d->damaged >= 1000) return 0;
+    if (!d->damaged++) puts("[vdec] damaged packet left out");
+    return 1;
+}
+
 static int read_packet(struct xreal_vdec *d, AVFormatContext *format, AVPacket *output) {
     int result = av_bsf_receive_packet(d->filter, output);
-    while (result == AVERROR(EAGAIN)) {
+    while (result == AVERROR(EAGAIN) || skip_damaged(d, result)) {
         do {
             av_packet_unref(d->packet);
             result = av_read_frame(format, d->packet);
             if (result == 0 && d->audio_cb && d->packet->stream_index == d->audio_stream_index) {
                 d->audio_cb(d->audio_opaque, d->packet->pts, d->packet->data, d->packet->size);
             }
-        } while (result == 0 && d->packet->stream_index != d->stream->index);
+        } while ((result == 0 && d->packet->stream_index != d->stream->index) || skip_damaged(d, result));
         if (result == AVERROR(EAGAIN)) return result;   /* nonblocking game read: nothing yet */
-        if (result < 0 && result != AVERROR_EOF) return -1;
-        if (av_bsf_send_packet(d->filter, result == AVERROR_EOF ? NULL : d->packet) < 0) return -1;
+        if (result < 0 && result != AVERROR_EOF) {
+            printf("[vdec] reading the film failed (%d)\n", result);
+            d->input_failed = 1;
+            return -1;
+        }
+        result = av_bsf_send_packet(d->filter, result == AVERROR_EOF ? NULL : d->packet);
+        if (skip_damaged(d, result)) {
+            result = AVERROR(EAGAIN);
+            continue;
+        }
+        if (result < 0) return -1;
         result = av_bsf_receive_packet(d->filter, output);
     }
     return result;
@@ -700,13 +730,13 @@ static int send_packet(struct xreal_vdec *d, AVFormatContext *format) {
             if (d->ahead_count == 0) return 2;
             break;
         }
-        if (result < 0 || d->timestamp_count >= VDEC_TIMESTAMPS) return -1;
+        if (result < 0) return -1;
         if (d->vendor_codec == 2 &&
             !hevc_keep_packet(&d->hevc_state, hevc_picture_type(d->ahead[tail]->data, (uint32_t)d->ahead[tail]->size))) {
             av_packet_unref(d->ahead[tail]);
             continue;
         }
-        d->timestamps[d->timestamp_count++] = d->ahead[tail]->pts;
+        if (!pts_put(&d->times, d->ahead[tail]->pts)) return -1;
         d->ahead_count++;
     }
     if (d->ahead_count == 0) {
@@ -777,16 +807,15 @@ static int stream_room(const struct xreal_vdec *d) {
 /* The firmware outputs pictures in display order but can echo decode-order PTS.
  * Match each output picture to the earliest presentation timestamp in the input
  * window. The lookahead stays in compressed memory and does not grow the HW pool. */
-static int64_t picture_timestamp(struct xreal_vdec *d, int64_t fallback) {
-    if (d->timestamp_count == 0) return fallback;
-    int best = 0;
-    for (int i = 1; i < d->timestamp_count; i++) {
-        if (d->timestamps[i] != AV_NOPTS_VALUE &&
-            (d->timestamps[best] == AV_NOPTS_VALUE || d->timestamps[i] < d->timestamps[best])) best = i;
+static int64_t picture_timestamp(struct xreal_vdec *d, int64_t named) {
+    int lost;
+    if (d->live) d->times.good = 0;   /* one packet in flight: nothing to find out */
+    int64_t time = pts_take(&d->times, named, &lost);
+    if (lost) {
+        d->lost += lost;
+        d->pending = d->pending > lost ? d->pending - lost : 0;
     }
-    int64_t timestamp = d->timestamps[best];
-    d->timestamps[best] = d->timestamps[--d->timestamp_count];
-    return timestamp != AV_NOPTS_VALUE ? timestamp : fallback;
+    return time;
 }
 
 static void copy_plane(uint8_t *dst, const uint8_t *src, int dst_stride, int src_stride, int rows) {
@@ -1318,6 +1347,10 @@ void xreal_vdec_cpu_reads(struct xreal_vdec *d, const AVFrame *frame) {
     }
 }
 
+int xreal_vdec_input_failed(const struct xreal_vdec *d) {
+    return d && d->input_failed;
+}
+
 int xreal_vdec_skipped(const struct xreal_vdec *d) {
     return d ? d->skipped : 0;
 }
@@ -1347,12 +1380,12 @@ static int reset_channel(void) {
 
 int xreal_vdec_reset(struct xreal_vdec *d) {
     stop_worker(d);
-    if (!d->live && !d->sent && !d->pending) return 0;   /* nothing went in yet */
+    int fresh = !d->live && d->active && !d->sent && !d->pending;   /* packets read, none sent */
     drain_ready(d);
     int w, h;
     output_size(d, &w, &h);
     if (d->out_w && !w) printf("[vdec] output %dx%d: full restart\n", d->width, d->height);
-    int kept = !d->live && d->active && !(d->out_w && !w) && reset_channel() == 0;
+    int kept = !d->live && d->active && !(d->out_w && !w) && (fresh || reset_channel() == 0);
     if (!kept) {
         drop_maps(d);   /* the picture on screen may be drawn again: keep the maps while the pool lives */
         if (d->stop(d->handle) != 0) return -1;
@@ -1361,9 +1394,10 @@ int xreal_vdec_reset(struct xreal_vdec *d) {
     av_bsf_flush(d->filter);
     av_packet_unref(d->packet);
     for (int i = 0; i < d->ahead_limit; i++) av_packet_unref(d->ahead[i]);
-    d->ahead_count = d->ahead_head = d->timestamp_count = d->input_eof = 0;
+    d->ahead_count = d->ahead_head = d->times.count = d->input_eof = 0;
     d->pending = d->eof = d->file_started = 0;
     d->sent = 0;
+    d->input_failed = 0;
     d->hevc_state = HEVC_WAIT_KEY;
     if (!kept) return start_decoder(d);
     apply_output(d);

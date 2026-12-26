@@ -6,6 +6,9 @@ import tempfile
 source = (Path(__file__).resolve().parents[1] / "src/xreal_miniplay.c").read_text()
 policy = source[source.index("static const char *const playback_frequencies"):
                 source.index("static void report_stream(", source.index("static void tune_playback_cpu("))]
+# Replace the device config reader, but exercise the real game governor.
+policy = (policy[:policy.index("static int depth3d_enabled(")]
+          + policy[policy.index("static int playback_cpu_floor("):])
 test = """
 #include <stdint.h>
 #include <stdio.h>
@@ -16,10 +19,15 @@ struct buttons { int paused, menu_open; };
 struct playback {
     int cpu_floor, audio_channels, adaptive_cpu, cpu_step, have_frame;
     int64_t cpu_headroom_since, cpu_hold_until, paused_at_us;
+    int game_step, game_behind, game_skipped;
+    int64_t game_hold_until, game_check_us;
     struct buttons *buttons;
 };
 static struct { int audio_mode, dof_mode; } g_cfg;
 static int g_no_audio, g_imu;
+static int depth, backlog;
+static int depth3d_enabled(void) { return depth; }
+#define ioctl(fd, request, result) (*(result) = backlog, 0)
 static int64_t clock_us;
 static int64_t now_us(void) { return clock_us; }
 static int set_cpu_max_freq(const char *s, char *prev, size_t n) { return 0; }
@@ -51,6 +59,27 @@ int main(void) {
     p.cpu_floor=CPU_SW_HD;
     boost_playback_cpu(&p);
     assert(p.cpu_step==CPU_SW_HD);
+
+    p.game_step = CPU_GAME;
+    tune_game_cpu(&p, 0);
+    clock_us += 3000001;
+    tune_game_cpu(&p, 0);
+    assert(p.cpu_step == CPU_GAME);
+    backlog = 128;
+    for (int i=0; i<6; i++) tune_game_cpu(&p, 0);
+    assert(p.cpu_step == CPU_SW_HD);
+    backlog = 0;
+    depth = 1;
+    clock_us += 10000001;
+    tune_game_cpu(&p, 0);
+    assert(p.cpu_step == CPU_SW_HD);
+    depth = 0;
+    clock_us += 1000001;
+    tune_game_cpu(&p, 0);
+    assert(p.cpu_step == CPU_GAME);
+    clock_us += 1000001;
+    tune_game_cpu(&p, 3);
+    assert(p.cpu_step == CPU_SW_HD);
 }
 """
 with tempfile.TemporaryDirectory() as tmp:

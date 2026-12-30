@@ -2010,24 +2010,38 @@ static int game_dp_mode(int pause);
 static int ensure_decoder_memory(int width, int height);
 static int g_dp_paused;   /* DP switched off for the decoder's memory: back on at the end */
 
+/* Opens the film and finds its video stream; its index or -1. */
+static int probe_video(struct video *v, const char *path) {
+    for (int wide = 0;; wide = 1) {
+        int result = xreal_open_media(&v->format, path, 0, wide);
+        if (result < 0) {
+            if (!g_quit) printf("Opening video input failed (%d)\n", result);
+            return -1;
+        }
+        result = avformat_find_stream_info(v->format, NULL);
+        if (result < 0) {
+            if (!g_quit) printf("Reading video stream information failed (%d)\n", result);
+            return -1;
+        }
+        int index = av_find_best_stream(v->format, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+        if (index < 0) return -1;
+        /* One second is too short for some HLS films (1168x656 at 1 Mbit/s with B-frames): no
+         * picture size, so no hardware decoder, and 25 fps shown as 30. Look again, longer. */
+        if (v->format->streams[index]->codecpar->width > 0 || wide || g_live || xreal_game || g_quit)
+            return index;
+        puts("Picture size not found yet: reading more of the film");
+        avformat_close_input(&v->format);
+    }
+}
+
 static int open_video(struct video *v, const char *path, int prefer_hardware, int reorder_depth,
                       int *stream_retry, struct xreal_audio_worker *audio_sink, int audio_track) {
     v->audio_stream_index = -1;
     v->audio_sink = NULL;
-    int result = xreal_open_media(&v->format, path, 0);
-    if (result < 0) {
-        if (!g_quit) printf("Opening video input failed (%d)\n", result);
-        return -1;
-    }
-    result = avformat_find_stream_info(v->format, NULL);
-    if (result < 0) {
-        if (!g_quit) printf("Reading video stream information failed (%d)\n", result);
-        return -1;
-    }
+    int index = probe_video(v, path);
+    if (index < 0) return -1;
     printf("[t %lld] video stream opened\n", (long long)(now_us() / 1000));
     const AVCodec *decoder = NULL;
-    int index = av_find_best_stream(v->format, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
-    if (index < 0) return -1;
     v->stream = v->format->streams[index];
     v->origin_us = v->format->start_time == AV_NOPTS_VALUE ? 0 : v->format->start_time;
     int audio_idx = -1;
@@ -2137,7 +2151,7 @@ static int open_video(struct video *v, const char *path, int prefer_hardware, in
      * default FRAME|SLICE lets the decoder pick slice for VP9, which is how 1080p
      * ended up at 30-50 ms and dropping frames. */
     v->codec->thread_type = FF_THREAD_FRAME;
-    result = avcodec_open2(v->codec, decoder, NULL);
+    int result = avcodec_open2(v->codec, decoder, NULL);
     if (result == AVERROR(ENOSYS) && stream_retry) *stream_retry = STREAM_NEEDS_CODEC;
     return result;
 }

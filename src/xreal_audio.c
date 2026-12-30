@@ -209,7 +209,7 @@ static int open_source(struct xreal_audio *a, const char *path, int track) {
     a->sample_remainder = 0;
     a->next_us = 0;
     int result = -1;
-    if (xreal_open_media(&a->format, path, 1) < 0) goto fail;
+    if (xreal_open_media(&a->format, path, 1, 0) < 0) goto fail;
     /* MP4 and Matroska normally supply the codec configuration in the header.
      * Probe on demand below if the audio configuration is incomplete. */
     int header_ready = 0;

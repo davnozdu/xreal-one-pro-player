@@ -45,7 +45,8 @@ static int xreal_io_interrupt(void *opaque) {
     return __atomic_load_n(&xreal_io_abort, __ATOMIC_RELAXED);
 }
 
-static inline int xreal_open_media(AVFormatContext **format, const char *path, int audio) {
+/* wide: the second try, for a stream the short probe did not recognise. */
+static inline int xreal_open_media(AVFormatContext **format, const char *path, int audio, int wide) {
     AVDictionary *options = 0;
     if (!*format) *format = avformat_alloc_context();
     if (*format) {
@@ -63,13 +64,13 @@ static inline int xreal_open_media(AVFormatContext **format, const char *path, i
         av_dict_set(&options, "reconnect_delay_max", "2", 0);
         av_dict_set(&options, "protocol_whitelist", "http,https,tcp,tls,crypto", 0);
         /* Avoid FFmpeg's 5 MB / 5 s default probe downloading multiple HLS segments before start. */
-        av_dict_set(&options, "probesize", "524288", 0);
-        av_dict_set(&options, "analyzeduration", "1000000", 0);
+        av_dict_set(&options, "probesize", wide ? "5000000" : "524288", 0);
+        av_dict_set(&options, "analyzeduration", wide ? "10000000" : "1000000", 0);
         av_dict_set(&options, "buffer_size", "262144", 0);
     } else {
         /* NFS/SMB/local files: cap FFmpeg's 5 MB / 5 s default probe for fast startup. */
-        av_dict_set(&options, "probesize", "524288", 0);
-        av_dict_set(&options, "analyzeduration", "1000000", 0);
+        av_dict_set(&options, "probesize", wide ? "5000000" : "524288", 0);
+        av_dict_set(&options, "analyzeduration", wide ? "10000000" : "1000000", 0);
     }
     const AVInputFormat *input = 0;
     const char *live = getenv("XREAL_LIVE");
